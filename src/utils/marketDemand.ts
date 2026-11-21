@@ -1,4 +1,6 @@
 import { EventItem, Hotel } from '../types';
+import { getCentralizedCompetitiveSummaryForDate } from '../services/competitiveRateRepository';
+import { getImportedLighthouseRecordMap } from '../services/lighthouseAnalysisEngine';
 
 export type MarketDemandLevel = 'forte' | 'moyenne' | 'faible';
 
@@ -10,6 +12,8 @@ export interface DayMarketInfo {
   year: number;
   demandLevel: MarketDemandLevel;
   intensity: number; // 0-100%
+  lighthouseDemandPct?: number | null;
+  demandSource?: 'lighthouse' | 'events_model';
   projectedOccupancy: number; // e.g. 42 to 98%
   activeEvents: EventItem[];
   eventCount: number;
@@ -20,6 +24,12 @@ export interface DayMarketInfo {
   yieldStrategy: string;
   hasWatchlist: boolean;
   topEventsTitles: string[];
+  compsetMedianEur?: number | null;
+  compsetSoldOutCount?: number;
+  compsetPressureScore?: number;
+  compsetHikesCount1d?: number;
+  compsetDropsCount1d?: number;
+  hasRealCompsetData?: boolean;
 }
 
 /**
@@ -348,13 +358,51 @@ export function calculateDateDemand(
     rawIntensity = Math.max(rawIntensity, 85);
   }
 
-  const intensity = Math.min(100, Math.max(12, Math.round(rawIntensity)));
+  // Intégration des signaux concurrentiels réels du dépôt centralisé et du fichier Lighthouse
+  const centralDay = selectedHotel ? getCentralizedCompetitiveSummaryForDate(selectedHotel.id, dateStr) : null;
+  const lhDay = selectedHotel ? getImportedLighthouseRecordMap(selectedHotel.id).get(dateStr) : undefined;
+  const realLighthouseDemand =
+    lhDay?.demandIndexFromFile !== undefined && lhDay?.demandIndexFromFile !== null
+      ? lhDay.demandIndexFromFile
+      : centralDay?.demandIndex !== undefined && centralDay?.demandIndex !== null
+      ? centralDay.demandIndex
+      : lhDay?.demandIndex !== undefined && lhDay?.demandIndex !== null
+      ? lhDay.demandIndex
+      : null;
+
+  const hasExactLighthouseDemand =
+    typeof realLighthouseDemand === 'number' && Number.isFinite(realLighthouseDemand);
+
+  // Règle métier stricte : lorsque Lighthouse fournit la demande marché (%),
+  // la valeur exacte du fichier source est conservée telle quelle (ex: 18 % -> 18),
+  // jamais écrasée par un score de pression compset, un plancher week-end ou un minimum à 12.
+  const intensity = hasExactLighthouseDemand
+    ? Math.min(100, Math.max(0, Math.round(realLighthouseDemand * 10) / 10))
+    : Math.min(100, Math.max(12, Math.round(rawIntensity)));
 
   // Categorize demand level
   let demandLevel: MarketDemandLevel = 'faible';
-  if (intensity >= 68 || maxRMScore >= 82 || (eventCount >= 2 && totalAttendance >= 80000)) {
+  if (hasExactLighthouseDemand) {
+    if (intensity >= 70) {
+      demandLevel = 'forte';
+    } else if (intensity >= 40) {
+      demandLevel = 'moyenne';
+    } else {
+      demandLevel = 'faible';
+    }
+  } else if (
+    intensity >= 68 ||
+    maxRMScore >= 82 ||
+    (eventCount >= 2 && totalAttendance >= 80000) ||
+    (centralDay?.hasRealData && (centralDay.pressureLevel === 'critique' || centralDay.soldOutCount >= 3))
+  ) {
     demandLevel = 'forte';
-  } else if (intensity >= 36 || eventCount >= 1 || maxRMScore >= 55) {
+  } else if (
+    intensity >= 36 ||
+    eventCount >= 1 ||
+    maxRMScore >= 55 ||
+    (centralDay?.hasRealData && centralDay.pressureScore >= 35)
+  ) {
     demandLevel = 'moyenne';
   } else {
     demandLevel = 'faible';
@@ -395,6 +443,10 @@ export function calculateDateDemand(
       'Ouvrir tous les canaux de distribution (OTA, GDS, Corporate). Proposer forfaits petit-déjeuner inclus, packages weekend & annulation flexible à J-1.';
   }
 
+  if (centralDay?.hasRealData && centralDay.medianEur !== null) {
+    yieldStrategy = `${yieldStrategy} • Marché centralisé : médiane ${centralDay.medianEur} € (${centralDay.soldOutCount}/${centralDay.totalCompetitorsCount} complet(s), ${centralDay.hikesCount1d} hausse(s) J-1).`;
+  }
+
   const topEventsTitles = activeEvents.slice(0, 3).map((e) => e.title);
 
   return {
@@ -405,6 +457,8 @@ export function calculateDateDemand(
     year,
     demandLevel,
     intensity,
+    lighthouseDemandPct: hasExactLighthouseDemand ? intensity : null,
+    demandSource: hasExactLighthouseDemand ? 'lighthouse' : 'events_model',
     projectedOccupancy,
     activeEvents,
     eventCount,
@@ -415,6 +469,12 @@ export function calculateDateDemand(
     yieldStrategy,
     hasWatchlist,
     topEventsTitles,
+    compsetMedianEur: centralDay?.hasRealData ? centralDay.medianEur : null,
+    compsetSoldOutCount: centralDay?.hasRealData ? centralDay.soldOutCount : undefined,
+    compsetPressureScore: centralDay?.hasRealData ? centralDay.pressureScore : undefined,
+    compsetHikesCount1d: centralDay?.hasRealData ? centralDay.hikesCount1d : undefined,
+    compsetDropsCount1d: centralDay?.hasRealData ? centralDay.dropsCount1d : undefined,
+    hasRealCompsetData: Boolean(centralDay?.hasRealData),
   };
 }
 

@@ -5,6 +5,7 @@
 
 import { LighthouseRateConfig, LighthouseRateItem, CompetitorHotel } from '../types';
 import { FOLKESTONE_COMPSET_BASE } from './compsetBenchmarkService';
+import { getCentralizedCompetitiveSummaryForDate } from './competitiveRateRepository';
 
 const STORAGE_KEY_PREFIX = 'flowtym_lighthouse_config_';
 
@@ -141,7 +142,50 @@ export function getLighthouseRatesForDate(
   soldOutRatio: number;
   marketTensionAlert: boolean;
 } {
-  // Graine déterministe basée sur la date
+  const centralDay = getCentralizedCompetitiveSummaryForDate(hotelId, dateStr);
+  if (centralDay && centralDay.hasRealData && centralDay.competitors.length > 0) {
+    const rates: LighthouseRateItem[] = centralDay.competitors.map((cc, idx) => {
+      const evo =
+        cc.evolutions['1d'].deltaPct !== null
+          ? cc.evolutions['1d'].deltaPct
+          : cc.evolutions['7d'].deltaPct ?? 0;
+      const obsLabel = cc.observedAt
+        ? new Date(cc.observedAt).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+        : 'Relevé importé';
+
+      return {
+        hotelId: `central-${idx}`,
+        hotelName: cc.competitorName,
+        dateStr,
+        roomType: cc.roomType,
+        ratePlan: `${cc.ratePlan} (${cc.bookingConditions})`,
+        rateEur: cc.rateEur ?? 0,
+        currency: 'EUR',
+        isSoldOut: cc.isSoldOut || cc.status !== 'disponible' || cc.rateEur === null,
+        pos: cc.pos || 'Booking.com',
+        observedAt: obsLabel,
+        deltaPercentVsPriorScrape: evo,
+      };
+    });
+
+    const availableRates = rates.filter((r) => !r.isSoldOut && r.rateEur > 0).map((r) => r.rateEur);
+    const compsetAverage =
+      availableRates.length > 0
+        ? Math.round(availableRates.reduce((a, b) => a + b, 0) / availableRates.length)
+        : 0;
+    const soldOutCount = rates.filter((r) => r.isSoldOut).length;
+
+    return {
+      rates,
+      compsetAverage,
+      highestRate: availableRates.length > 0 ? Math.max(...availableRates) : 0,
+      lowestRate: availableRates.length > 0 ? Math.min(...availableRates) : 0,
+      soldOutRatio: rates.length > 0 ? Math.round((soldOutCount / rates.length) * 100) : 0,
+      marketTensionAlert: soldOutCount >= 2 || (compsetAverage > 0 && compsetAverage >= baselinePrice * 1.25),
+    };
+  }
+
+  // Graine déterministe basée sur la date (uniquement si aucun relevé réel importé)
   let hash = 0;
   for (let i = 0; i < dateStr.length; i++) {
     hash = (hash << 5) - hash + dateStr.charCodeAt(i);
@@ -164,7 +208,7 @@ export function getLighthouseRatesForDate(
       currency: 'EUR',
       isSoldOut,
       pos: idx === 1 ? 'Booking.com' : idx === 3 ? 'Expedia Group' : 'Site Officiel Direct',
-      observedAt: 'Il y a 23 minutes',
+      observedAt: 'Données de référence',
       deltaPercentVsPriorScrape: rateDelta > 15 ? 8.5 : rateDelta < -10 ? -4.2 : 0,
     };
   });

@@ -133,7 +133,9 @@ app.get('/api/supabase/status', async (req, res) => {
       'rm_decision_records',
       'ari_push_jobs',
       'audit_logs',
-      'daily_inventory',
+      'daily_inventory_states',
+      'daily_inventory_history',
+      'competitive_rate_snapshots',
       'integrations',
       'integration_capabilities',
       'room_type_external_mappings',
@@ -143,6 +145,9 @@ app.get('/api/supabase/status', async (req, res) => {
       'import_jobs',
       'import_mappings',
       'scheduled_rate_changes',
+      'hotel_geo_settings',
+      'competitors',
+      'user_hotel_access',
     ];
     const results = await Promise.all(
       tablesToCheck.map(async (table) => {
@@ -169,23 +174,249 @@ app.get('/api/supabase/status', async (req, res) => {
   }
 });
 
-// 1c. Serve complete Supabase DDL SQL migration (00 + 01 + 03 + 04 + 05)
+// 1c. Serve complete Supabase DDL SQL migration (00 + 01 + 03 + 04 + 05 + 06 + 07 + 08 + 09)
 app.get('/api/supabase/schema', (req, res) => {
   try {
-    const sqlPath = path.resolve(process.cwd(), 'src/supabase/migrations/00_complete_flowtym_schema.sql');
-    const planningSqlPath = path.resolve(process.cwd(), 'src/supabase/migrations/01_bidirectional_rate_planning.sql');
-    const configSqlPath = path.resolve(process.cwd(), 'src/supabase/migrations/03_rate_configuration_center.sql');
-    const intercoSqlPath = path.resolve(process.cwd(), 'src/supabase/migrations/04_full_rms_interconnection_and_rls.sql');
-    const universalSqlPath = path.resolve(process.cwd(), 'src/supabase/migrations/05_universal_connectors_and_planning.sql');
-    const sql0 = fs.readFileSync(sqlPath, 'utf-8');
-    const sql1 = fs.existsSync(planningSqlPath) ? fs.readFileSync(planningSqlPath, 'utf-8') : '';
-    const sql3 = fs.existsSync(configSqlPath) ? fs.readFileSync(configSqlPath, 'utf-8') : '';
-    const sql4 = fs.existsSync(intercoSqlPath) ? fs.readFileSync(intercoSqlPath, 'utf-8') : '';
-    const sql5 = fs.existsSync(universalSqlPath) ? fs.readFileSync(universalSqlPath, 'utf-8') : '';
-    res.type('text/plain').send(`${sql0}\n\n${sql1}\n\n${sql3}\n\n${sql4}\n\n${sql5}`);
+    const sqlFiles = [
+      '00_complete_flowtym_schema.sql',
+      '01_bidirectional_rate_planning.sql',
+      '03_rate_configuration_center.sql',
+      '04_full_rms_interconnection_and_rls.sql',
+      '05_universal_connectors_and_planning.sql',
+      '06_integrations_rls_hardening.sql',
+      '07_geo_competitors_and_rls.sql',
+      '08_competitive_rate_history.sql',
+      '09_daily_inventory_availability.sql',
+      '10_rate_validation_persistence.sql',
+    ];
+    const chunks = sqlFiles
+      .map((f) => path.resolve(process.cwd(), 'src/supabase/migrations', f))
+      .filter((p) => fs.existsSync(p))
+      .map((p) => fs.readFileSync(p, 'utf-8'));
+    res.type('text/plain').send(chunks.join('\n\n'));
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Could not read schema SQL' });
   }
+});
+
+// ==============================================================================
+// 1c-bis. PERSISTANCE SERVEUR DES DISPONIBILITÉS (FALLBACK SI MIGRATION 09 ABSENTE)
+// ==============================================================================
+const INVENTORY_DATA_DIR = path.resolve(process.cwd(), '.flowtym-data');
+const INVENTORY_DATA_FILE = path.join(INVENTORY_DATA_DIR, 'inventory-availability.json');
+const RATE_PLANNING_DATA_FILE = path.join(INVENTORY_DATA_DIR, 'rate-planning.json');
+
+interface ServerRatePlanningHotelBucket {
+  cells: Record<string, any>;
+  decisions: Record<string, any>;
+  history: any[];
+}
+
+type ServerRatePlanningDiskStore = Record<string, ServerRatePlanningHotelBucket>;
+
+function readServerRatePlanningStore(): ServerRatePlanningDiskStore {
+  try {
+    if (!fs.existsSync(RATE_PLANNING_DATA_FILE)) return {};
+    const raw = fs.readFileSync(RATE_PLANNING_DATA_FILE, 'utf-8');
+    if (!raw.trim()) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (err) {
+    console.warn('[RatePlanningFallbackStore] Read error:', err);
+    return {};
+  }
+}
+
+function writeServerRatePlanningStore(store: ServerRatePlanningDiskStore): boolean {
+  try {
+    if (!fs.existsSync(INVENTORY_DATA_DIR)) {
+      fs.mkdirSync(INVENTORY_DATA_DIR, { recursive: true });
+    }
+    const tmpFile = `${RATE_PLANNING_DATA_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf-8');
+    fs.renameSync(tmpFile, RATE_PLANNING_DATA_FILE);
+    return true;
+  } catch (err) {
+    console.warn('[RatePlanningFallbackStore] Write error:', err);
+    return false;
+  }
+}
+
+let serverRatePlanningStore: ServerRatePlanningDiskStore = readServerRatePlanningStore();
+
+app.get('/api/rate-planning/cells/:hotelId', (req, res) => {
+  const { hotelId } = req.params;
+  if (!hotelId) {
+    return res.status(400).json({ ok: false, error: 'hotelId requis.' });
+  }
+  const bucket = serverRatePlanningStore[hotelId] || { cells: {}, decisions: {}, history: [] };
+  const cells = Object.values(bucket.cells || {}).sort((a: any, b: any) =>
+    String(a.stayDate || '').localeCompare(String(b.stayDate || ''))
+  );
+  const decisions = Object.values(bucket.decisions || {});
+  res.json({ ok: true, hotelId, cells, decisions, history: bucket.history || [] });
+});
+
+app.post('/api/rate-planning/cells/upsert', (req, res) => {
+  const { hotelId, cells = [], decisions = [], historyEntries = [] } = req.body || {};
+  const resolvedHotelId = String(hotelId || cells?.[0]?.hotelId || '');
+  if (!resolvedHotelId) {
+    return res.status(400).json({ ok: false, error: 'hotelId requis.' });
+  }
+  const bucket: ServerRatePlanningHotelBucket = serverRatePlanningStore[resolvedHotelId] || {
+    cells: {},
+    decisions: {},
+    history: [],
+  };
+  if (Array.isArray(cells)) {
+    for (const c of cells) {
+      if (c && c.cellKey) {
+        bucket.cells[String(c.cellKey)] = { ...c, hotelId: resolvedHotelId };
+      }
+    }
+  }
+  if (Array.isArray(decisions)) {
+    for (const d of decisions) {
+      if (d && (d.recommendationId || d.stayDate)) {
+        const dKey = String(d.recommendationId || `${resolvedHotelId}::${d.stayDate}::${d.roomTypeCode || 'classique'}::${d.ratePlanCode || 'BAR'}`);
+        bucket.decisions[dKey] = d;
+      }
+    }
+  }
+  if (Array.isArray(historyEntries) && historyEntries.length > 0) {
+    const existingIds = new Set((bucket.history || []).map((h: any) => h.id));
+    for (const h of historyEntries) {
+      if (h && h.id && !existingIds.has(h.id)) {
+        bucket.history.unshift(h);
+        existingIds.add(h.id);
+      }
+    }
+    if (bucket.history.length > 500) {
+      bucket.history = bucket.history.slice(0, 500);
+    }
+  }
+  serverRatePlanningStore[resolvedHotelId] = bucket;
+  const saved = writeServerRatePlanningStore(serverRatePlanningStore);
+  res.json({ ok: saved, persistedCount: Array.isArray(cells) ? cells.length : 0 });
+});
+
+interface ServerInventoryHotelBucket {
+  states: Record<string, any>;
+  history: any[];
+}
+
+type ServerInventoryDiskStore = Record<string, ServerInventoryHotelBucket>;
+
+function readServerInventoryStore(): ServerInventoryDiskStore {
+  try {
+    if (!fs.existsSync(INVENTORY_DATA_FILE)) return {};
+    const raw = fs.readFileSync(INVENTORY_DATA_FILE, 'utf-8');
+    if (!raw.trim()) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (err) {
+    console.warn('[InventoryFallbackStore] Read error:', err);
+    return {};
+  }
+}
+
+function writeServerInventoryStore(store: ServerInventoryDiskStore): boolean {
+  try {
+    if (!fs.existsSync(INVENTORY_DATA_DIR)) {
+      fs.mkdirSync(INVENTORY_DATA_DIR, { recursive: true });
+    }
+    const tmpFile = `${INVENTORY_DATA_FILE}.tmp`;
+    fs.writeFileSync(tmpFile, JSON.stringify(store, null, 2), 'utf-8');
+    fs.renameSync(tmpFile, INVENTORY_DATA_FILE);
+    return true;
+  } catch (err) {
+    console.warn('[InventoryFallbackStore] Write error:', err);
+    return false;
+  }
+}
+
+let serverInventoryStore: ServerInventoryDiskStore = readServerInventoryStore();
+
+app.get('/api/inventory-availability/:hotelId', (req, res) => {
+  const { hotelId } = req.params;
+  if (!hotelId) {
+    return res.status(400).json({ ok: false, error: 'hotelId requis.' });
+  }
+  const bucket = serverInventoryStore[hotelId] || { states: {}, history: [] };
+  const states = Object.values(bucket.states || {}).sort((a: any, b: any) =>
+    String(a.stay_date || '').localeCompare(String(b.stay_date || ''))
+  );
+  const history = [...(bucket.history || [])].sort(
+    (a: any, b: any) => Date.parse(b.created_at || '') - Date.parse(a.created_at || '')
+  );
+  res.json({ ok: true, hotelId, states, history });
+});
+
+app.post('/api/inventory-availability/upsert', (req, res) => {
+  const { hotelId, state, historyEntry } = req.body || {};
+  const resolvedHotelId = String(hotelId || state?.external_hotel_id || '');
+  if (!resolvedHotelId || !state?.stay_date) {
+    return res.status(400).json({ ok: false, error: 'hotelId et state.stay_date requis.' });
+  }
+
+  const bucket: ServerInventoryHotelBucket = serverInventoryStore[resolvedHotelId] || {
+    states: {},
+    history: [],
+  };
+  bucket.states[String(state.stay_date)] = {
+    ...state,
+    external_hotel_id: resolvedHotelId,
+  };
+
+  let historyId: string | undefined;
+  if (historyEntry) {
+    historyId = String(
+      historyEntry.id || `srv-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`
+    );
+    const entryWithId = {
+      ...historyEntry,
+      id: historyId,
+      external_hotel_id: resolvedHotelId,
+    };
+    const existingIdx = bucket.history.findIndex((h: any) => h.id === historyId);
+    if (existingIdx >= 0) {
+      bucket.history[existingIdx] = entryWithId;
+    } else {
+      bucket.history.unshift(entryWithId);
+    }
+    if (bucket.history.length > 4000) {
+      bucket.history = bucket.history.slice(0, 4000);
+    }
+  }
+
+  serverInventoryStore[resolvedHotelId] = bucket;
+  const saved = writeServerInventoryStore(serverInventoryStore);
+  res.json({ ok: saved, historyId });
+});
+
+app.post('/api/inventory-availability/clear', (req, res) => {
+  const { hotelId, stayDates } = req.body || {};
+  if (!hotelId) {
+    return res.status(400).json({ ok: false, error: 'hotelId requis.' });
+  }
+  const bucket = serverInventoryStore[hotelId];
+  if (!bucket) {
+    return res.json({ ok: true, cleared: 0 });
+  }
+  if (Array.isArray(stayDates) && stayDates.length > 0) {
+    const dateSet = new Set(stayDates.map(String));
+    dateSet.forEach((d) => {
+      delete bucket.states[d];
+    });
+    bucket.history = bucket.history.filter((h: any) => !dateSet.has(String(h.stay_date)));
+    if (Object.keys(bucket.states).length === 0 && bucket.history.length === 0) {
+      delete serverInventoryStore[hotelId];
+    }
+  } else {
+    delete serverInventoryStore[hotelId];
+  }
+  writeServerInventoryStore(serverInventoryStore);
+  res.json({ ok: true });
 });
 
 // ==============================================================================

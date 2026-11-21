@@ -16,7 +16,7 @@
  * 10. Exigence de précision et gestion explicite des limites de données.
  */
 
-import { Hotel } from '../types';
+import { EventItem, Hotel } from '../types';
 import {
   CompetitorProfileConfig,
   buildDefaultCompSetForHotel,
@@ -25,6 +25,32 @@ import {
 } from './rmsSettingsService';
 
 import { getTodayIsoDate, addDaysIso } from '../utils/eventFilterUtils';
+import {
+  getActiveImportedLighthouseDataset,
+  getImportedLighthouseRecordMap,
+  HotelAvailabilityStatus,
+  MarketDemandLevelCategory,
+} from './lighthouseAnalysisEngine';
+import {
+  CentralizedDayMarketSummary,
+  EvolutionHorizon,
+  RateEvolutionMetric,
+  getAllCentralizedCompetitiveSummaries,
+  getCentralizedCompetitiveSummaryForDate,
+  getCompetitiveBatches,
+} from './competitiveRateRepository';
+import {
+  getOperationalDataSignature,
+  getOperationalRecordMap,
+  OperationalDailyRecord,
+} from './operationalDataRepository';
+import {
+  classifyLeadTimeBucket,
+  DailyInventoryState,
+  getDailyInventoryHistoryForDate,
+  getDailyInventoryStateMap,
+  getInventoryDataSignature,
+} from './inventoryAvailabilityService';
 
 export function getTodayDateStr(): string {
   return getTodayIsoDate();
@@ -61,13 +87,21 @@ export interface CompetitorRateInfo {
   restrictionLabel?: string;
   stars: number;
   roomType: string;
+  ratePlan?: string;
+  bookingConditions?: string;
   cancellationPolicy?: string;
   breakfastIncluded?: boolean;
+  losNights?: number;
+  occupancyGuests?: number;
+  observedAt?: string;
   isFullyComparable?: boolean;
   nonComparableReason?: string;
   evolution1dEur?: number | null;
   evolution3dEur?: number | null;
   evolution7dEur?: number | null;
+  evolution14dEur?: number | null;
+  evolution30dEur?: number | null;
+  evolutions?: Record<EvolutionHorizon, RateEvolutionMetric>;
 }
 
 export interface CompetitorMeta {
@@ -118,6 +152,7 @@ export interface CompsetRankedItem {
   evolution1dEur?: number | null;
   evolution3dEur?: number | null;
   evolution7dEur?: number | null;
+  evolutions?: Partial<Record<EvolutionHorizon, RateEvolutionMetric>>;
 }
 
 export type CompsetStatusType = 'significantly_cheaper' | 'aligned' | 'more_expensive';
@@ -164,6 +199,22 @@ export interface LighthouseMarketIndicators {
   trend3dPercent: number;
   trend7dEur: number;
   trend7dPercent: number;
+  trend1dEurNullable?: number | null;
+  trend3dEurNullable?: number | null;
+  trend7dEurNullable?: number | null;
+  trend14dEur?: number | null;
+  trend14dPercent?: number | null;
+  trend30dEur?: number | null;
+  trend30dPercent?: number | null;
+  hasRealCentralizedData?: boolean;
+  lastObservedAt?: string | null;
+  sourceFileName?: string | null;
+  hikesCount1d?: number;
+  dropsCount1d?: number;
+  hikesCount7d?: number;
+  dropsCount7d?: number;
+  pressureScore?: number;
+  pressureLevel?: string;
   comparabilityWarning: string | null;
   soldOutCount: number;
   competitors: CompetitorRateInfo[];
@@ -297,9 +348,25 @@ export interface DailyRateIntelligence {
   remainingRooms: number;
   occupancyPercent: number;
   roomsSoldOtb: number;
+  lastPickupDelta?: number;
   pickup24h: number;
+  pickup3d?: number;
   pickup7d: number;
+  pickup14d?: number;
+  pickup30d?: number;
+  leadTimeDaysAvg?: number | null;
   sourcePmsDedge: string;
+
+  // Provenance réelle et signature d'invalidation du cache
+  isRealUploadedDate?: boolean;
+  hasRealBarRate?: boolean;
+  hasRealDemand?: boolean;
+  hasInternalPmsData?: boolean;
+  dataSignature?: string;
+  inventoryHistoryCount?: number;
+  lastInventoryModifiedAt?: string | null;
+  lastInventoryModifiedBy?: string | null;
+  lastInventorySource?: string | null;
 
   // 3. Indicateurs D-EDGE Réservations, CA, ADR & RevPAR (Section 4)
   dedgeReservations: DEdgeReservationIndicators;
@@ -448,7 +515,8 @@ export function computeLighthouseIndicators(
   currentBarEur: number,
   competitors: CompetitorRateInfo[],
   isWeekend: boolean,
-  demandLevel: string
+  demandLevel: string,
+  centralizedSummary?: CentralizedDayMarketSummary | null
 ): LighthouseMarketIndicators {
   const exploitableRates = competitors
     .filter(isCompetitorRateExploitable)
@@ -480,31 +548,59 @@ export function computeLighthouseIndicators(
   }
 
   // Positionnement de l'hôtel (1-based rank parmi l'hôtel + concurrents exploitables uniquement)
-  const allAvailableRates = [currentBarEur, ...exploitableRates].sort((a, b) => a - b);
-  const myRank = allAvailableRates.indexOf(currentBarEur) + 1;
+  const hasOurRate = Number.isFinite(currentBarEur) && currentBarEur > 0;
+  const allAvailableRates = (hasOurRate ? [currentBarEur, ...exploitableRates] : [...exploitableRates]).sort((a, b) => a - b);
+  const myRank = hasOurRate ? allAvailableRates.indexOf(currentBarEur) + 1 : 0;
   const totalAvailable = allAvailableRates.length;
-  const compsetRankFraction = `${myRank}/${totalAvailable}`;
+  const compsetRankFraction = hasOurRate && totalAvailable > 0 ? `${myRank}/${totalAvailable}` : 'N/D';
 
-  const gapVsMedianEur = hasExploitableCompset ? currentBarEur - compsetMedianEur : 0;
+  const gapVsMedianEur = hasOurRate && hasExploitableCompset ? currentBarEur - compsetMedianEur : 0;
   const gapVsMedianPercent =
-    hasExploitableCompset && compsetMedianEur > 0
+    hasOurRate && hasExploitableCompset && compsetMedianEur > 0
       ? Math.round((gapVsMedianEur / compsetMedianEur) * 1000) / 10
       : 0;
 
-  // Évolutions moyennes J-1 / J-3 / J-7 basées sur les concurrents ayant des historiques numériques
+  // Évolutions moyennes J-1 / J-3 / J-7 / J-14 / J-30 strictement basées sur les concurrents ayant des historiques numériques
   const evos1d = competitors.filter((c) => isCompetitorRateExploitable(c) && typeof c.evolution1dEur === 'number').map((c) => c.evolution1dEur as number);
   const evos3d = competitors.filter((c) => isCompetitorRateExploitable(c) && typeof c.evolution3dEur === 'number').map((c) => c.evolution3dEur as number);
   const evos7d = competitors.filter((c) => isCompetitorRateExploitable(c) && typeof c.evolution7dEur === 'number').map((c) => c.evolution7dEur as number);
+  const evos14d = competitors.filter((c) => isCompetitorRateExploitable(c) && typeof c.evolution14dEur === 'number').map((c) => c.evolution14dEur as number);
+  const evos30d = competitors.filter((c) => isCompetitorRateExploitable(c) && typeof c.evolution30dEur === 'number').map((c) => c.evolution30dEur as number);
 
-  const fallback1d = demandLevel === 'exceptionnel' ? 15 : demandLevel === 'tres_fort' ? 10 : isWeekend ? 5 : 0;
-  const trend1dEur = evos1d.length > 0 ? Math.round(evos1d.reduce((a, b) => a + b, 0) / evos1d.length) : fallback1d;
-  const trend1dPercent = hasExploitableCompset && compsetMedianEur > 0 ? Math.round((trend1dEur / compsetMedianEur) * 1000) / 10 : 0;
+  const isRealData = Boolean(centralizedSummary?.hasRealData);
 
-  const trend3dEur = evos3d.length > 0 ? Math.round(evos3d.reduce((a, b) => a + b, 0) / evos3d.length) : Math.round(trend1dEur * 2.1);
-  const trend3dPercent = hasExploitableCompset && compsetMedianEur > 0 ? Math.round((trend3dEur / compsetMedianEur) * 1000) / 10 : 0;
+  const trend1dEurNullable = evos1d.length > 0 ? Math.round(evos1d.reduce((a, b) => a + b, 0) / evos1d.length) : null;
+  const trend3dEurNullable = evos3d.length > 0 ? Math.round(evos3d.reduce((a, b) => a + b, 0) / evos3d.length) : null;
+  const trend7dEurNullable = evos7d.length > 0 ? Math.round(evos7d.reduce((a, b) => a + b, 0) / evos7d.length) : null;
+  const trend14dEur = evos14d.length > 0 ? Math.round(evos14d.reduce((a, b) => a + b, 0) / evos14d.length) : null;
+  const trend30dEur = evos30d.length > 0 ? Math.round(evos30d.reduce((a, b) => a + b, 0) / evos30d.length) : null;
 
-  const trend7dEur = evos7d.length > 0 ? Math.round(evos7d.reduce((a, b) => a + b, 0) / evos7d.length) : Math.round(trend1dEur * 3.6);
-  const trend7dPercent = hasExploitableCompset && compsetMedianEur > 0 ? Math.round((trend7dEur / compsetMedianEur) * 1000) / 10 : 0;
+  const trend1dEur = trend1dEurNullable ?? 0;
+  const trend1dPercent =
+    hasExploitableCompset && compsetMedianEur > 0 && trend1dEurNullable !== null
+      ? Math.round((trend1dEur / compsetMedianEur) * 1000) / 10
+      : 0;
+
+  const trend3dEur = trend3dEurNullable ?? 0;
+  const trend3dPercent =
+    hasExploitableCompset && compsetMedianEur > 0 && trend3dEurNullable !== null
+      ? Math.round((trend3dEur / compsetMedianEur) * 1000) / 10
+      : 0;
+
+  const trend7dEur = trend7dEurNullable ?? 0;
+  const trend7dPercent =
+    hasExploitableCompset && compsetMedianEur > 0 && trend7dEurNullable !== null
+      ? Math.round((trend7dEur / compsetMedianEur) * 1000) / 10
+      : 0;
+
+  const trend14dPercent =
+    hasExploitableCompset && compsetMedianEur > 0 && trend14dEur !== null
+      ? Math.round((trend14dEur / compsetMedianEur) * 1000) / 10
+      : null;
+  const trend30dPercent =
+    hasExploitableCompset && compsetMedianEur > 0 && trend30dEur !== null
+      ? Math.round((trend30dEur / compsetMedianEur) * 1000) / 10
+      : null;
 
   let comparabilityWarning: string | null = null;
   const nonComparableComps = competitors.filter((c) => isCompetitorRateExploitable(c) && c.isFullyComparable === false);
@@ -533,6 +629,22 @@ export function computeLighthouseIndicators(
     trend3dPercent,
     trend7dEur,
     trend7dPercent,
+    trend1dEurNullable,
+    trend3dEurNullable,
+    trend7dEurNullable,
+    trend14dEur,
+    trend14dPercent,
+    trend30dEur,
+    trend30dPercent,
+    hasRealCentralizedData: isRealData,
+    lastObservedAt: centralizedSummary?.lastObservedAt ?? null,
+    sourceFileName: centralizedSummary?.sourceFileName ?? null,
+    hikesCount1d: centralizedSummary?.hikesCount1d ?? competitors.filter((c) => (c.evolution1dEur ?? 0) > 0).length,
+    dropsCount1d: centralizedSummary?.dropsCount1d ?? competitors.filter((c) => (c.evolution1dEur ?? 0) < 0).length,
+    hikesCount7d: centralizedSummary?.hikesCount7d ?? competitors.filter((c) => (c.evolution7dEur ?? 0) > 0).length,
+    dropsCount7d: centralizedSummary?.dropsCount7d ?? competitors.filter((c) => (c.evolution7dEur ?? 0) < 0).length,
+    pressureScore: centralizedSummary?.pressureScore,
+    pressureLevel: centralizedSummary?.pressureLevel,
     comparabilityWarning,
     soldOutCount,
     competitors,
@@ -549,6 +661,63 @@ export function calculateCompsetRanking(
 ): CompsetRankingResult {
   const availableComps = record.competitors.filter(isCompetitorRateExploitable);
   const unavailableComps = record.competitors.filter((c) => !isCompetitorRateExploitable(c));
+  const hasRealBarRate = record.hasRealBarRate !== false && record.currentBarEur > 0;
+
+  if (!hasRealBarRate) {
+    const compItems: CompsetRankedItem[] = [...availableComps]
+      .sort((a, b) => (a.rateEur as number) - (b.rateEur as number))
+      .map((c, idx) => ({
+        hotelName: c.hotelName,
+        rateEur: c.rateEur as number,
+        isCurrentHotel: false,
+        isSoldOut: false,
+        availabilityStatus: c.availabilityStatus || 'disponible',
+        restrictionLabel: c.restrictionLabel,
+        stars: c.stars,
+        roomType: c.roomType,
+        rank: idx + 1,
+        gapVsHotelEur: null,
+        evolution1dEur: c.evolution1dEur ?? null,
+        evolution3dEur: c.evolution3dEur ?? null,
+        evolution7dEur: c.evolution7dEur ?? null,
+        evolutions: c.evolutions,
+      }));
+    const unavailItems: CompsetRankedItem[] = unavailableComps.map((c) => ({
+      hotelName: c.hotelName,
+      rateEur: null,
+      isCurrentHotel: false,
+      isSoldOut: c.isSoldOut || c.availabilityStatus === 'epuise',
+      availabilityStatus: c.availabilityStatus || (c.isSoldOut ? 'epuise' : 'non_disponible'),
+      restrictionLabel: c.restrictionLabel,
+      stars: c.stars,
+      roomType: c.roomType,
+      rank: null,
+      gapVsHotelEur: null,
+      evolution1dEur: c.evolution1dEur ?? null,
+      evolution3dEur: c.evolution3dEur ?? null,
+      evolution7dEur: c.evolution7dEur ?? null,
+      evolutions: c.evolutions,
+    }));
+    return {
+      rank: 0,
+      totalAvailable: availableComps.length,
+      totalCompset: record.competitors.length,
+      exploitableCount: availableComps.length,
+      rankingFraction: 'N/D',
+      soldOutCount: unavailableComps.length,
+      cheaperCount: 0,
+      moreExpensiveCount: 0,
+      isCheapest: false,
+      isMostExpensive: false,
+      isMedian: false,
+      isTied: false,
+      positionLabel: 'Tarif hôtel non renseigné',
+      statusClassification: 'aligned',
+      statusBadgeText: 'Tarif BAR manquant',
+      statusDescription: 'Importez votre BAR (D-EDGE Planning ou colonne hôtel Lighthouse) pour calculer le rang.',
+      fullRankingTable: [...compItems, ...unavailItems],
+    };
+  }
 
   const availableItems: {
     hotelName: string;
@@ -561,6 +730,7 @@ export function calculateCompsetRanking(
     evolution1dEur?: number | null;
     evolution3dEur?: number | null;
     evolution7dEur?: number | null;
+    evolutions?: Partial<Record<EvolutionHorizon, RateEvolutionMetric>>;
   }[] = [
     {
       hotelName: currentHotelName,
@@ -584,6 +754,7 @@ export function calculateCompsetRanking(
       evolution1dEur: c.evolution1dEur ?? null,
       evolution3dEur: c.evolution3dEur ?? null,
       evolution7dEur: c.evolution7dEur ?? null,
+      evolutions: c.evolutions,
     })),
   ];
 
@@ -614,6 +785,7 @@ export function calculateCompsetRanking(
       evolution1dEur: item.evolution1dEur,
       evolution3dEur: item.evolution3dEur,
       evolution7dEur: item.evolution7dEur,
+      evolutions: item.evolutions,
     };
   });
 
@@ -630,9 +802,10 @@ export function calculateCompsetRanking(
       roomType: c.roomType,
       rank: null,
       gapVsHotelEur: null,
-      evolution1dEur: null,
-      evolution3dEur: null,
-      evolution7dEur: null,
+      evolution1dEur: c.evolution1dEur ?? null,
+      evolution3dEur: c.evolution3dEur ?? null,
+      evolution7dEur: c.evolution7dEur ?? null,
+      evolutions: c.evolutions,
     })),
   ];
 
@@ -889,16 +1062,38 @@ export function computeRMEngineRecommendation(
   rmScore: number = 60,
   soldOutCount: number = 0,
   rulesOverride?: Partial<HotelRMSConfig['rmRules']>,
-  exploitableCompsetCount: number = 10
+  exploitableCompsetCount: number = 10,
+  competitiveSignals?: {
+    hasRealData?: boolean;
+    hikesCount1d?: number;
+    dropsCount1d?: number;
+    hikesCount7d?: number;
+    dropsCount7d?: number;
+    significantVariationsCount?: number;
+    pressureScore?: number;
+    lastObservedAt?: string | null;
+    sourceFileName?: string | null;
+  }
 ): RMEngineRecommendation {
-  const floorEur = rulesOverride?.barFloorEur ?? RATE_FLOOR_EUR;
-  const ceilingEur = rulesOverride?.barCeilingEur ?? RATE_CEILING_EUR;
-  const maxStepEur = rulesOverride?.maxSingleAdjustmentEur ?? MAX_SINGLE_ADJUSTMENT_EUR;
+  const floorEur = rulesOverride?.barFloorEur ?? 110;
+  const ceilingEur = rulesOverride?.barCeilingEur ?? 650;
+  const maxStepEur = rulesOverride?.maxSingleAdjustmentEur ?? 60;
   const strategyMode = rulesOverride?.pricingStrategy ?? 'equilibre';
   const strategyOffsetEur =
-    strategyMode === 'marge' ? 15 : strategyMode === 'agressif' ? 20 : strategyMode === 'volume' ? -12 : 0;
+    strategyMode === 'agressif' || strategyMode === 'marge'
+      ? 10
+      : strategyMode === 'volume'
+      ? -10
+      : 0;
 
-  let suggestedBar = currentBarEur;
+  const hasRealBarRate = Number.isFinite(currentBarEur) && currentBarEur > 0;
+  const anchorBar = hasRealBarRate
+    ? currentBarEur
+    : compsetMedianEur > 0
+    ? compsetMedianEur
+    : floorEur;
+
+  let suggestedBar = anchorBar;
   let strategy: RMStrategyType = 'maintien_competitif';
   let strategyLabel = 'Maintien compétitif';
   let strategyBadgeColor = 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700';
@@ -915,41 +1110,63 @@ export function computeRMEngineRecommendation(
 
   const hasValidMedian = exploitableCompsetCount > 0 && compsetMedianEur > 0;
   if (!hasValidMedian) {
-    donneesManquantes.push('Aucun concurrent disponible sur cette date (compset complet ou indisponible) : calcul basé sur OTB & pickup interne.');
+    donneesManquantes.push('Aucun concurrent disponible sur cette date (compset complet ou indisponible) : calcul basé sur les données internes disponibles.');
+  }
+  if (!hasRealBarRate) {
+    donneesManquantes.push('Tarif BAR actuel de votre hôtel non renseigné sur cette date : tarif suggéré ancré sur la médiane marché.');
   }
 
-  // Logique RM avancée pilotée par la stratégie configurée et l'état du compset
-  if (demandLevel === 'exceptionnel' || (occupancyPercent >= 75 && pickup1d >= 4)) {
+  const hikesSignal = Math.max(competitiveSignals?.hikesCount1d ?? 0, competitiveSignals?.hikesCount7d ?? 0);
+  const dropsSignal = Math.max(competitiveSignals?.dropsCount1d ?? 0, competitiveSignals?.dropsCount7d ?? 0);
+  const compPressureScore = competitiveSignals?.pressureScore ?? 0;
+
+  if (competitiveSignals?.hasRealData) {
+    if (hikesSignal > 0 || dropsSignal > 0) {
+      faitsObserves.push(
+        `Base concurrentielle centralisée (${competitiveSignals.sourceFileName || 'Import'}) : ${hikesSignal} concurrent(s) en hausse, ${dropsSignal} en baisse sur les relevés historisés.`
+      );
+    }
+    if (compPressureScore >= 55) {
+      facteursDeterminants.push(`Pression concurrentielle élevée (indice ${compPressureScore}/100)`);
+    }
+  }
+
+  if (demandLevel === 'exceptionnel' || (occupancyPercent >= 75 && pickup1d >= 4) || (compPressureScore >= 75 && soldOutCount >= 2)) {
     strategy = 'protection_stock';
     strategyLabel = 'Protection de stock & Hausse de capture';
     strategyBadgeColor = 'bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border-rose-300 dark:border-rose-800/70';
-    const compsetAnchor = hasValidMedian ? compsetMedianEur + 15 : currentBarEur + 80;
-    suggestedBar = Math.max(currentBarEur + 65, compsetAnchor) + strategyOffsetEur;
+    const compsetAnchor = hasValidMedian ? compsetMedianEur + 15 : anchorBar + 60;
+    suggestedBar = Math.max(anchorBar + 45, compsetAnchor) + strategyOffsetEur;
     suggestedMinStay = Math.max(suggestedMinStay, isWeekend ? 3 : 2);
     suggestedStopSellPromos = true;
 
-    faitsObserves.push(`Occupation élevée à ${occupancyPercent}% OTB avec seulement ${remainingRooms} chambres restantes.`);
-    faitsObserves.push(`Pickup de +${pickup1d} chambres/24h et ${soldOutCount} concurrent(s) complet(s) ou restreint(s).`);
+    faitsObserves.push(`Occupation à ${occupancyPercent}% OTB avec ${remainingRooms} chambres restantes.`);
+    faitsObserves.push(`Pickup de ${pickup1d >= 0 ? `+${pickup1d}` : pickup1d} ch. et ${soldOutCount} concurrent(s) complet(s) ou restreint(s).`);
     analyseMarche.push('Pression de saturation critique : risque majeur d’épuisement anticipé du stock à tarif sous-coté.');
     previsionDemande.push('Demande résiduelle faiblement élastique au prix sur cette date.');
     facteursDeterminants.push('Stock résiduel tendu & accélération du booking pace');
     if (soldOutCount > 0) facteursDeterminants.push(`${soldOutCount} concurrents complets sur le périmètre`);
     risquesIdentifies.push('Risque de sous-tarification si le BAR n’est pas ajusté rapidement');
-  } else if (demandLevel === 'tres_fort' || (hasValidMedian && compsetMedianEur > currentBarEur + 35)) {
+  } else if (demandLevel === 'tres_fort' || (hasValidMedian && compsetMedianEur > anchorBar + 35) || (hasValidMedian && hikesSignal >= 2 && compsetMedianEur > anchorBar + 10)) {
     strategy = 'capture_hausse';
     strategyLabel = 'Hausse de capture de demande';
     strategyBadgeColor = 'bg-violet-100 dark:bg-violet-950/60 text-violet-800 dark:text-violet-300 border-violet-300 dark:border-violet-800/70';
-    suggestedBar = (hasValidMedian ? Math.max(currentBarEur + 35, compsetMedianEur) : currentBarEur + 45) + strategyOffsetEur;
+    const momentumBoost = hikesSignal >= 2 ? Math.min(20, hikesSignal * 5) : 0;
+    suggestedBar = (hasValidMedian ? Math.max(anchorBar + 25 + momentumBoost, compsetMedianEur) : anchorBar + 35) + strategyOffsetEur;
     suggestedMinStay = Math.max(suggestedMinStay, 2);
     suggestedStopSellPromos = rmScore >= (rulesOverride?.autoStopSellPromosAtScore ?? 85);
 
     if (hasValidMedian) {
-      faitsObserves.push(`Médiane Compset exploitable à ${compsetMedianEur}€ (${exploitableCompsetCount} actifs) vs BAR à ${currentBarEur}€.`);
+      faitsObserves.push(`Médiane Compset exploitable à ${compsetMedianEur}€ (${exploitableCompsetCount} actifs)${hasRealBarRate ? ` vs BAR à ${currentBarEur}€` : ''}.`);
     }
-    analyseMarche.push('Positionnement sous la médiane avec forte traction événementielle ou saisonnière.');
+    analyseMarche.push(
+      hikesSignal >= 2
+        ? `Dynamique haussière confirmée : ${hikesSignal} concurrents relèvent leurs tarifs, ouvrant une fenêtre de repositionnement.`
+        : 'Positionnement sous la médiane avec forte traction de demande.'
+    );
     facteursDeterminants.push('Écart favorable par rapport à la médiane Lighthouse');
     risquesIdentifies.push('Capture prématurée de l’inventaire limitant le RevPAR final');
-  } else if (hasValidMedian && compsetMedianEur > currentBarEur + 15) {
+  } else if (hasValidMedian && compsetMedianEur > anchorBar + 15) {
     strategy = 'alignement_marche';
     strategyLabel = 'Réalignement sur la médiane compset';
     strategyBadgeColor = 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800/70';
@@ -958,25 +1175,29 @@ export function computeRMEngineRecommendation(
     faitsObserves.push(`Médiane Compset à ${compsetMedianEur}€ (${exploitableCompsetCount} exploitables).`);
     analyseMarche.push('Opportunité d’ajustement tarifaire vers la médiane sans dégrader la conversion.');
     facteursDeterminants.push('Médiane du marché Lighthouse');
-  } else if (occupancyPercent < 48 && demandLevel === 'faible') {
+  } else if ((occupancyPercent > 0 && occupancyPercent < 48 && demandLevel === 'faible') || (dropsSignal >= 3 && occupancyPercent < 62 && hasValidMedian && anchorBar > compsetMedianEur + 15)) {
     strategy = 'stimulation_volume';
     strategyLabel = 'Stimulation du volume';
     strategyBadgeColor = 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800/70';
-    suggestedBar = Math.max(floorEur, currentBarEur - 15 + (strategyMode === 'volume' ? -10 : 0));
+    suggestedBar = Math.max(floorEur, anchorBar - 15 + (strategyMode === 'volume' ? -10 : 0));
     suggestedMinStay = 1;
 
-    faitsObserves.push(`Occupation OTB faible (${occupancyPercent}%) avec ${remainingRooms} chambres à commercialiser.`);
-    analyseMarche.push('Rythme d’absorption insuffisant pour sécuriser la base d’occupation.');
-    facteursDeterminants.push('Retard de pickup sur la fenêtre de réservation');
+    faitsObserves.push(`Occupation OTB à ${occupancyPercent}% avec ${remainingRooms} chambres à commercialiser.`);
+    analyseMarche.push(
+      dropsSignal >= 3
+        ? `Baisse tarifaire détectée chez ${dropsSignal} concurrents : repositionnement défensif conseillé pour protéger la part de marché.`
+        : 'Rythme d’absorption insuffisant pour sécuriser la base d’occupation.'
+    );
+    facteursDeterminants.push('Retard de pickup ou pression baissière concurrentielle');
     risquesIdentifies.push('Risque de chambres invendues si le tarif reste figé');
   } else {
     strategy = 'maintien_competitif';
     strategyLabel = 'Maintien compétitif';
     strategyBadgeColor = 'bg-blue-100 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-300 dark:border-blue-800/70';
-    suggestedBar = currentBarEur + Math.round(strategyOffsetEur * 0.3);
+    suggestedBar = anchorBar + Math.round(strategyOffsetEur * 0.3);
 
-    faitsObserves.push(`Équilibre sain entre l’OTB (${occupancyPercent}%)${hasValidMedian ? ` et la médiane compset (${compsetMedianEur}€)` : ''}.`);
-    analyseMarche.push('Tarif cohérent avec la dynamique actuelle de réservation.');
+    faitsObserves.push(`Équilibre observé (${occupancyPercent > 0 ? `OTB ${occupancyPercent}%` : 'OTB non importé'}${hasValidMedian ? `, médiane compset ${compsetMedianEur}€` : ''}).`);
+    analyseMarche.push('Tarif cohérent avec les données marché disponibles.');
   }
 
   // Garde-fous tarifaires configurés pour l'hôtel
@@ -995,39 +1216,50 @@ export function computeRMEngineRecommendation(
     guardrailsTriggered.push(`Protection Plafond : Tarif borné à ${ceilingEur}€ pour éviter tout décrochage commercial.`);
   }
 
-  const rawDelta = suggestedBar - currentBarEur;
-  if (Math.abs(rawDelta) > maxStepEur) {
-    const cappedDelta = rawDelta > 0 ? maxStepEur : -maxStepEur;
-    suggestedBar = currentBarEur + cappedDelta;
-    guardrailsTriggered.push(`Plafonnement de variation : Saut limité à ${cappedDelta > 0 ? '+' : ''}${cappedDelta}€ (seuil ${maxStepEur}€).`);
+  if (hasRealBarRate) {
+    const rawDelta = suggestedBar - currentBarEur;
+    if (Math.abs(rawDelta) > maxStepEur) {
+      const cappedDelta = rawDelta > 0 ? maxStepEur : -maxStepEur;
+      suggestedBar = currentBarEur + cappedDelta;
+      guardrailsTriggered.push(`Plafonnement de variation : Saut limité à ${cappedDelta > 0 ? '+' : ''}${cappedDelta}€ (seuil ${maxStepEur}€).`);
+    }
   }
 
   suggestedBar = Math.round(suggestedBar / 5) * 5;
   if (suggestedBar < floorEur) suggestedBar = floorEur;
   if (suggestedBar > ceilingEur) suggestedBar = ceilingEur;
 
-  const deltaVsCurrentEur = suggestedBar - currentBarEur;
-  const deltaVsCurrentPercent = currentBarEur > 0 ? Math.round((deltaVsCurrentEur / currentBarEur) * 100) : 0;
-  const revenueGainPotentialEur = deltaVsCurrentEur > 0 ? Math.round(deltaVsCurrentEur * remainingRooms * 0.82) : 0;
+  const deltaVsCurrentEur = hasRealBarRate ? suggestedBar - currentBarEur : 0;
+  const deltaVsCurrentPercent = hasRealBarRate && currentBarEur > 0 ? Math.round((deltaVsCurrentEur / currentBarEur) * 100) : 0;
+  const revenueGainPotentialEur = hasRealBarRate && deltaVsCurrentEur > 0 ? Math.round(deltaVsCurrentEur * remainingRooms * 0.82) : 0;
 
-  const confidenceScore = Math.min(99, Math.max(66, Math.round(72 + rmScore * 0.16 + occupancyPercent * 0.08 + Math.min(8, exploitableCompsetCount) * 0.6)));
-  let confidenceLevel: RMEngineRecommendation['confidenceLevel'] = hasValidMedian ? 'fiable' : 'donnees_partielles';
-  let confidenceLabel = hasValidMedian
-    ? `Recommandation fiable : D-EDGE & Lighthouse (${exploitableCompsetCount} concurrents exploitables)`
-    : 'Données compset partielles : recommandation pilotée par D-EDGE OTB & pickup';
+  const confidenceScore = Math.min(
+    99,
+    Math.max(
+      45,
+      Math.round(
+        (hasValidMedian ? 55 : 35) +
+          (hasRealBarRate ? 18 : 0) +
+          (occupancyPercent > 0 ? 12 : 0) +
+          Math.min(8, exploitableCompsetCount) * 1.1 +
+          (rmScore * 0.06)
+      )
+    )
+  );
+  let confidenceLevel: RMEngineRecommendation['confidenceLevel'] =
+    hasValidMedian && hasRealBarRate ? 'fiable' : 'donnees_partielles';
+  let confidenceLabel =
+    hasValidMedian && hasRealBarRate
+      ? `Recommandation fiable : données réelles (${exploitableCompsetCount} concurrents exploitables)`
+      : 'Données partielles : complétez l’import PMS/D-EDGE ou les disponibilités pour affiner le calcul';
 
-  if (dateStr > '2027-01-31') {
-    confidenceLevel = 'indicative';
-    confidenceLabel = 'Recommandation indicative : horizon lointain (>90 jours)';
-    hypothesesEtLimites.push('Horizon de réservation supérieur à 90 jours : le positionnement du compset peut évoluer.');
-  }
-
-  const recommandationAction =
-    deltaVsCurrentEur > 0
-      ? `Rehausser le tarif BAR à ${suggestedBar}€ (+${deltaVsCurrentEur}€), ${suggestedMinStay > 1 ? `imposer un Min Stay de ${suggestedMinStay} nuits` : 'maintenir Min Stay 1 nuit'}${suggestedStopSellPromos ? ' et fermer les canaux promotionnels' : ''}.`
-      : deltaVsCurrentEur < 0
-      ? `Ajuster le tarif BAR à ${suggestedBar}€ (${deltaVsCurrentEur}€) pour stimuler le pickup.`
-      : `Maintenir le tarif BAR actuel à ${suggestedBar}€ en surveillant le rythme de pickup.`;
+  const recommandationAction = !hasRealBarRate
+    ? `Tarif marché conseillé à ${suggestedBar}€ (ancré sur ${hasValidMedian ? `médiane ${compsetMedianEur}€` : `plancher ${floorEur}€`}). Importez ou saisissez votre BAR actuel pour suivre l'écart.`
+    : deltaVsCurrentEur > 0
+    ? `Rehausser le tarif BAR à ${suggestedBar}€ (+${deltaVsCurrentEur}€), ${suggestedMinStay > 1 ? `imposer un Min Stay de ${suggestedMinStay} nuits` : 'maintenir Min Stay 1 nuit'}${suggestedStopSellPromos ? ' et fermer les canaux promotionnels' : ''}.`
+    : deltaVsCurrentEur < 0
+    ? `Ajuster le tarif BAR à ${suggestedBar}€ (${deltaVsCurrentEur}€) pour stimuler le pickup.`
+    : `Maintenir le tarif BAR actuel à ${suggestedBar}€ en surveillant le rythme de pickup.`;
 
   return {
     suggestedBarEur: suggestedBar,
@@ -1192,13 +1424,329 @@ function resolveDestinationEventContext(
     : { rmScore: 58, demandLevel: 'modere' };
 }
 
-export function generateContinuous90DaysData(hotel?: Hotel): DailyRateIntelligence[] {
+function mapLighthouseStatusToCompset(status: HotelAvailabilityStatus): {
+  availabilityStatus: CompetitorAvailabilityStatus;
+  isSoldOut: boolean;
+  restrictionLabel?: string;
+  isComparable: boolean;
+} {
+  switch (status) {
+    case 'disponible':
+      return { availabilityStatus: 'disponible', isSoldOut: false, isComparable: true };
+    case 'epuise':
+      return { availabilityStatus: 'epuise', isSoldOut: true, isComparable: false };
+    case 'los2':
+      return {
+        availabilityStatus: 'restriction',
+        isSoldOut: false,
+        restrictionLabel: 'LOS2 requis',
+        isComparable: false,
+      };
+    case '1pax':
+      return {
+        availabilityStatus: 'restriction',
+        isSoldOut: false,
+        restrictionLabel: '1 pax uniquement',
+        isComparable: false,
+      };
+    default:
+      return { availabilityStatus: 'non_disponible', isSoldOut: false, isComparable: false };
+  }
+}
+
+function mapLighthouseDemandToRM(
+  lhLevel: MarketDemandLevelCategory,
+  demandIndex: number
+): DailyRateIntelligence['demandLevel'] {
+  if (lhLevel === 'tres_forte') return demandIndex >= 92 ? 'exceptionnel' : 'tres_fort';
+  if (lhLevel === 'forte') return 'eleve';
+  if (lhLevel === 'moderee') return 'modere';
+  return 'faible';
+}
+
+export function computeHotelDataSignature(hotel?: Hotel): string {
+  const hotelId = hotel?.id || 'hotel-opera';
+  const activeLh = getActiveImportedLighthouseDataset(hotelId);
+  const batches = getCompetitiveBatches(hotelId);
+  const opSig = getOperationalDataSignature(hotelId);
+  const invSig = getInventoryDataSignature(hotelId);
+  const rmsCfg = hotel ? getHotelRMSConfig(hotel) : null;
+  return [
+    'v5-lh-evo',
+    hotelId,
+    activeLh ? `lh:${activeLh.metadata.fileName}:${activeLh.records.length}:${activeLh.metadata.observedAtIso}` : 'lh:none',
+    `batches:${batches.length}:${batches[0]?.importedAt || ''}`,
+    opSig,
+    invSig,
+    rmsCfg ? `rm:${rmsCfg.rmRules.barFloorEur}:${rmsCfg.rmRules.barCeilingEur}:${rmsCfg.rmRules.pricingStrategy}` : 'rm:def',
+    `cap:${hotel?.roomCount || 45}:adr:${hotel?.baseADR || 0}`,
+  ].join('|');
+}
+
+function buildRealInventoryAndReservations(
+  dateStr: string,
+  totalRooms: number,
+  currentBarEur: number,
+  hasRealBarRate: boolean,
+  invState: DailyInventoryState | undefined,
+  opRec: OperationalDailyRecord | undefined,
+  hotelId: string
+): {
+  hasInternalPmsData: boolean;
+  remainingRooms: number;
+  roomsSold: number;
+  occupancyPercent: number;
+  dedgePickup: DEdgePickupIndicators;
+  dedgeReservations: DEdgeReservationIndicators;
+  lastPickupDelta: number;
+  pickup3d: number;
+  pickup14d: number;
+  pickup30d: number;
+  leadTimeDaysAvg: number | null;
+  historyCount: number;
+  lastModifiedAt: string | null;
+  lastModifiedBy: string | null;
+  lastSource: string | null;
+  sourcePmsLabel: string;
+} {
+  const historyForDate = getDailyInventoryHistoryForDate(hotelId, dateStr);
+  const hasInternalPmsData = Boolean(invState || opRec);
+
+  if (!hasInternalPmsData) {
+    return {
+      hasInternalPmsData: false,
+      remainingRooms: totalRooms,
+      roomsSold: 0,
+      occupancyPercent: 0,
+      dedgePickup: {
+        currentAvailability: totalRooms,
+        remainingInventoryPercent: 100,
+        roomsSoldOtb: 0,
+        occupancyPercent: 0,
+        pickup1d: 0,
+        pickup3d: 0,
+        pickup7d: 0,
+        pickup14d: 0,
+        cumulativePickup: 0,
+        bookingPace: 'lent',
+        bookingPaceLabel: 'Aucune donnée PMS / dispo saisie',
+        availabilityTrend: 'stable',
+        stockAlert: false,
+      },
+      dedgeReservations: {
+        bookedAccommodationRevenue: 0,
+        cancelledRevenue: 0,
+        netAccommodationRevenue: 0,
+        paidRevenue: 0,
+        unpaidRevenue: 0,
+        bookedRoomsNights: 0,
+        cancellationRatePercent: 0,
+        adrNetEur: 0,
+        adrGrossEur: 0,
+        revparEur: 0,
+        revparTheoreticalCheck: 0,
+        leadTimeDaysAvg: 0,
+        leadTimeDaysMedian: 0,
+        leadTimeMajorityBucket: '0-3j',
+        leadTimeDistribution: {
+          bucket0to3: 0,
+          bucket4to7: 0,
+          bucket8to14: 0,
+          bucket15to30: 0,
+          bucket31to60: 0,
+          bucket61to90: 0,
+          bucketOver90: 0,
+        },
+        adrByChannel: { direct: 0, booking: 0, expedia: 0, gds: 0 },
+      },
+      lastPickupDelta: 0,
+      pickup3d: 0,
+      pickup14d: 0,
+      pickup30d: 0,
+      leadTimeDaysAvg: null,
+      historyCount: historyForDate.length,
+      lastModifiedAt: null,
+      lastModifiedBy: null,
+      lastSource: null,
+      sourcePmsLabel: 'Non importé (saisie dispo possible)',
+    };
+  }
+
+  const effectiveTotal = invState?.totalRooms || (opRec?.totalRooms && opRec.totalRooms > 0 ? opRec.totalRooms : totalRooms);
+  let remainingRooms: number;
+  let roomsSold: number;
+  let occupancyPercent: number;
+
+  if (invState) {
+    remainingRooms = Math.min(effectiveTotal, Math.max(0, invState.availableRooms));
+    roomsSold = Math.min(effectiveTotal, Math.max(0, invState.roomsSold));
+    occupancyPercent = Math.round(invState.occupancyPercent * 10) / 10;
+  } else {
+    const rec = opRec!;
+    if (rec.remainingRooms !== null && Number.isFinite(rec.remainingRooms)) {
+      remainingRooms = Math.min(effectiveTotal, Math.max(0, Math.round(rec.remainingRooms)));
+      roomsSold = rec.roomsSoldOtb !== null ? Math.min(effectiveTotal, Math.max(0, Math.round(rec.roomsSoldOtb))) : Math.max(0, effectiveTotal - remainingRooms);
+    } else if (rec.roomsSoldOtb !== null && Number.isFinite(rec.roomsSoldOtb)) {
+      roomsSold = Math.min(effectiveTotal, Math.max(0, Math.round(rec.roomsSoldOtb)));
+      remainingRooms = Math.max(0, effectiveTotal - roomsSold);
+    } else if (rec.occupancyPercent !== null && Number.isFinite(rec.occupancyPercent)) {
+      roomsSold = Math.min(effectiveTotal, Math.max(0, Math.round((effectiveTotal * rec.occupancyPercent) / 100)));
+      remainingRooms = Math.max(0, effectiveTotal - roomsSold);
+    } else {
+      remainingRooms = effectiveTotal;
+      roomsSold = 0;
+    }
+    occupancyPercent =
+      rec.occupancyPercent !== null && Number.isFinite(rec.occupancyPercent) && invState === undefined
+        ? Math.round(rec.occupancyPercent * 10) / 10
+        : effectiveTotal > 0
+        ? Math.round((roomsSold / effectiveTotal) * 1000) / 10
+        : 0;
+  }
+
+  const pickup1d = invState ? invState.pickup1d : (opRec?.pickup1d ?? 0);
+  const pickup3d = invState ? invState.pickup3d : (opRec?.pickup3d ?? pickup1d);
+  const pickup7d = invState ? invState.pickup7d : (opRec?.pickup7d ?? pickup3d);
+  const pickup14d = invState ? invState.pickup14d : 0;
+  const pickup30d = invState ? invState.pickup30d : 0;
+  const cumulativePickup = invState ? invState.pickupCumulative : pickup7d;
+
+  let bookingPace: DEdgePickupIndicators['bookingPace'] = 'normal';
+  let bookingPaceLabel = 'Rythme observé';
+  if (pickup1d >= 5) {
+    bookingPace = 'tres_rapide';
+    bookingPaceLabel = 'Absorption très rapide';
+  } else if (pickup1d >= 2) {
+    bookingPace = 'rapide';
+    bookingPaceLabel = 'Rythme soutenu';
+  } else if (pickup1d < 0) {
+    bookingPace = 'negatif';
+    bookingPaceLabel = 'Remise en vente / annulation';
+  } else if (pickup1d === 0 && occupancyPercent < 40) {
+    bookingPace = 'lent';
+    bookingPaceLabel = 'Calme';
+  }
+
+  const availabilityTrend: DEdgePickupIndicators['availabilityTrend'] =
+    pickup1d < 0
+      ? 'remise_en_vente'
+      : pickup3d >= 6
+      ? 'forte_baisse'
+      : pickup3d >= 2
+      ? 'baisse_reguliere'
+      : 'stable';
+
+  const dedgePickup: DEdgePickupIndicators = {
+    currentAvailability: remainingRooms,
+    remainingInventoryPercent: effectiveTotal > 0 ? Math.round((remainingRooms / effectiveTotal) * 1000) / 10 : 0,
+    roomsSoldOtb: roomsSold,
+    occupancyPercent,
+    pickup1d,
+    pickup3d,
+    pickup7d,
+    pickup14d,
+    cumulativePickup,
+    bookingPace,
+    bookingPaceLabel,
+    availabilityTrend,
+    stockAlert: remainingRooms <= 8,
+  };
+
+  // Finances & Lead Time réels (zéro valeur inventée)
+  const rawAdr = opRec?.adrNetEur ?? (hasRealBarRate ? currentBarEur : 0);
+  const adrNetEur = Math.round(rawAdr);
+  const netAccommodationRevenue =
+    opRec?.netAccommodationRevenue !== null && opRec?.netAccommodationRevenue !== undefined
+      ? Math.round(opRec.netAccommodationRevenue)
+      : Math.round(roomsSold * adrNetEur);
+  const cancelledRooms = opRec?.cancellationsCount ?? 0;
+  const cancelledRevenue = Math.round(cancelledRooms * adrNetEur);
+  const bookedAccommodationRevenue = netAccommodationRevenue + cancelledRevenue;
+  const cancellationRatePercent =
+    roomsSold + cancelledRooms > 0
+      ? Math.round((cancelledRooms / (roomsSold + cancelledRooms)) * 1000) / 10
+      : 0;
+  const revparEur = effectiveTotal > 0 ? Math.round((netAccommodationRevenue / effectiveTotal) * 10) / 10 : 0;
+
+  const ltAvg = invState?.leadTimeDaysAvg ?? opRec?.leadTimeDaysAvg ?? null;
+  const ltMedian = invState?.leadTimeDaysMedian ?? opRec?.leadTimeDaysAvg ?? null;
+  const ltBucket =
+    invState?.leadTimeMajorityBucket ??
+    (ltAvg !== null ? classifyLeadTimeBucket(ltAvg) : '0-3j');
+  const ltDist = invState?.leadTimeDistribution ?? {
+    bucket0to3: ltBucket === '0-3j' ? 100 : 0,
+    bucket4to7: ltBucket === '4-7j' ? 100 : 0,
+    bucket8to14: ltBucket === '8-14j' ? 100 : 0,
+    bucket15to30: ltBucket === '15-30j' ? 100 : 0,
+    bucket31to60: ltBucket === '31-60j' ? 100 : 0,
+    bucket61to90: ltBucket === '61-90j' ? 100 : 0,
+    bucketOver90: ltBucket === '>90j' ? 100 : 0,
+  };
+
+  const dedgeReservations: DEdgeReservationIndicators = {
+    bookedAccommodationRevenue,
+    cancelledRevenue,
+    netAccommodationRevenue,
+    paidRevenue: netAccommodationRevenue,
+    unpaidRevenue: 0,
+    bookedRoomsNights: roomsSold,
+    cancellationRatePercent,
+    adrNetEur,
+    adrGrossEur: adrNetEur,
+    revparEur,
+    revparTheoreticalCheck: Math.round((adrNetEur * (occupancyPercent / 100)) * 10) / 10,
+    leadTimeDaysAvg: ltAvg ?? 0,
+    leadTimeDaysMedian: ltMedian ?? 0,
+    leadTimeMajorityBucket: ltBucket,
+    leadTimeDistribution: ltDist,
+    adrByChannel: {
+      direct: adrNetEur,
+      booking: adrNetEur,
+      expedia: adrNetEur,
+      gds: adrNetEur,
+    },
+  };
+
+  const sourceParts: string[] = [];
+  if (invState) {
+    sourceParts.push(
+      invState.lastSource === 'manual'
+        ? `Dispo manuelle (${invState.updatedBy})`
+        : `Supabase (${invState.lastSource})`
+    );
+  }
+  if (opRec) {
+    sourceParts.push(`Import ${opRec.sourceType.toUpperCase()} (${opRec.fileName})`);
+  }
+
+  return {
+    hasInternalPmsData: true,
+    remainingRooms,
+    roomsSold,
+    occupancyPercent,
+    dedgePickup,
+    dedgeReservations,
+    lastPickupDelta: invState ? invState.lastPickupDelta : (opRec?.pickup1d ?? 0),
+    pickup3d,
+    pickup14d,
+    pickup30d,
+    leadTimeDaysAvg: ltAvg,
+    historyCount: historyForDate.length,
+    lastModifiedAt: invState?.updatedAt ?? null,
+    lastModifiedBy: invState?.updatedBy ?? null,
+    lastSource: invState?.lastSource ?? (opRec ? 'excel_import' : null),
+    sourcePmsLabel: sourceParts.join(' + '),
+  };
+}
+
+export function generateContinuous90DaysData(
+  hotel?: Hotel,
+  eventsOverride?: EventItem[]
+): DailyRateIntelligence[] {
   const days: DailyRateIntelligence[] = [];
   const frenchDays = ['Dimanche', 'Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi'];
 
   const hotelId = hotel?.id || 'hotel-opera';
-  const hotelCity = hotel?.city || 'Paris';
-  const hotelBaseAdr = hotel?.baseADR || 260;
   const totalRooms = hotel?.roomCount || HOTEL_TOTAL_ROOMS;
   const rmsConfig = hotel
     ? getHotelRMSConfig(hotel)
@@ -1218,175 +1766,247 @@ export function generateContinuous90DaysData(hotel?: Hotel): DailyRateIntelligen
       });
 
   const activeCompsetProfiles: CompetitorProfileConfig[] = rmsConfig.compSet.filter((c) => c.isActive).slice(0, 10);
+  const activeLhDataset = getActiveImportedLighthouseDataset(hotelId);
+  const lhRecordMap = getImportedLighthouseRecordMap(hotelId);
+  const centralSummaries = getAllCentralizedCompetitiveSummaries(hotelId);
+  const centralMap = new Map<string, CentralizedDayMarketSummary>();
+  centralSummaries.forEach((s) => centralMap.set(s.dateStr, s));
+  const opRecordMap = getOperationalRecordMap(hotelId);
+  const invStateMap = getDailyInventoryStateMap(hotelId);
 
-  const todayStr = getTodayDateStr();
-  // Fenêtre continue : 15 jours avant aujourd'hui → +100 jours à venir (couvre aujourd'hui + 95j+ quel que soit le jour d'ouverture)
-  const baseDate = new Date(`${addDaysIso(todayStr, -15)}T12:00:00Z`);
-  const totalDays = 115;
+  const hasRealDataForHotel =
+    centralMap.size > 0 || lhRecordMap.size > 0 || opRecordMap.size > 0 || invStateMap.size > 0;
 
-  for (let i = 0; i < totalDays; i++) {
-    const curDate = new Date(baseDate);
-    curDate.setUTCDate(baseDate.getUTCDate() + i);
-    const dateStr = curDate.toISOString().split('T')[0];
+  // Exigence stricte : aucune donnée fictive ni date générée à blanc sans source réelle importée ou saisie
+  if (!hasRealDataForHotel) {
+    return [];
+  }
+
+  const dateSet = new Set<string>();
+  centralMap.forEach((_, d) => dateSet.add(d));
+  lhRecordMap.forEach((_, d) => dateSet.add(d));
+  opRecordMap.forEach((_, d) => dateSet.add(d));
+  invStateMap.forEach((_, d) => dateSet.add(d));
+
+  const orderedDates = Array.from(dateSet).sort((a, b) => a.localeCompare(b));
+  const dataSignature = computeHotelDataSignature(hotel);
+
+  for (let i = 0; i < orderedDates.length; i++) {
+    const dateStr = orderedDates[i];
+    const curDate = new Date(`${dateStr}T12:00:00Z`);
     const dayOfWeek = frenchDays[curDate.getUTCDay()];
     const isWeekend = curDate.getUTCDay() === 5 || curDate.getUTCDay() === 6;
 
-    const ctx = resolveDestinationEventContext(dateStr, hotelCity, isWeekend);
-    const { eventTitle, eventCategory, expectedAttendance, rmScore, demandLevel } = ctx;
+    const lhImported = lhRecordMap.get(dateStr);
+    const centralSummary = centralMap.get(dateStr) ?? getCentralizedCompetitiveSummaryForDate(hotelId, dateStr);
+    const opRec = opRecordMap.get(dateStr);
+    const invState = invStateMap.get(dateStr);
 
-    // Tarif commercialisé actuel de l'hôtel ajusté selon son baseADR configuré
-    const demandBarRatio =
-      demandLevel === 'exceptionnel'
-        ? dateStr === '2026-12-31'
-          ? 1.24
-          : 1.08
-        : demandLevel === 'tres_fort'
-        ? 1.02
-        : demandLevel === 'eleve'
-        ? 0.96
-        : isWeekend
-        ? 0.98
-        : 0.89;
+    // Événements réels uniquement (issus des événements passés ou du fichier Lighthouse importé)
+    const matchedRealEvent =
+      eventsOverride && eventsOverride.length > 0
+        ? eventsOverride
+            .filter(
+              (ev) =>
+                ev.category !== 'vacances_scolaires' &&
+                dateStr >= ev.startDate &&
+                dateStr <= (ev.endDate || ev.startDate)
+            )
+            .sort((a, b) => (b.scoreBreakdown?.finalRMScore ?? 0) - (a.scoreBreakdown?.finalRMScore ?? 0))[0]
+        : undefined;
 
-    let currentBar = Math.round((hotelBaseAdr * demandBarRatio) / 5) * 5;
-    currentBar = Math.max(rmsConfig.rmRules.barFloorEur, Math.min(rmsConfig.rmRules.barCeilingEur, currentBar));
+    const eventTitle = matchedRealEvent?.title || opRec?.eventName || undefined;
+    const eventCategory = matchedRealEvent?.category;
+    const expectedAttendance = matchedRealEvent?.expectedAttendance;
 
-    const eventMultiplier =
-      demandLevel === 'exceptionnel' ? 1.36 : demandLevel === 'tres_fort' ? 1.24 : demandLevel === 'eleve' ? 1.13 : 1.0;
-    const weekendAdd = isWeekend ? Math.round(hotelBaseAdr * 0.08) : 0;
+    const effectiveDemandIndex =
+      lhImported?.demandIndexFromFile ??
+      lhImported?.demandIndex ??
+      centralSummary?.demandIndex ??
+      (opRec?.occupancyPercent !== null && opRec?.occupancyPercent !== undefined
+        ? Math.round(opRec.occupancyPercent)
+        : invState
+        ? Math.round(invState.occupancyPercent)
+        : null);
 
-    // Simulation réaliste des concurrents (jusqu'à 10) avec états Épuisé / Restriction / Non disponible (rateEur = null)
-    const competitors: CompetitorRateInfo[] = activeCompsetProfiles.map((cb, idx) => {
-      const hash = (i * 7 + idx * 13) % 29;
-      const isSoldOut =
-        demandLevel === 'exceptionnel'
-          ? (dateStr === '2026-12-31' || dateStr === '2026-11-25' ? idx % 3 === 0 : idx === 0 || idx === 3 || (idx === 7 && hash % 2 === 0))
-          : demandLevel === 'tres_fort'
-          ? idx === 0 || (idx === 5 && hash < 10)
-          : demandLevel === 'eleve' && hash < 3;
+    const hasRealDemand = effectiveDemandIndex !== null && effectiveDemandIndex !== undefined;
+    const rmScore = hasRealDemand
+      ? Number(effectiveDemandIndex)
+      : matchedRealEvent?.scoreBreakdown?.finalRMScore;
 
-      const isUnavailable = !isSoldOut && hash === 27 && idx >= 6;
-      const isRestrictedUnpriced = !isSoldOut && !isUnavailable && hash === 25 && idx % 4 === 1;
-      const hasLOS2Price = !isSoldOut && !isUnavailable && !isRestrictedUnpriced && isWeekend && idx % 5 === 2;
+    const demandLevel: DailyRateIntelligence['demandLevel'] = lhImported
+      ? mapLighthouseDemandToRM(lhImported.demandLevel, lhImported.demandIndex)
+      : hasRealDemand
+      ? Number(effectiveDemandIndex) >= 90
+        ? 'exceptionnel'
+        : Number(effectiveDemandIndex) >= 75
+        ? 'tres_fort'
+        : Number(effectiveDemandIndex) >= 60
+        ? 'eleve'
+        : Number(effectiveDemandIndex) >= 40
+        ? 'modere'
+        : 'faible'
+      : 'modere';
 
-      if (isSoldOut) {
+    // Tarif BAR réel de notre établissement (jamais de ratio fictif)
+    let currentBar = 0;
+    if (opRec?.currentBarEur && opRec.currentBarEur > 0) {
+      currentBar = Math.round(opRec.currentBarEur);
+    } else if (centralSummary?.referenceHotelRateEur && centralSummary.referenceHotelRateEur > 0) {
+      currentBar = Math.round(centralSummary.referenceHotelRateEur);
+    } else if (
+      lhImported &&
+      lhImported.folkestone.status === 'disponible' &&
+      typeof lhImported.folkestone.rate === 'number' &&
+      lhImported.folkestone.rate > 0
+    ) {
+      currentBar = Math.round(lhImported.folkestone.rate);
+    } else if (opRec?.adrNetEur && opRec.adrNetEur > 0) {
+      currentBar = Math.round(opRec.adrNetEur);
+    }
+    const hasRealBarRate = currentBar > 0;
+
+    // Concurrents réels uniquement (jamais de concurrents simulés)
+    let competitors: CompetitorRateInfo[] = [];
+    if (centralSummary && centralSummary.hasRealData && centralSummary.competitors.length > 0) {
+      competitors = centralSummary.competitors.slice(0, 12).map((cc) => {
+        const ccNorm = cc.competitorName.toLowerCase();
+        const profile = activeCompsetProfiles.find((p) => {
+          const pNorm = p.name.toLowerCase();
+          return pNorm === ccNorm || pNorm.includes(ccNorm) || ccNorm.includes(pNorm);
+        });
+        const mapped = mapLighthouseStatusToCompset(cc.status);
+        const numericRate =
+          cc.status === 'disponible' && typeof cc.rateEur === 'number' && cc.rateEur > 0 ? cc.rateEur : null;
+
         return {
-          hotelName: cb.name,
-          rateEur: null,
-          isSoldOut: true,
-          availabilityStatus: 'epuise',
-          stars: cb.stars,
-          roomType: cb.defaultRoomType,
-          cancellationPolicy: cb.cancellationPolicy,
-          breakfastIncluded: cb.breakfastIncluded,
-          isFullyComparable: cb.isFullyComparable,
-          nonComparableReason: cb.nonComparableReason,
-          evolution1dEur: null,
-          evolution3dEur: null,
-          evolution7dEur: null,
+          hotelName: cc.competitorName,
+          rateEur: numericRate,
+          isSoldOut: mapped.isSoldOut,
+          availabilityStatus: mapped.availabilityStatus,
+          restrictionLabel: mapped.restrictionLabel,
+          stars: profile?.stars ?? cc.stars ?? 4,
+          roomType: cc.roomType || profile?.defaultRoomType || 'Standard',
+          ratePlan: cc.ratePlan,
+          bookingConditions: cc.bookingConditions,
+          cancellationPolicy: cc.cancellationPolicy || profile?.cancellationPolicy,
+          breakfastIncluded: cc.breakfastIncluded ?? profile?.breakfastIncluded,
+          losNights: cc.losNights,
+          occupancyGuests: cc.occupancyGuests,
+          observedAt: cc.observedAt,
+          isFullyComparable: mapped.isComparable ? (profile?.isFullyComparable ?? true) : false,
+          nonComparableReason: mapped.restrictionLabel
+            ? `${mapped.restrictionLabel} (${cc.sourceProvider})`
+            : profile?.nonComparableReason,
+          evolution1dEur: cc.evolutions['1d'].deltaEur,
+          evolution3dEur: cc.evolutions['3d'].deltaEur,
+          evolution7dEur: cc.evolutions['7d'].deltaEur,
+          evolution14dEur: cc.evolutions['14d'].deltaEur,
+          evolution30dEur: cc.evolutions['30d'].deltaEur,
+          evolutions: cc.evolutions,
         };
-      }
+      });
+    } else if (lhImported && lhImported.competitors.length > 0) {
+      competitors = lhImported.competitors.slice(0, 10).map((lc) => {
+        const lcNorm = lc.name.toLowerCase();
+        const profile = activeCompsetProfiles.find((p) => {
+          const pNorm = p.name.toLowerCase();
+          return pNorm === lcNorm || pNorm.includes(lcNorm) || lcNorm.includes(pNorm);
+        });
+        const mapped = mapLighthouseStatusToCompset(lc.status);
+        const numericRate =
+          lc.status === 'disponible' && typeof lc.rate === 'number' && lc.rate > 0 ? lc.rate : null;
 
-      if (isUnavailable) {
         return {
-          hotelName: cb.name,
-          rateEur: null,
-          isSoldOut: false,
-          availabilityStatus: 'non_disponible',
-          stars: cb.stars,
-          roomType: cb.defaultRoomType,
-          cancellationPolicy: cb.cancellationPolicy,
-          breakfastIncluded: cb.breakfastIncluded,
-          isFullyComparable: cb.isFullyComparable,
-          nonComparableReason: cb.nonComparableReason,
-          evolution1dEur: null,
-          evolution3dEur: null,
-          evolution7dEur: null,
+          hotelName: lc.name,
+          rateEur: numericRate,
+          isSoldOut: mapped.isSoldOut,
+          availabilityStatus: mapped.availabilityStatus,
+          restrictionLabel: mapped.restrictionLabel,
+          stars: profile?.stars ?? lc.stars ?? 4,
+          roomType: lc.roomType || profile?.defaultRoomType || 'Standard',
+          ratePlan: lc.ratePlan,
+          bookingConditions: lc.bookingConditions,
+          cancellationPolicy: lc.cancellationPolicy || profile?.cancellationPolicy,
+          breakfastIncluded: lc.breakfastIncluded ?? profile?.breakfastIncluded,
+          losNights: lc.losNights,
+          occupancyGuests: lc.occupancyGuests,
+          observedAt: lc.observedAt,
+          isFullyComparable: mapped.isComparable ? (profile?.isFullyComparable ?? true) : false,
+          nonComparableReason: mapped.restrictionLabel
+            ? `${mapped.restrictionLabel} (import Lighthouse)`
+            : profile?.nonComparableReason,
+          evolution1dEur: lc.evolution1d,
+          evolution3dEur: lc.evolution3d,
+          evolution7dEur: lc.evolution7d,
+          evolution14dEur: lc.evolution14d ?? null,
+          evolution30dEur: lc.evolution30d ?? null,
+          evolutions: lc.evolutions,
         };
-      }
+      });
+    }
 
-      if (isRestrictedUnpriced) {
-        return {
-          hotelName: cb.name,
-          rateEur: null,
-          isSoldOut: false,
-          availabilityStatus: 'restriction',
-          restrictionLabel: 'Min Stay 3n (Fermé 1n)',
-          stars: cb.stars,
-          roomType: cb.defaultRoomType,
-          cancellationPolicy: cb.cancellationPolicy,
-          breakfastIncluded: cb.breakfastIncluded,
-          isFullyComparable: false,
-          nonComparableReason: 'Restriction LOS 3 nuits minimum — non comparable à 1 nuit',
-          evolution1dEur: null,
-          evolution3dEur: null,
-          evolution7dEur: null,
-        };
-      }
+    // 1. Indicateurs Lighthouse (calculés uniquement sur les concurrents réels exploitables)
+    const lighthouse = computeLighthouseIndicators(currentBar, competitors, isWeekend, demandLevel, centralSummary);
 
-      const rawRate = Math.round((cb.baseRateEur * eventMultiplier + weekendAdd + ((idx % 4) - 1) * 5) / 5) * 5;
-      const evo1d = demandLevel === 'exceptionnel' ? 20 : demandLevel === 'tres_fort' ? 10 : ((i + idx) % 6 === 0 ? -10 : (idx % 2 === 0 ? 5 : 0));
-      const evo3d = Math.round(evo1d * 1.8);
-      const evo7d = Math.round(evo1d * 3.1);
+    // 2. Disponibilités, Pickup multi-horizons, Lead Time & Réservations réels (Supabase + Imports)
+    const invRes = buildRealInventoryAndReservations(
+      dateStr,
+      totalRooms,
+      currentBar,
+      hasRealBarRate,
+      invState,
+      opRec,
+      hotelId
+    );
 
-      return {
-        hotelName: cb.name,
-        rateEur: rawRate,
-        isSoldOut: false,
-        availabilityStatus: hasLOS2Price ? 'restriction' : 'disponible',
-        restrictionLabel: hasLOS2Price ? 'LOS 2n appliqué' : undefined,
-        stars: cb.stars,
-        roomType: cb.defaultRoomType,
-        cancellationPolicy: cb.cancellationPolicy,
-        breakfastIncluded: cb.breakfastIncluded,
-        isFullyComparable: hasLOS2Price ? false : cb.isFullyComparable,
-        nonComparableReason: hasLOS2Price ? 'Tarif soumis à séjour minimum 2 nuits' : cb.nonComparableReason,
-        evolution1dEur: evo1d,
-        evolution3dEur: evo3d,
-        evolution7dEur: evo7d,
-      };
-    });
-
-    // 1. Indicateurs Lighthouse (calculés sur les concurrents exploitables uniquement)
-    const lighthouse = computeLighthouseIndicators(currentBar, competitors, isWeekend, demandLevel);
-
-    // 2. Disponibilités & Pickup D-EDGE adaptés à la capacité réelle de l'hôtel
-    const occTargetRatio = Math.min(0.96, Math.max(0.45, 0.56 + (rmScore / 100) * 0.36));
-    const roomsSold = Math.min(totalRooms, Math.round(totalRooms * occTargetRatio));
-    const remainingRooms = Math.max(0, totalRooms - roomsSold);
-    const dedgePickup = computeDEdgePickup(remainingRooms, totalRooms, demandLevel, isWeekend);
-
-    // 3. Réservations, CA, ADR & RevPAR D-EDGE
-    const dedgeReservations = computeDEdgeReservations(dateStr, currentBar, roomsSold, totalRooms, demandLevel, isWeekend);
-
-    // 4. Moteur de Recommandation RM piloté par la config de l'hôtel
+    // 3. Moteur de Recommandation RM basé uniquement sur les données réelles disponibles
     const rmRecommendation = computeRMEngineRecommendation(
       dateStr,
       currentBar,
       lighthouse.compsetMedianEur,
       lighthouse.compsetMinEur,
       lighthouse.compsetMaxEur,
-      dedgePickup.occupancyPercent,
-      remainingRooms,
-      dedgePickup.pickup1d,
+      invRes.dedgePickup.occupancyPercent,
+      invRes.remainingRooms,
+      invRes.dedgePickup.pickup1d,
       demandLevel,
       isWeekend,
-      rmScore,
+      rmScore ?? 50,
       lighthouse.soldOutCount,
       rmsConfig.rmRules,
-      lighthouse.exploitableCount
+      lighthouse.exploitableCount,
+      centralSummary
+        ? {
+            hasRealData: centralSummary.hasRealData,
+            hikesCount1d: centralSummary.hikesCount1d,
+            dropsCount1d: centralSummary.dropsCount1d,
+            hikesCount7d: centralSummary.hikesCount7d,
+            dropsCount7d: centralSummary.dropsCount7d,
+            significantVariationsCount: centralSummary.significantMovements.length,
+            pressureScore: centralSummary.pressureScore,
+            lastObservedAt: centralSummary.lastObservedAt,
+            sourceFileName: centralSummary.sourceFileName,
+          }
+        : undefined
     );
 
-    // Typologies dynamiques de chambres depuis rmsSettingsService
     const roomCategories: RoomCategoryDetail[] = rmsConfig.roomTypologies.slice(0, 3).map((typ) => ({
       category: (typ.code === 'suite' ? 'deluxe_famille' : typ.code) as RoomCategory,
       name: typ.name,
       totalRooms: typ.totalRooms,
-      availableRooms: Math.round(remainingRooms * (typ.weightPercent / 100)),
-      currentBarEur: currentBar + typ.baseOffsetEur,
+      availableRooms: Math.round(invRes.remainingRooms * (typ.weightPercent / 100)),
+      currentBarEur: hasRealBarRate ? currentBar + typ.baseOffsetEur : 0,
       suggestedBarEur: rmRecommendation.suggestedBarEur + typ.baseOffsetEur,
-      adrNetEur: dedgeReservations.adrNetEur + typ.baseOffsetEur,
+      adrNetEur: invRes.dedgeReservations.adrNetEur > 0 ? invRes.dedgeReservations.adrNetEur + typ.baseOffsetEur : 0,
     }));
+
+    const sourceLighthouseLabel =
+      centralSummary?.hasRealData && centralSummary.sourceFileName
+        ? `Base Centralisée (${centralSummary.sourceFileName})`
+        : lhImported && activeLhDataset
+        ? `Import Lighthouse (${activeLhDataset.metadata.fileName})`
+        : 'Aucune veille Lighthouse importée';
 
     days.push({
       id: `rate-${hotelId}-${dateStr}`,
@@ -1401,8 +2021,8 @@ export function generateContinuous90DaysData(hotel?: Hotel): DailyRateIntelligen
       rmScore,
       demandLevel,
       currentBarEur: currentBar,
-      currentMinStay: isWeekend ? rmsConfig.rmRules.weekendMinStay : rmsConfig.rmRules.defaultMinStay,
-      currentStopSell: false,
+      currentMinStay: opRec?.minStay ?? (isWeekend ? rmsConfig.rmRules.weekendMinStay : rmsConfig.rmRules.defaultMinStay),
+      currentStopSell: Boolean(opRec?.stopSell) || (invRes.hasInternalPmsData && invRes.remainingRooms <= 0),
       lighthouse,
       compsetMinEur: lighthouse.compsetMinEur,
       compsetMedianEur: lighthouse.compsetMedianEur,
@@ -1411,20 +2031,34 @@ export function generateContinuous90DaysData(hotel?: Hotel): DailyRateIntelligen
       compsetTotalCount: competitors.length,
       competitors,
       rateIndexVsCompset:
-        lighthouse.hasExploitableCompset && lighthouse.compsetMedianEur > 0
+        hasRealBarRate && lighthouse.hasExploitableCompset && lighthouse.compsetMedianEur > 0
           ? Math.round((currentBar / lighthouse.compsetMedianEur) * 1000) / 10
-          : 100,
-      gapVsMedianEur: lighthouse.hasExploitableCompset ? currentBar - lighthouse.compsetMedianEur : 0,
-      sourceLighthouse: `Lighthouse Rate Insight API (${lighthouse.exploitableSummary})`,
-      dedgePickup,
-      totalRooms,
-      remainingRooms,
-      occupancyPercent: dedgePickup.occupancyPercent,
-      roomsSoldOtb: roomsSold,
-      pickup24h: dedgePickup.pickup1d,
-      pickup7d: dedgePickup.pickup7d,
-      sourcePmsDedge: 'D-EDGE CRS + PMS Connecté',
-      dedgeReservations,
+          : 0,
+      gapVsMedianEur: hasRealBarRate && lighthouse.hasExploitableCompset ? currentBar - lighthouse.compsetMedianEur : 0,
+      sourceLighthouse: sourceLighthouseLabel,
+      dedgePickup: invRes.dedgePickup,
+      totalRooms: invState?.totalRooms || opRec?.totalRooms || totalRooms,
+      remainingRooms: invRes.remainingRooms,
+      occupancyPercent: invRes.occupancyPercent,
+      roomsSoldOtb: invRes.roomsSold,
+      lastPickupDelta: invRes.lastPickupDelta,
+      pickup24h: invRes.dedgePickup.pickup1d,
+      pickup3d: invRes.pickup3d,
+      pickup7d: invRes.dedgePickup.pickup7d,
+      pickup14d: invRes.pickup14d,
+      pickup30d: invRes.pickup30d,
+      leadTimeDaysAvg: invRes.leadTimeDaysAvg,
+      sourcePmsDedge: invRes.sourcePmsLabel,
+      isRealUploadedDate: true,
+      hasRealBarRate,
+      hasRealDemand,
+      hasInternalPmsData: invRes.hasInternalPmsData,
+      dataSignature,
+      inventoryHistoryCount: invRes.historyCount,
+      lastInventoryModifiedAt: invRes.lastModifiedAt,
+      lastInventoryModifiedBy: invRes.lastModifiedBy,
+      lastInventorySource: invRes.lastSource,
+      dedgeReservations: invRes.dedgeReservations,
       rmRecommendation,
       suggestedBarEur: rmRecommendation.suggestedBarEur,
       deltaVsCurrentEur: rmRecommendation.deltaVsCurrentEur,
@@ -1435,7 +2069,7 @@ export function generateContinuous90DaysData(hotel?: Hotel): DailyRateIntelligen
       confidenceScore: rmRecommendation.confidenceScore,
       justification: rmRecommendation.epistemologicalExplanation.recommandationAction,
       compressionAlert: lighthouse.soldOutCount >= 2 || demandLevel === 'exceptionnel',
-      underpricedAlert: lighthouse.hasExploitableCompset && currentBar < lighthouse.compsetMedianEur - 25,
+      underpricedAlert: hasRealBarRate && lighthouse.hasExploitableCompset && currentBar < lighthouse.compsetMedianEur - 25,
       status: 'pending',
       roomCategories,
     });
@@ -1448,7 +2082,7 @@ export function generateContinuous90DaysData(hotel?: Hotel): DailyRateIntelligen
 // STOCKAGE LOCAL, VALIDATION HUMAINE & AUDIT TRAIL (Section 9)
 // -------------------------------------------------------------
 
-const STORAGE_PREFIX = 'flowtym_pricing_intelligence_v3_';
+const STORAGE_PREFIX = 'flowtym_pricing_intelligence_v4_';
 const AUDIT_STORAGE_KEY = 'flowtym_rm_decision_audit_log_v2';
 const RULES_STORAGE_KEY = 'flowtym_rm_learned_calibration_rules_v2';
 const riMemoryStore = new Map<string, string>();
@@ -1471,80 +2105,117 @@ function riStorageSet(key: string, val: string): void {
   riMemoryStore.set(key, val);
 }
 
-export function getRateIntelligenceRecords(hotelOrId: string | Hotel = 'hotel-opera'): DailyRateIntelligence[] {
-  const hotelId = typeof hotelOrId === 'string' ? hotelOrId : hotelOrId.id;
-  const hotelObj = typeof hotelOrId === 'string' ? undefined : hotelOrId;
-  const todayStr = getTodayDateStr();
-  const minRequiredFutureEnd = addDaysIso(todayStr, 45);
-
+function readCachedRecordsUnsafe(hotelId: string): DailyRateIntelligence[] {
   try {
     const raw = riStorageGet(`${STORAGE_PREFIX}${hotelId}`);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        const maxCachedDate = parsed.reduce<string>(
-          (m, r) => (r?.dateStr && r.dateStr > m ? r.dateStr : m),
-          ''
-        );
-        if (maxCachedDate >= minRequiredFutureEnd) {
-          return parsed;
-        }
-      }
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function mergeHumanDecisionPreservingLiveMetrics(
+  rec: DailyRateIntelligence,
+  prev?: DailyRateIntelligence
+): DailyRateIntelligence {
+  if (!prev || prev.status === 'pending') return rec;
+  const isAppliedOrModified = prev.status === 'applied' || prev.status === 'modified';
+  const effectiveBar = isAppliedOrModified && (prev.appliedRateEur ?? prev.currentBarEur) > 0
+    ? (prev.appliedRateEur ?? prev.currentBarEur)
+    : rec.currentBarEur;
+  const effectiveMinStay = isAppliedOrModified ? (prev.appliedMinStay ?? rec.currentMinStay) : rec.currentMinStay;
+  return {
+    ...rec,
+    status: prev.status,
+    hasRealBarRate: isAppliedOrModified ? effectiveBar > 0 : rec.hasRealBarRate,
+    appliedRateEur: prev.appliedRateEur,
+    appliedMinStay: prev.appliedMinStay,
+    currentBarEur: effectiveBar,
+    currentMinStay: effectiveMinStay,
+    deltaVsCurrentEur: isAppliedOrModified ? 0 : rec.deltaVsCurrentEur,
+    deltaVsCurrentPercent: isAppliedOrModified ? 0 : rec.deltaVsCurrentPercent,
+    underpricedAlert: isAppliedOrModified ? false : rec.underpricedAlert,
+    decisionNote: prev.decisionNote,
+    decisionReasonCode: prev.decisionReasonCode,
+    lastDecisionAt: prev.lastDecisionAt,
+    decidedBy: prev.decidedBy,
+  };
+}
+
+export function getRateIntelligenceRecords(
+  hotelOrId: string | Hotel = 'hotel-opera',
+  eventsOverride?: EventItem[]
+): DailyRateIntelligence[] {
+  const hotelId = typeof hotelOrId === 'string' ? hotelOrId : hotelOrId.id;
+  const hotelObj = typeof hotelOrId === 'string' ? undefined : hotelOrId;
+  const expectedSig = computeHotelDataSignature(hotelObj || ({ id: hotelId } as Hotel));
+
+  try {
+    const parsed = readCachedRecordsUnsafe(hotelId);
+    if (parsed.length > 0 && parsed.every((r) => r?.dataSignature === expectedSig)) {
+      return parsed;
     }
   } catch (e) {
     console.error('Failed to load rate intelligence records', e);
   }
 
-  const generated = generateContinuous90DaysData(hotelObj).map((item) => ({
-    ...item,
-    hotelId,
-  }));
-  saveRateIntelligenceRecords(hotelId, generated);
+  const prevDecisions = new Map(
+    readCachedRecordsUnsafe(hotelId)
+      .filter((r) => r && r.status && r.status !== 'pending')
+      .map((r) => [r.dateStr, r])
+  );
+
+  const generated = generateContinuous90DaysData(hotelObj, eventsOverride).map((item) =>
+    mergeHumanDecisionPreservingLiveMetrics({ ...item, hotelId }, prevDecisions.get(item.dateStr))
+  );
+  saveRateIntelligenceRecords(hotelId, generated, false);
   return generated;
 }
 
 /**
- * Recalcule la grille tarifaire d'un hôtel après modification des paramètres (CompSet, Plancher/Plafond, Chambres, Stratégie)
+ * Recalcule la grille tarifaire d'un hôtel après modification des paramètres ou des disponibilités
  * tout en préservant les décisions déjà validées/modifiées/refusées par le Revenue Manager.
  */
-export function recalculateHotelRateIntelligence(hotel: Hotel): DailyRateIntelligence[] {
-  const existing = getRateIntelligenceRecords(hotel);
+export function recalculateHotelRateIntelligence(
+  hotel: Hotel,
+  eventsOverride?: EventItem[],
+  notify: boolean = true
+): DailyRateIntelligence[] {
+  const existing = readCachedRecordsUnsafe(hotel.id);
   const decisionsByDate = new Map(
     existing
       .filter((r) => r.status !== 'pending')
       .map((r) => [r.dateStr, r])
   );
 
-  const fresh = generateContinuous90DaysData(hotel).map((rec) => {
-    const prev = decisionsByDate.get(rec.dateStr);
-    if (!prev) return rec;
-    return {
-      ...rec,
-      status: prev.status,
-      appliedRateEur: prev.appliedRateEur,
-      appliedMinStay: prev.appliedMinStay,
-      currentBarEur: prev.currentBarEur,
-      currentMinStay: prev.currentMinStay,
-      decisionNote: prev.decisionNote,
-      decisionReasonCode: prev.decisionReasonCode,
-      lastDecisionAt: prev.lastDecisionAt,
-      decidedBy: prev.decidedBy,
-    };
-  });
+  const fresh = generateContinuous90DaysData(hotel, eventsOverride).map((rec) =>
+    mergeHumanDecisionPreservingLiveMetrics(rec, decisionsByDate.get(rec.dateStr))
+  );
 
-  saveRateIntelligenceRecords(hotel.id, fresh);
+  saveRateIntelligenceRecords(hotel.id, fresh, notify);
   return fresh;
 }
 
-export function saveRateIntelligenceRecords(hotelId: string, records: DailyRateIntelligence[]): void {
+export function saveRateIntelligenceRecords(
+  hotelId: string,
+  records: DailyRateIntelligence[],
+  notify: boolean = true
+): void {
   try {
     riStorageSet(`${STORAGE_PREFIX}${hotelId}`, JSON.stringify(records));
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('flowtym:rms-data-updated', {
-          detail: { hotelId, domain: 'pricing', timestamp: new Date().toISOString() },
-        })
-      );
+    if (notify && typeof window !== 'undefined') {
+      const timestamp = new Date().toISOString();
+      window.setTimeout(() => {
+        window.dispatchEvent(
+          new CustomEvent('flowtym:rms-data-updated', {
+            detail: { hotelId, domain: 'pricing', timestamp },
+          })
+        );
+      }, 0);
     }
   } catch (e) {
     console.error('Failed to save rate intelligence records', e);
@@ -1722,14 +2393,39 @@ export function rejectRateSuggestion(
 }
 
 // Validation groupée
-export function applyAllRateSuggestions(hotelId: string): { updated: DailyRateIntelligence[]; count: number } {
+export function applyAllRateSuggestions(
+  hotelId: string,
+  userEmail: string = 'wali.larabi@flowtym.com'
+): { updated: DailyRateIntelligence[]; count: number } {
   const records = getRateIntelligenceRecords(hotelId);
+  const now = new Date().toISOString();
   const formattedTime = new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) + ' le ' + new Date().toLocaleDateString('fr-FR');
   let count = 0;
 
   const updated = records.map((rec) => {
-    if (rec.status === 'applied') return rec;
+    if (rec.status === 'applied' || !rec.hasRealBarRate) return rec;
     count++;
+    recordDecisionAudit({
+      id: `audit-${Date.now()}-${rec.dateStr}-${count}`,
+      recordId: rec.id,
+      hotelId,
+      dateStr: rec.dateStr,
+      action: 'accept',
+      originalRateEur: rec.currentBarEur,
+      suggestedRateEur: rec.suggestedBarEur,
+      finalRateEur: rec.suggestedBarEur,
+      originalMinStay: rec.currentMinStay,
+      finalMinStay: rec.suggestedMinStay,
+      reasonText: `Validation groupée : alignement sur ${rec.suggestedBarEur}€`,
+      userEmail,
+      timestamp: now,
+      snapshotContext: {
+        occupancyPercent: rec.occupancyPercent,
+        compsetMedianEur: rec.compsetMedianEur,
+        pickup1d: rec.pickup24h,
+        demandLevel: rec.demandLevel,
+      },
+    });
     return {
       ...rec,
       status: 'applied' as const,
@@ -1739,6 +2435,7 @@ export function applyAllRateSuggestions(hotelId: string): { updated: DailyRateIn
       currentMinStay: rec.suggestedMinStay,
       decisionNote: `Validation groupée : alignement sur ${rec.suggestedBarEur}€`,
       lastDecisionAt: formattedTime,
+      decidedBy: userEmail,
       deltaVsCurrentEur: 0,
       deltaVsCurrentPercent: 0,
       underpricedAlert: false,
@@ -1761,66 +2458,18 @@ export function recordDecisionAudit(entry: RMDecisionAuditRecord): void {
 }
 
 export function getDecisionAuditLog(): RMDecisionAuditRecord[] {
-  const todayStr = getTodayDateStr();
   try {
     const raw = localStorage.getItem(AUDIT_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.some((e: RMDecisionAuditRecord) => e.dateStr >= todayStr)) {
+      if (Array.isArray(parsed)) {
         return parsed;
       }
     }
   } catch (e) {
     console.error('Failed to get decision audit log', e);
   }
-  const dPeak = addDaysIso(todayStr, 9);
-  const dNear = addDaysIso(todayStr, 3);
-  // Logs initiaux calibrés sur des échéances actives à partir d'aujourd'hui
-  return [
-    {
-      id: 'audit-init-1',
-      recordId: `rate-${dPeak}`,
-      hotelId: 'hotel-opera',
-      dateStr: dPeak,
-      action: 'accept',
-      originalRateEur: 265,
-      suggestedRateEur: 350,
-      finalRateEur: 350,
-      originalMinStay: 1,
-      finalMinStay: 2,
-      reasonText: 'Recommandation acceptée. Pression congrès / salon majeur avec 3 concurrents complets.',
-      userEmail: 'wali.larabi@flowtym.com',
-      timestamp: `${todayStr}T08:32:00Z`,
-      snapshotContext: {
-        occupancyPercent: 86.7,
-        compsetMedianEur: 360,
-        pickup1d: 7,
-        demandLevel: 'exceptionnel',
-      },
-    },
-    {
-      id: 'audit-init-2',
-      recordId: `rate-${dNear}`,
-      hotelId: 'hotel-opera',
-      dateStr: dNear,
-      action: 'modify',
-      originalRateEur: 255,
-      suggestedRateEur: 300,
-      finalRateEur: 320,
-      originalMinStay: 1,
-      finalMinStay: 2,
-      reasonCode: 'increase_higher',
-      reasonText: 'Souhait d’augmenter davantage le prix (+20€ vs IA). Demande à fort pouvoir d’achat.',
-      userEmail: 'wali.larabi@flowtym.com',
-      timestamp: `${todayStr}T07:15:00Z`,
-      snapshotContext: {
-        occupancyPercent: 80.0,
-        compsetMedianEur: 310,
-        pickup1d: 5,
-        demandLevel: 'tres_fort',
-      },
-    },
-  ];
+  return [];
 }
 
 // -------------------------------------------------------------

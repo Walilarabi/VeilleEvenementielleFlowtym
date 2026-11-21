@@ -447,12 +447,12 @@ export function exportDemandForecastToPDF({
     ],
     body: forecastRows.map((r) => [
       `${r.dayName}\n(${r.dateStr})`,
-      `${r.demandScore}/100\n${r.demandScoreLabel}`,
-      `${r.occPrevue} %`,
-      `${r.adrPrevu} €`,
-      `${r.revparPrevu} €`,
-      `${r.caProjete.toLocaleString('fr-FR')} €`,
-      `${r.confiance} %`,
+      r.demandScore !== null ? `${r.demandScore}/100\n${r.demandScoreLabel}` : 'N/D',
+      r.occPrevue !== null ? `${r.occPrevue} %` : 'N/D',
+      r.adrPrevu !== null ? `${r.adrPrevu} €` : 'N/D',
+      r.revparPrevu !== null ? `${r.revparPrevu} €` : 'N/D',
+      r.caProjete !== null ? `${r.caProjete.toLocaleString('fr-FR')} €` : 'N/D',
+      r.confiance !== null ? `${r.confiance} %` : 'N/D',
       [
         r.facteursExplicatifs.evenement,
         r.facteursExplicatifs.bookingPace,

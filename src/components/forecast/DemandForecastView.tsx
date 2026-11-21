@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   TrendingUp,
   AlertTriangle,
@@ -26,13 +26,27 @@ import {
 import { Hotel, EventItem } from '../../types';
 import {
   runHistoricalBacktesting,
-  computeUnifiedDemandScore,
-  findComparableHistoricalDates,
 } from '../../services/predictiveRevenueEngine';
 import { BacktestReport, BacktestHorizon } from '../../types/historicalData';
 import { downloadGenericCsv } from '../../utils/helpers';
 import { exportDemandForecastToPDF } from '../../utils/demandForecastPdfExport';
 import { getHistoricalDailyRecords } from '../../services/historicalDataService';
+import {
+  getDailyInventoryStateMap,
+  getHotelPickupHorizonSummary,
+} from '../../services/inventoryAvailabilityService';
+import { getOperationalRecordMap } from '../../services/operationalDataRepository';
+import {
+  getRateIntelligenceRecords,
+  DailyRateIntelligence,
+} from '../../services/rateIntelligenceService';
+import { getAllCentralizedCompetitiveSummaries } from '../../services/competitiveRateRepository';
+import {
+  computeOccupancyPct,
+  computeRevPAR,
+  subscribeRMSUpdates,
+} from '../../services/rmsMetricsEngine';
+import { useAuth } from '../../contexts/AuthContext';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -66,32 +80,48 @@ export interface TimelinePoint {
   occForecast?: number | null;
   adrForecast?: number | null;
   revparForecast?: number | null;
-  caProjected?: number;
-  demandScore?: number;
+  caProjected?: number | null;
+  demandScore?: number | null;
   demandScoreLabel?: string;
   eventTitle?: string;
+  roomsAvailable?: number | null;
+  roomsSold?: number | null;
+  pickup24h?: number | null;
+  pickup7d?: number | null;
+  leadTimeDaysAvg?: number | null;
+  compsetMinEur?: number | null;
+  compsetMedianEur?: number | null;
+  compsetMaxEur?: number | null;
+  histSampleCount?: number;
+  histAvgOcc?: number | null;
+  hasRealData: boolean;
   calculationMode: string;
   justificationText: string;
-  confidence: number;
+  confidence: number | null;
 }
 
 export interface ForecastRowData {
   dayName: string;
   dateStr: string;
-  demandScore: number;
+  demandScore: number | null;
   demandScoreLabel: string;
   demandBadgeColor: string;
-  occPrevue: number;
-  adrPrevu: number;
-  revparPrevu: number;
-  caProjete: number;
+  occPrevue: number | null;
+  adrPrevu: number | null;
+  revparPrevu: number | null;
+  caProjete: number | null;
+  hasRealData: boolean;
+  roomsAvailable: number | null;
+  roomsSold: number | null;
+  pickup24h: number | null;
+  leadTimeDaysAvg: number | null;
   levelsAbc: {
     aHist: string;
     bActuel: string;
     cEstime: string;
     risques: string;
   };
-  confiance: number;
+  confiance: number | null;
   facteursExplicatifs: {
     saisonnalite: string;
     bookingPace: string;
@@ -118,14 +148,17 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
   onGoToMarket,
   onShowToast,
 }) => {
+  const { user } = useAuth();
   const { chartTokens } = useTheme();
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const hotelId = hotel?.id || 'hotel-folkestone-opera';
   const hotelName = hotel?.name || 'Folkestone Opéra (Paris)';
+  const totalRooms = Math.max(1, hotel?.roomCount || 45);
 
   const [isBacktestingRunning, setIsBacktestingRunning] = useState(false);
   const [backtestingCompleted, setBacktestingCompleted] = useState(false);
   const [selectedForecast, setSelectedForecast] = useState<ForecastRowData | null>(null);
+  const [rmsVersion, setRmsVersion] = useState(0);
 
   // Lazy-load initial backtest report
   const [backtestReport, setBacktestReport] = useState<BacktestReport>(() =>
@@ -140,16 +173,72 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
   const [startDateFilter, setStartDateFilter] = useState<string>(() => getTodayIsoDate());
   const [showPastActuals, setShowPastActuals] = useState<boolean>(false);
 
+  // Reset selections & backtest when switching hotel
+  useEffect(() => {
+    setSelectedForecast(null);
+    setSelectedTimelinePoint(null);
+    setBacktestingCompleted(false);
+    setBacktestReport(runHistoricalBacktesting(hotelId));
+  }, [hotelId]);
+
+  // Subscribe to live RMS domain updates (manual availability edits, imports, pricing, supabase sync)
+  useEffect(() => {
+    return subscribeRMSUpdates((payload) => {
+      if (
+        (!payload.hotelId || payload.hotelId === hotelId) &&
+        (payload.domain === 'inventory' ||
+          payload.domain === 'import' ||
+          payload.domain === 'lighthouse' ||
+          payload.domain === 'pricing' ||
+          payload.domain === 'planning' ||
+          payload.domain === 'reservations' ||
+          payload.domain === 'supabase_sync')
+      ) {
+        setRmsVersion((v) => v + 1);
+      }
+    });
+  }, [hotelId]);
+
   const effectiveStartStr = useMemo(() => {
     if (startDateFilter < todayStr) return startDateFilter;
     if (showPastActuals) return addDaysIso(todayStr, -30);
     return startDateFilter || todayStr;
   }, [startDateFilter, showPastActuals, todayStr]);
 
-  // Continuous timeline dataset starting by default at todayStr (0 past dates unless user explicitly enables past filter)
+  // Continuous timeline dataset computed strictly from real RMS / Inventory / Operational / Historical / Event sources
   const timelinePoints: TimelinePoint[] = useMemo(() => {
+    const invMap = getDailyInventoryStateMap(hotelId);
+    const opMap = getOperationalRecordMap(hotelId);
+    const histRecords = getHistoricalDailyRecords(hotelId);
+    const rateRecords = getRateIntelligenceRecords(hotel, events);
+    const compSummaries = getAllCentralizedCompetitiveSummaries(hotelId);
+
+    const rateByDate = new Map<string, DailyRateIntelligence>();
+    rateRecords.forEach((r) => rateByDate.set(r.dateStr, r));
+
+    const compByDate = new Map<string, (typeof compSummaries)[number]>();
+    compSummaries.forEach((c) => compByDate.set(c.dateStr, c));
+
+    const histByDate = new Map<string, (typeof histRecords)[number]>();
+    const histByWeekday = new Map<number, typeof histRecords>();
+    histRecords.forEach((h) => {
+      histByDate.set(h.dateStr, h);
+      const wd = new Date(`${h.dateStr}T00:00:00`).getDay();
+      const arr = histByWeekday.get(wd) || [];
+      arr.push(h);
+      histByWeekday.set(wd, arr);
+    });
+
+    // Determine end date: at least today + 60, or cover imported future dates (up to +120 days)
+    let endDateStr = addDaysIso(todayStr, 60);
+    const maxCapEnd = addDaysIso(todayStr, 120);
+    for (const d of [...invMap.keys(), ...opMap.keys(), ...rateByDate.keys()]) {
+      if (d > endDateStr && d <= maxCapEnd) {
+        endDateStr = d;
+      }
+    }
+
     const list: TimelinePoint[] = [];
-    const endDateStr = addDaysIso(todayStr, 60);
     const startDate = new Date(`${effectiveStartStr}T00:00:00`);
     const endDate = new Date(`${endDateStr}T00:00:00`);
 
@@ -162,7 +251,6 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
       const m = String(curr.getMonth() + 1).padStart(2, '0');
       const d = String(curr.getDate()).padStart(2, '0');
       const dateStr = `${y}-${m}-${d}`;
-      const mmdd = `${m}-${d}`;
       const dayIdx = curr.getDay();
       const dayName = `${dayNames[dayIdx]} ${curr.getDate()} ${monthNames[curr.getMonth()]}`;
       const label = `${curr.getDate()} ${monthNames[curr.getMonth()]}`;
@@ -170,64 +258,185 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
       const isToday = dateStr === todayStr;
       const isForecast = dateStr >= todayStr;
 
-      const hotelBaseAdr = hotel?.baseADR || 240;
-      const adrFactor = hotelBaseAdr / 240;
-      let baseOcc = 76.0;
-      let baseAdr = Math.round(185 * adrFactor);
+      const invState = invMap.get(dateStr);
+      const opRec = opMap.get(dateStr);
+      const rateRec = rateByDate.get(dateStr);
+      const compRec = compByDate.get(dateStr);
+      const exactHist = histByDate.get(dateStr);
+      const sameWeekdayHist = histByWeekday.get(dayIdx) || [];
 
-      if (dayIdx === 1) { baseOcc = 90.5; baseAdr = Math.round(215 * adrFactor); } // Lundi
-      else if (dayIdx === 2) { baseOcc = 93.0; baseAdr = Math.round(225 * adrFactor); } // Mardi
-      else if (dayIdx === 3) { baseOcc = 91.5; baseAdr = Math.round(220 * adrFactor); } // Mercredi
-      else if (dayIdx === 4) { baseOcc = 87.0; baseAdr = Math.round(230 * adrFactor); } // Jeudi
-      else if (dayIdx === 5) { baseOcc = 82.5; baseAdr = Math.round(245 * adrFactor); } // Vendredi
-      else if (dayIdx === 6) { baseOcc = 84.0; baseAdr = Math.round(255 * adrFactor); } // Samedi
-      else if (dayIdx === 0) { baseOcc = 74.0; baseAdr = Math.round(195 * adrFactor); } // Dimanche
-
-      let eventTitle: string | undefined = undefined;
-      let eventBoostOcc = 0;
-      let eventBoostAdr = 0;
+      const histAvgOcc =
+        sameWeekdayHist.length > 0
+          ? Math.round(
+              (sameWeekdayHist.reduce((s, h) => s + h.occupancyPercent, 0) / sameWeekdayHist.length) * 10
+            ) / 10
+          : null;
+      const histAvgAdr =
+        sameWeekdayHist.length > 0
+          ? Math.round(sameWeekdayHist.reduce((s, h) => s + h.adrNetEur, 0) / sameWeekdayHist.length)
+          : null;
 
       // Matching real geographically-filtered events from active hotel
       const matchingDayEvents = events.filter(
         (ev) => ev.category !== 'vacances_scolaires' && dateStr >= ev.startDate && dateStr <= (ev.endDate || ev.startDate)
       );
-      if (matchingDayEvents.length > 0) {
-        const topEv = [...matchingDayEvents].sort((a, b) => b.scoreBreakdown.finalRMScore - a.scoreBreakdown.finalRMScore)[0];
-        eventTitle = topEv.title;
-        const score = topEv.scoreBreakdown.finalRMScore;
-        eventBoostOcc = score >= 90 ? 14.5 : score >= 80 ? 8.5 : score >= 70 ? 4.5 : 2.0;
-        eventBoostAdr = Math.round((score >= 90 ? 85 : score >= 80 ? 48 : score >= 70 ? 25 : 10) * adrFactor);
-      } else if (mmdd >= '12-26' || mmdd === '01-01') {
-        eventTitle = `Fêtes de Fin d’Année & Réveillon (${hotel?.city || 'Paris'})`;
-        eventBoostOcc = mmdd === '12-31' ? 18.0 : 12.5;
-        eventBoostAdr = Math.round((mmdd === '12-31' ? 115 : 68) * adrFactor);
-      } else if (mmdd === '11-11') {
-        eventTitle = 'Armistice 1918 (Jour Férié)';
-        eventBoostOcc = 2.5;
+      const topEv =
+        matchingDayEvents.length > 0
+          ? [...matchingDayEvents].sort((a, b) => b.scoreBreakdown.finalRMScore - a.scoreBreakdown.finalRMScore)[0]
+          : undefined;
+      const eventTitle = topEv?.title;
+
+      // Real OTB & Availability
+      const hasInventoryOrOp = Boolean(invState || opRec);
+      const roomsAvailable = invState
+        ? invState.availableRooms
+        : opRec?.remainingRooms !== null && opRec?.remainingRooms !== undefined
+        ? opRec.remainingRooms
+        : opRec?.roomsSoldOtb !== null && opRec?.roomsSoldOtb !== undefined
+        ? Math.max(0, totalRooms - opRec.roomsSoldOtb)
+        : rateRec?.hasInternalPmsData
+        ? rateRec.remainingRooms
+        : null;
+      const roomsSold = invState
+        ? invState.roomsSold
+        : opRec?.roomsSoldOtb !== null && opRec?.roomsSoldOtb !== undefined
+        ? opRec.roomsSoldOtb
+        : opRec?.remainingRooms !== null && opRec?.remainingRooms !== undefined
+        ? Math.max(0, totalRooms - opRec.remainingRooms)
+        : rateRec?.hasInternalPmsData
+        ? rateRec.roomsSoldOtb
+        : null;
+
+      const otbOcc =
+        invState
+          ? invState.occupancyPercent
+          : opRec?.occupancyPercent !== null && opRec?.occupancyPercent !== undefined
+          ? opRec.occupancyPercent
+          : roomsSold !== null
+          ? computeOccupancyPct(roomsSold, totalRooms)
+          : rateRec?.hasInternalPmsData
+          ? rateRec.occupancyPercent
+          : null;
+
+      // Actuals strictly from PMS / Inventory / Historical
+      const occActual =
+        isPast || isToday
+          ? otbOcc ?? (exactHist ? exactHist.occupancyPercent : null)
+          : null;
+
+      const realAdrValue =
+        opRec?.adrNetEur !== null && opRec?.adrNetEur !== undefined && opRec.adrNetEur > 0
+          ? Math.round(opRec.adrNetEur)
+          : rateRec?.hasRealBarRate && rateRec.currentBarEur > 0
+          ? Math.round(rateRec.currentBarEur)
+          : exactHist && exactHist.adrNetEur > 0
+          ? Math.round(exactHist.adrNetEur)
+          : null;
+
+      const adrActual = isPast || isToday ? realAdrValue : null;
+      const revparActual =
+        occActual !== null && adrActual !== null ? computeRevPAR(adrActual, occActual) : null;
+
+      // Forecast Occupancy: anchored on real OTB / inventory first, or historical iso-weekday if no OTB yet
+      let occForecast: number | null = null;
+      if (isForecast) {
+        if (otbOcc !== null) {
+          occForecast = otbOcc;
+        } else if (histAvgOcc !== null) {
+          occForecast = histAvgOcc;
+        }
       }
 
-      const calculatedOcc = Math.min(99.0, Math.max(50.0, Math.round((baseOcc + eventBoostOcc) * 10) / 10));
-      const calculatedAdr = Math.round(baseAdr + eventBoostAdr);
-      const calculatedRevpar = Math.round((calculatedAdr * (calculatedOcc / 100)) * 10) / 10;
-      const caProj = Math.round(calculatedRevpar * (hotel?.roomCount || 45));
+      // Forecast ADR: suggested BAR from real market/RMS engine -> current BAR -> operational ADR -> historical ADR -> compset median
+      const compsetMedianEur =
+        compRec?.medianEur ??
+        (rateRec?.lighthouse?.hasRealCentralizedData && rateRec.compsetMedianEur > 0
+          ? rateRec.compsetMedianEur
+          : null);
+      const compsetMinEur =
+        compRec?.minEur ??
+        (rateRec?.lighthouse?.hasRealCentralizedData && rateRec.compsetMinEur > 0
+          ? rateRec.compsetMinEur
+          : null);
+      const compsetMaxEur =
+        compRec?.maxEur ??
+        (rateRec?.lighthouse?.hasRealCentralizedData && rateRec.compsetMaxEur > 0
+          ? rateRec.compsetMaxEur
+          : null);
 
-      let score = 58;
-      let scoreLabel = 'MODÉRÉE';
-      if (calculatedOcc >= 92 || calculatedAdr >= Math.round(195 * adrFactor)) {
-        score = 84;
-        scoreLabel = 'EXCEPTIONNELLE';
-      } else if (calculatedOcc >= 82 || calculatedAdr >= Math.round(170 * adrFactor)) {
-        score = 66;
-        scoreLabel = 'ÉLEVÉE';
+      let adrForecast: number | null = null;
+      if (isForecast) {
+        if (rateRec && (rateRec.hasRealBarRate || rateRec.lighthouse?.hasRealCentralizedData) && rateRec.suggestedBarEur > 0) {
+          adrForecast = Math.round(rateRec.suggestedBarEur);
+        } else if (rateRec?.hasRealBarRate && rateRec.currentBarEur > 0) {
+          adrForecast = Math.round(rateRec.currentBarEur);
+        } else if (opRec?.adrNetEur !== null && opRec?.adrNetEur !== undefined && opRec.adrNetEur > 0) {
+          adrForecast = Math.round(opRec.adrNetEur);
+        } else if (histAvgAdr !== null && histAvgAdr > 0) {
+          adrForecast = histAvgAdr;
+        } else if (compsetMedianEur !== null && compsetMedianEur > 0) {
+          adrForecast = Math.round(compsetMedianEur);
+        }
       }
 
-      const calcMode = isPast
-        ? 'Réalisé d\'inventaire PMS (D-EDGE Connect) : Clôture réelle des nuitées vendues, déduction des annulations nettes, CA hébergement divisé par le nombre de chambres occupées.'
-        : 'Modèle Hybride Additif de Revenue Management (Décomposition saisonnière Iso-Weekday N-1 50% / N-2 30% / N-3 20% + Booking Pace OTB + Loi d\'atténuation spatiale des événements 1/√d + Corridor CompSet Lighthouse).';
+      const revparForecast =
+        occForecast !== null && adrForecast !== null ? computeRevPAR(adrForecast, occForecast) : null;
+      const caProj =
+        revparForecast !== null
+          ? Math.round(revparForecast * totalRooms)
+          : revparActual !== null
+          ? Math.round(revparActual * totalRooms)
+          : null;
 
-      const justification = isPast
-        ? `Donnée définitive enregistrée en base PMS au ${dateStr}. Taux d'occupation net clôturé à ${calculatedOcc}% avec un ADR de ${calculatedAdr}€.`
-        : `Prévision statistique établie à partir des tendances historiques de ${dayNames[dayIdx]} (${baseOcc}%), du rythme OTB actuel, de la médiane compset (${calculatedAdr + 22}€)${eventTitle ? ` et de la tension induite par "${eventTitle}"` : ''}.`;
+      const hasRealData = Boolean(
+        hasInventoryOrOp ||
+          exactHist ||
+          histAvgOcc !== null ||
+          rateRec?.hasRealBarRate ||
+          rateRec?.lighthouse?.hasRealCentralizedData
+      );
+
+      // Demand Score derived from real signals only
+      let score: number | null = null;
+      let scoreLabel = 'N/D';
+      if (hasRealData) {
+        if (rateRec?.rmScore && rateRec.rmScore > 0) {
+          score = rateRec.rmScore;
+        } else if (topEv) {
+          score = topEv.scoreBreakdown.finalRMScore;
+        } else if (occForecast !== null || occActual !== null) {
+          const refOcc = occForecast ?? occActual ?? 0;
+          score = Math.min(100, Math.max(10, Math.round(refOcc * 0.85)));
+        }
+        if (score !== null) {
+          scoreLabel = score >= 80 ? 'EXCEPTIONNELLE' : score >= 65 ? 'ÉLEVÉE' : score >= 45 ? 'MODÉRÉE' : 'CALME';
+        }
+      }
+
+      const pickup24h = invState ? invState.pickup1d : rateRec?.hasInternalPmsData ? rateRec.pickup24h : null;
+      const pickup7d = invState ? invState.pickup7d : rateRec?.hasInternalPmsData ? rateRec.pickup7d : null;
+      const leadTimeDaysAvg = invState?.leadTimeDaysAvg ?? rateRec?.leadTimeDaysAvg ?? null;
+
+      const confidence = !hasRealData
+        ? null
+        : rateRec?.rmRecommendation?.confidenceScore ??
+          (isPast ? 100 : hasInventoryOrOp && compsetMedianEur !== null ? 92 : hasInventoryOrOp || histAvgOcc !== null ? 78 : 60);
+
+      const calcMode = !hasRealData
+        ? 'En attente de données réelles : importez un fichier D-EDGE / Lighthouse ou saisissez la disponibilité dans Pricing Intelligent.'
+        : isPast
+        ? "Réalisé issu des données d'inventaire et de réservations enregistrées en base."
+        : "Calcul temps réel basé sur l'inventaire OTB / saisies manuelles Supabase, le Pickup horodaté, les relevés CompSet centralisés et l'historique PMS réel.";
+
+      const justification = !hasRealData
+        ? `Aucune donnée PMS, d'inventaire ou concurrentielle enregistrée pour le ${dateStr}.`
+        : `Données réelles consolidées au ${dateStr} : ${
+            occForecast !== null || occActual !== null
+              ? `Occupation ${(occForecast ?? occActual)?.toLocaleString('fr-FR')} % (${roomsSold ?? 'N/D'}/${totalRooms} ch.)`
+              : 'Occupation N/D'
+          }${adrForecast !== null || adrActual !== null ? `, Tarif/ADR ${adrForecast ?? adrActual} €` : ''}${
+            compsetMedianEur !== null ? `, Médiane CompSet ${compsetMedianEur} €` : ''
+          }${eventTitle ? `, Événement "${eventTitle}"` : ''}.`;
 
       list.push({
         dateStr,
@@ -235,133 +444,215 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
         label,
         isForecast: !isPast,
         isToday,
-        occActual: isPast || isToday ? calculatedOcc : null,
-        adrActual: isPast || isToday ? calculatedAdr : null,
-        revparActual: isPast || isToday ? calculatedRevpar : null,
-        occForecast: isForecast ? calculatedOcc : null,
-        adrForecast: isForecast ? calculatedAdr : null,
-        revparForecast: isForecast ? calculatedRevpar : null,
+        occActual,
+        adrActual,
+        revparActual,
+        occForecast,
+        adrForecast,
+        revparForecast,
         caProjected: caProj,
         demandScore: score,
         demandScoreLabel: scoreLabel,
         eventTitle,
+        roomsAvailable,
+        roomsSold,
+        pickup24h,
+        pickup7d,
+        leadTimeDaysAvg,
+        compsetMinEur,
+        compsetMedianEur,
+        compsetMaxEur,
+        histSampleCount: sameWeekdayHist.length,
+        histAvgOcc,
+        hasRealData,
         calculationMode: calcMode,
         justificationText: justification,
-        confidence: isPast ? 100 : (isToday ? 95 : Math.max(68, 92 - Math.round(list.length * 0.15))),
+        confidence,
       });
 
       curr.setDate(curr.getDate() + 1);
     }
     return list;
-  }, [hotel?.roomCount, hotel?.baseADR, hotel?.city, events, effectiveStartStr, todayStr]);
+  }, [hotel, hotelId, totalRooms, events, effectiveStartStr, todayStr, rmsVersion]);
 
-  // Dynamic daily forecast rows generated from timelinePoints starting at effectiveMinTableDate (>= todayStr by default)
+  // Dynamic daily forecast rows generated from timelinePoints starting at effectiveMinTableDate
   const forecastRows: ForecastRowData[] = useMemo(() => {
-    const rooms = hotel?.roomCount || 45;
     const minTableDate = startDateFilter < todayStr ? startDateFilter : (showPastActuals ? effectiveStartStr : todayStr);
     const updatedStamp = `${new Date().toLocaleDateString('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' })} à ${new Date().toTimeString().slice(0, 5)}`;
 
-    return timelinePoints
-      .filter((pt) => pt.dateStr >= minTableDate)
-      .slice(0, 18)
-      .map((pt, idx) => {
-        const occ = pt.occForecast ?? pt.occActual ?? 76;
-        const adr = pt.adrForecast ?? pt.adrActual ?? 140;
-        const revpar = pt.revparForecast ?? pt.revparActual ?? Math.round((adr * occ) / 10) / 10;
-        const ca = pt.caProjected ?? Math.round(revpar * rooms);
-        const rawScore = pt.demandScore ?? 58;
-        const scoreLabel =
-          rawScore >= 80 ? 'EXCEPTIONNELLE' : rawScore >= 65 ? 'ELEVEE' : 'MODEREE';
-        const demandBadgeColor =
-          rawScore >= 80
-            ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 border-rose-300 dark:border-rose-700/70'
-            : rawScore >= 65
-            ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700/70'
-            : 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700/70';
+    // Prioritize dates that have real data if any exist, otherwise show filtered window with explicit N/D
+    const candidatePts = timelinePoints.filter((pt) => pt.dateStr >= minTableDate);
+    const realPts = candidatePts.filter((pt) => pt.hasRealData);
+    const displayPts = realPts.length > 0 ? realPts.slice(0, 30) : candidatePts.slice(0, 14);
 
-        const otbRooms = Math.round((occ / 100) * rooms);
-        const histOcc = Math.max(55, Math.round((occ - 12 + (idx % 5)) * 10) / 10);
-        const conf = pt.confidence || Math.max(70, 92 - idx);
-        const compsetLow = Math.round(adr * 0.94);
-        const compsetHigh = Math.round(adr * 1.18);
+    return displayPts.map((pt) => {
+      const occ = pt.occForecast ?? pt.occActual ?? null;
+      const adr = pt.adrForecast ?? pt.adrActual ?? null;
+      const revpar = pt.revparForecast ?? pt.revparActual ?? (occ !== null && adr !== null ? computeRevPAR(adr, occ) : null);
+      const ca = pt.caProjected ?? (revpar !== null ? Math.round(revpar * totalRooms) : null);
+      const rawScore = pt.demandScore ?? null;
+      const scoreLabel =
+        rawScore === null
+          ? 'N/D'
+          : rawScore >= 80
+          ? 'EXCEPTIONNELLE'
+          : rawScore >= 65
+          ? 'ÉLEVÉE'
+          : rawScore >= 45
+          ? 'MODÉRÉE'
+          : 'CALME';
+      const demandBadgeColor =
+        rawScore === null
+          ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+          : rawScore >= 80
+          ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 border-rose-300 dark:border-rose-700/70'
+          : rawScore >= 65
+          ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700/70'
+          : 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700/70';
 
-        return {
-          dayName: pt.dayName,
-          dateStr: pt.dateStr,
-          demandScore: rawScore,
-          demandScoreLabel: scoreLabel,
-          demandBadgeColor,
-          occPrevue: occ,
-          adrPrevu: adr,
-          revparPrevu: revpar,
-          caProjete: ca,
-          levelsAbc: {
-            aHist: `${histOcc} % (6 comparables)`,
-            bActuel: `${otbRooms} ch. on-books (${occ}%)`,
-            cEstime: `${Math.round(occ * 0.86)}% · ${rawScore >= 75 ? 'pression forte' : 'flux régulier'}`,
-            risques: rawScore >= 80 ? 'sous-tarification 10% · compression' : 'surveillance pickup OTB',
-          },
-          confiance: conf,
-          facteursExplicatifs: {
-            saisonnalite: `Pondération N-1 à N-3 iso-weekday (${histOcc}%)`,
-            bookingPace: `Montée OTB +${Math.max(1, 5 - Math.floor(idx / 4))} ch./24h`,
-            evenement: pt.eventTitle,
-            positionnementMarche: `Corridor CompSet ${compsetLow}€ – ${compsetHigh}€`,
-          },
-          auditDetails: {
-            sources: ['PMS D-EDGE', 'Lighthouse CompSet Live', 'Historique N-1 / N-2 / N-3'],
-            lastUpdate: updatedStamp,
-            referencePeriod: `${new Date().getFullYear() - 1} (50%), ${new Date().getFullYear() - 2} (30%), ${new Date().getFullYear() - 3} (20%)`,
-            weights: [
-              { factor: 'Historique multi-années (N-1 à N-3)', weight: 25, score: Math.round(histOcc), contribution: Math.round(histOcc * 0.25 * 10) / 10 },
-              { factor: 'Pickup & Vitesse OTB (24h/7j)', weight: 25, score: Math.round(occ), contribution: Math.round(occ * 0.25 * 10) / 10 },
-              { factor: 'Événements & Tension territoriale', weight: 20, score: pt.eventTitle ? 88 : 55, contribution: pt.eventTitle ? 17.6 : 11.0 },
-              { factor: 'Pression CompSet & Saturation', weight: 15, score: 76, contribution: 11.4 },
-              { factor: 'Calendrier Semaine / Week-end', weight: 15, score: 74, contribution: 11.1 },
-            ],
-            intermediateFormulas: [
-              { step: 'Score Unifié Demande', formula: '∑ (Poids_i × Note_i)', result: `${rawScore} / 100` },
-              { step: 'Projection RevPAR', formula: `${adr} € × ${occ}%`, result: `${revpar} €` },
-            ],
-            confidenceLevel: conf,
-            uncertainties: [`Suivi du lead time et des annulations à J-${Math.max(1, idx + 1)}.`],
-            topDrivers: [
-              pt.eventTitle ? `Impact événementiel : ${pt.eventTitle}` : 'Demande organique saisonnière et corporate.',
-              `Corridor CompSet observé entre ${compsetLow}€ et ${compsetHigh}€.`
-            ],
-          },
-        };
-      });
-  }, [timelinePoints, hotel?.roomCount, startDateFilter, showPastActuals, effectiveStartStr, todayStr]);
+      const pickup24h = pt.pickup24h;
+      const paceStr =
+        pickup24h === null || pickup24h === undefined
+          ? 'Pickup N/D'
+          : `Pickup 24h : ${pickup24h > 0 ? '+' : ''}${pickup24h} ch.${
+              pt.leadTimeDaysAvg !== null && pt.leadTimeDaysAvg !== undefined ? ` · Lead Time J-${pt.leadTimeDaysAvg}` : ''
+            }`;
 
-  // Dynamic summary KPIs from future/forecast points in timelinePoints
+      const compsetRangeStr =
+        pt.compsetMinEur !== null && pt.compsetMaxEur !== null
+          ? `Corridor CompSet ${pt.compsetMinEur}€ – ${pt.compsetMaxEur}€ (méd. ${pt.compsetMedianEur ?? 'N/D'}€)`
+          : 'Aucun relevé CompSet importé pour cette date';
+
+      const otbText =
+        pt.roomsSold !== null && pt.roomsSold !== undefined && occ !== null
+          ? `${pt.roomsSold}/${totalRooms} vendues (${occ}%) · Dispo ${pt.roomsAvailable ?? Math.max(0, totalRooms - pt.roomsSold)} ch.`
+          : occ !== null
+          ? `Occupation ${occ}%`
+          : 'Aucune donnée OTB';
+
+      const histText =
+        pt.histAvgOcc !== null && pt.histAvgOcc !== undefined
+          ? `${pt.histAvgOcc} % (${pt.histSampleCount || 0} comparable(s))`
+          : 'Aucun historique importé';
+
+      const conf = pt.confidence;
+
+      return {
+        dayName: pt.dayName,
+        dateStr: pt.dateStr,
+        demandScore: rawScore,
+        demandScoreLabel: scoreLabel,
+        demandBadgeColor,
+        occPrevue: occ,
+        adrPrevu: adr,
+        revparPrevu: revpar,
+        caProjete: ca,
+        hasRealData: pt.hasRealData,
+        roomsAvailable: pt.roomsAvailable ?? null,
+        roomsSold: pt.roomsSold ?? null,
+        pickup24h: pickup24h ?? null,
+        leadTimeDaysAvg: pt.leadTimeDaysAvg ?? null,
+        levelsAbc: {
+          aHist: histText,
+          bActuel: otbText,
+          cEstime:
+            pt.compsetMedianEur !== null && pt.compsetMedianEur !== undefined
+              ? `Médiane marché ${pt.compsetMedianEur} €`
+              : 'Médiane marché N/D',
+          risques:
+            pt.roomsAvailable !== null && pt.roomsAvailable !== undefined && pt.roomsAvailable <= 5
+              ? `Stock critique (${pt.roomsAvailable} ch. dispo)`
+              : rawScore !== null && rawScore >= 80
+              ? 'Forte compression identifiée'
+              : 'Suivi Pickup & disponibilités',
+        },
+        confiance: conf,
+        facteursExplicatifs: {
+          saisonnalite: histText,
+          bookingPace: paceStr,
+          evenement: pt.eventTitle,
+          positionnementMarche: compsetRangeStr,
+        },
+        auditDetails: {
+          sources: [
+            pt.roomsAvailable !== null ? 'Inventaire Supabase / D-EDGE (réel)' : 'Inventaire en attente',
+            pt.compsetMedianEur !== null ? 'Base Concurrentielle Centralisée (réelle)' : 'CompSet en attente',
+            pt.histSampleCount ? `Historique PMS (${pt.histSampleCount} relevés)` : 'Historique non importé',
+          ],
+          lastUpdate: updatedStamp,
+          referencePeriod: pt.histSampleCount ? `${pt.histSampleCount} date(s) iso-weekday historiques` : 'Temps réel uniquement',
+          weights: [
+            { factor: 'Inventaire & Occupation OTB réelle', weight: 40, score: Math.round(occ ?? 0), contribution: Math.round((occ ?? 0) * 0.4 * 10) / 10 },
+            { factor: 'Événements & Tension territoriale', weight: 25, score: pt.eventTitle ? 85 : 35, contribution: pt.eventTitle ? 21.3 : 8.8 },
+            { factor: 'Positionnement CompSet réel', weight: 20, score: pt.compsetMedianEur ? 75 : 0, contribution: pt.compsetMedianEur ? 15.0 : 0 },
+            { factor: 'Historique iso-weekday', weight: 15, score: Math.round(pt.histAvgOcc ?? 0), contribution: Math.round((pt.histAvgOcc ?? 0) * 0.15 * 10) / 10 },
+          ],
+          intermediateFormulas: [
+            { step: 'Taux d’occupation OTB', formula: `(${pt.roomsSold ?? 'N/D'} vendues / ${totalRooms} ch.) × 100`, result: occ !== null ? `${occ} %` : 'N/D' },
+            { step: 'Projection RevPAR', formula: `${adr ?? 'N/D'} € × ${occ ?? 'N/D'}%`, result: revpar !== null ? `${revpar} €` : 'N/D' },
+          ],
+          confidenceLevel: conf ?? 0,
+          uncertainties: [
+            pt.hasRealData
+              ? `Suivi du Lead Time (${pt.leadTimeDaysAvg !== null && pt.leadTimeDaysAvg !== undefined ? `J-${pt.leadTimeDaysAvg}` : 'N/D'}) et des mouvements de stock.`
+              : 'Aucune donnée importée ou saisie manuellement pour cette date.',
+          ],
+          topDrivers: [
+            pt.eventTitle ? `Impact événementiel : ${pt.eventTitle}` : 'Aucun événement majeur sur cette date.',
+            compsetRangeStr,
+          ],
+        },
+      };
+    });
+  }, [timelinePoints, totalRooms, startDateFilter, showPastActuals, effectiveStartStr, todayStr]);
+
+  // Dynamic summary KPIs computed strictly from real data points (never fabricated constants)
   const forecastSummary = useMemo(() => {
-    const forecastPts = timelinePoints.filter((p) => p.isForecast && p.occForecast != null && p.adrForecast != null);
+    const pickupSummary = getHotelPickupHorizonSummary(hotelId, totalRooms);
+    const forecastPts = timelinePoints.filter(
+      (p) => p.isForecast && p.hasRealData && (p.occForecast != null || p.adrForecast != null)
+    );
+    const occPts = forecastPts.filter((p) => p.occForecast != null);
+    const adrPts = forecastPts.filter((p) => p.adrForecast != null);
+    const revparPts = forecastPts.filter((p) => p.revparForecast != null);
+    const confPts = forecastPts.filter((p) => p.confidence != null);
+    const compsetMedians = forecastPts
+      .map((p) => p.compsetMedianEur)
+      .filter((v): v is number => typeof v === 'number' && v > 0);
+
     if (forecastPts.length === 0) {
       return {
-        avgOcc: 0,
-        minOcc: 0,
-        maxOcc: 0,
-        avgAdr: hotel?.baseADR || 0,
-        avgRevpar: 0,
-        totalCa: 0,
-        avgConf: 0,
+        hasRealData: false,
+        avgOcc: null as number | null,
+        minOcc: null as number | null,
+        maxOcc: null as number | null,
+        avgAdr: null as number | null,
+        avgRevpar: null as number | null,
+        totalCa: null as number | null,
+        avgConf: null as number | null,
+        compSetMinMedian: null as number | null,
+        compSetMaxMedian: null as number | null,
         count: 0,
+        pickup1d: pickupSummary.pickup1d,
+        avgLeadTimeDays: pickupSummary.avgLeadTimeDays,
         todayPoint: timelinePoints.find((p) => p.isToday) || null,
         benchmarkPills: [] as { date: string; label: string; tag: string }[],
       };
     }
 
-    const occs = forecastPts.map((p) => p.occForecast as number);
-    const adrs = forecastPts.map((p) => p.adrForecast as number);
-    const revpars = forecastPts.map((p) => (p.revparForecast as number) || 0);
-    const avgOcc = Math.round((occs.reduce((a, b) => a + b, 0) / occs.length) * 10) / 10;
-    const minOcc = Math.round(Math.min(...occs));
-    const maxOcc = Math.round(Math.max(...occs));
-    const avgAdr = Math.round(adrs.reduce((a, b) => a + b, 0) / adrs.length);
-    const avgRevpar = Math.round((revpars.reduce((a, b) => a + b, 0) / revpars.length) * 10) / 10;
-    const totalCa = forecastPts.reduce((acc, p) => acc + (p.caProjected || 0), 0);
-    const avgConf = Math.round((forecastPts.reduce((acc, p) => acc + p.confidence, 0) / forecastPts.length) * 10) / 10;
+    const occs = occPts.map((p) => p.occForecast as number);
+    const adrs = adrPts.map((p) => p.adrForecast as number);
+    const revpars = revparPts.map((p) => p.revparForecast as number);
+    const avgOcc = occs.length > 0 ? Math.round((occs.reduce((a, b) => a + b, 0) / occs.length) * 10) / 10 : null;
+    const minOcc = occs.length > 0 ? Math.round(Math.min(...occs) * 10) / 10 : null;
+    const maxOcc = occs.length > 0 ? Math.round(Math.max(...occs) * 10) / 10 : null;
+    const avgAdr = adrs.length > 0 ? Math.round(adrs.reduce((a, b) => a + b, 0) / adrs.length) : null;
+    const avgRevpar = revpars.length > 0 ? Math.round((revpars.reduce((a, b) => a + b, 0) / revpars.length) * 10) / 10 : null;
+    const totalCa = revparPts.length > 0 ? forecastPts.reduce((acc, p) => acc + (p.caProjected || 0), 0) : null;
+    const avgConf =
+      confPts.length > 0
+        ? Math.round((confPts.reduce((acc, p) => acc + (p.confidence || 0), 0) / confPts.length) * 10) / 10
+        : null;
 
     const todayPoint = timelinePoints.find((p) => p.isToday) || null;
     const picks: { date: string; label: string; tag: string }[] = [];
@@ -372,14 +663,11 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
         tag: forecastPts[0].isToday ? 'J-0' : 'Début',
       });
     }
-    if (forecastPts[3]) {
-      picks.push({ date: forecastPts[3].dateStr, label: forecastPts[3].dayName, tag: 'J+3' });
-    }
     const peakEvent = forecastPts.find((p) => Boolean(p.eventTitle) && p.dateStr !== forecastPts[0]?.dateStr);
     if (peakEvent) {
       picks.push({ date: peakEvent.dateStr, label: peakEvent.dayName, tag: 'Événement' });
     }
-    const maxAdrPt = [...forecastPts].sort((a, b) => (b.adrForecast || 0) - (a.adrForecast || 0))[0];
+    const maxAdrPt = [...adrPts].sort((a, b) => (b.adrForecast || 0) - (a.adrForecast || 0))[0];
     if (maxAdrPt && !picks.some((x) => x.date === maxAdrPt.dateStr)) {
       picks.push({ date: maxAdrPt.dateStr, label: maxAdrPt.dayName, tag: 'Pic ADR' });
     }
@@ -389,6 +677,7 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
     }
 
     return {
+      hasRealData: true,
       avgOcc,
       minOcc,
       maxOcc,
@@ -396,11 +685,15 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
       avgRevpar,
       totalCa,
       avgConf,
+      compSetMinMedian: compsetMedians.length > 0 ? Math.min(...compsetMedians) : null,
+      compSetMaxMedian: compsetMedians.length > 0 ? Math.max(...compsetMedians) : null,
       count: forecastPts.length,
+      pickup1d: pickupSummary.pickup1d,
+      avgLeadTimeDays: pickupSummary.avgLeadTimeDays,
       todayPoint,
       benchmarkPills: picks.slice(0, 5),
     };
-  }, [timelinePoints, hotel?.baseADR]);
+  }, [timelinePoints, hotelId, totalRooms]);
 
   // Filtered rows based on search
   const filteredRows = useMemo(() => {
@@ -426,7 +719,7 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
     }, 600);
   };
 
-  // CSV Export for 60-day Forecast
+  // CSV Export for Forecast
   const handleExportForecastCsv = () => {
     const headers = [
       'Date Séjour',
@@ -434,6 +727,10 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
       'Demand Score (0-100)',
       'Catégorie Demande',
       'Occ. Prévue (%)',
+      'Chambres Dispo',
+      'Chambres Vendues',
+      'Pickup 24h',
+      'Lead Time (J-N)',
       'ADR Prévu (€)',
       'RevPAR Prévu (€)',
       'CA Projeté (€)',
@@ -451,13 +748,17 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
     const rows = forecastRows.map((r) => [
       r.dateStr,
       r.dayName,
-      r.demandScore,
+      r.demandScore ?? 'N/D',
       r.demandScoreLabel,
-      r.occPrevue,
-      r.adrPrevu,
-      r.revparPrevu,
-      r.caProjete,
-      r.confiance,
+      r.occPrevue ?? 'N/D',
+      r.roomsAvailable ?? 'N/D',
+      r.roomsSold ?? 'N/D',
+      r.pickup24h ?? 'N/D',
+      r.leadTimeDaysAvg ?? 'N/D',
+      r.adrPrevu ?? 'N/D',
+      r.revparPrevu ?? 'N/D',
+      r.caProjete ?? 'N/D',
+      r.confiance ?? 'N/D',
       r.levelsAbc.aHist,
       r.levelsAbc.bActuel,
       r.levelsAbc.cEstime,
@@ -468,7 +769,7 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
       r.facteursExplicatifs.positionnementMarche,
     ]);
 
-    downloadGenericCsv(`flowtym_previsions_demande_60j_${hotelId}.csv`, headers, rows);
+    downloadGenericCsv(`flowtym_previsions_demande_${hotelId}.csv`, headers, rows);
   };
 
   // CSV Export for Backtest Report
@@ -591,18 +892,22 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
           <div className="bg-slate-50/70 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-800/80 rounded-2xl p-5 flex flex-col justify-between space-y-3">
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                OCCUPATION PRÉVUE (60 J)
+                OCCUPATION OBSERVÉE / PRÉVUE
               </div>
               <div className="text-3xl font-black text-slate-900 dark:text-slate-100 tracking-tight mt-1 tabular-nums">
-                {forecastSummary.avgOcc.toLocaleString('fr-FR')} %
+                {forecastSummary.avgOcc !== null ? `${forecastSummary.avgOcc.toLocaleString('fr-FR')} %` : 'N/D'}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                Sur {forecastSummary.count} date(s) prévisibles (min {forecastSummary.minOcc}% / max {forecastSummary.maxOcc}%).
+                {forecastSummary.avgOcc !== null
+                  ? `Sur ${forecastSummary.count} date(s) alimentée(s) (min ${forecastSummary.minOcc}% / max ${forecastSummary.maxOcc}%).`
+                  : 'Aucune disponibilité ni donnée OTB importée.'}
               </div>
             </div>
             <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-200/60 dark:border-slate-800/70">
-              <span className="text-slate-500 dark:text-slate-400">Capacité hôtel :</span>
-              <span className="font-bold text-slate-800 dark:text-slate-200">{hotel?.roomCount || 44} chambres</span>
+              <span className="text-slate-500 dark:text-slate-400">Pickup 24h / Capacité :</span>
+              <span className="font-bold text-slate-800 dark:text-slate-200 tabular-nums">
+                {forecastSummary.pickup1d > 0 ? `+${forecastSummary.pickup1d}` : forecastSummary.pickup1d} ch. · {totalRooms} ch.
+              </span>
             </div>
           </div>
 
@@ -610,19 +915,21 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
           <div className="bg-slate-50/70 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-800/80 rounded-2xl p-5 flex flex-col justify-between space-y-3">
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                ADR PRÉVU
+                ADR / BAR MOYEN
               </div>
               <div className="text-3xl font-black text-slate-900 dark:text-slate-100 tracking-tight mt-1 tabular-nums">
-                {forecastSummary.avgAdr} €
+                {forecastSummary.avgAdr !== null ? `${forecastSummary.avgAdr} €` : 'N/D'}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Moyenne pondérée des ADR prévisionnels.
+                Moyenne calculée sur les tarifs réels importés.
               </div>
             </div>
             <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-200/60 dark:border-slate-800/70">
               <span className="text-slate-500 dark:text-slate-400">CompSet médian :</span>
               <span className="font-bold text-violet-700 dark:text-violet-300 tabular-nums">
-                {Math.round(forecastSummary.avgAdr * 1.1)} € - {Math.round(forecastSummary.avgAdr * 1.38)} €
+                {forecastSummary.compSetMinMedian !== null && forecastSummary.compSetMaxMedian !== null
+                  ? `${forecastSummary.compSetMinMedian} € - ${forecastSummary.compSetMaxMedian} €`
+                  : 'N/D'}
               </span>
             </div>
           </div>
@@ -631,13 +938,15 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
           <div className="bg-emerald-50/40 dark:bg-emerald-950/30 border border-emerald-200/70 rounded-2xl p-5 flex flex-col justify-between space-y-3">
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300">
-                REVPAR PRÉVU
+                REVPAR CALCULÉ
               </div>
               <div className="text-3xl font-black text-slate-900 dark:text-slate-100 tracking-tight mt-1 tabular-nums">
-                {forecastSummary.avgRevpar.toLocaleString('fr-FR')} €
+                {forecastSummary.avgRevpar !== null ? `${forecastSummary.avgRevpar.toLocaleString('fr-FR')} €` : 'N/D'}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                CA hébergement projeté : {forecastSummary.totalCa.toLocaleString('fr-FR')} €.
+                {forecastSummary.totalCa !== null
+                  ? `CA hébergement projeté : ${forecastSummary.totalCa.toLocaleString('fr-FR')} €.`
+                  : 'CA projeté : N/D (en attente de données).'}
               </div>
             </div>
             <div className="flex items-center justify-between text-[11px] pt-1 border-t border-emerald-200/60">
@@ -650,13 +959,14 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
           <div className="bg-violet-50/40 dark:bg-violet-950/30 border border-violet-200/70 rounded-2xl p-5 flex flex-col justify-between space-y-3">
             <div>
               <div className="text-[10px] font-bold uppercase tracking-wider text-violet-800 dark:text-violet-300">
-                CONFIANCE MOYENNE
+                CONFIANCE & LEAD TIME
               </div>
               <div className="text-3xl font-black text-slate-900 dark:text-slate-100 tracking-tight mt-1 tabular-nums">
-                {forecastSummary.avgConf.toLocaleString('fr-FR')} %
+                {forecastSummary.avgConf !== null ? `${forecastSummary.avgConf.toLocaleString('fr-FR')} %` : 'N/D'}
               </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Adossé à 3 années de PMS et flux Lighthouse en temps réel.
+              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                Lead time moyen observé :{' '}
+                {forecastSummary.avgLeadTimeDays !== null ? `J-${forecastSummary.avgLeadTimeDays}` : 'N/D'}
               </div>
             </div>
             <div className="flex items-center justify-between text-[11px] pt-1 border-t border-violet-200/60">
@@ -872,7 +1182,9 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
                               <span>{isFutur ? 'Occupation prévue :' : 'Occupation réalisée :'}</span>
                             </span>
                             <span className="font-black text-violet-300 text-sm tabular-nums">
-                              {isFutur ? pt.occForecast : pt.occActual} %
+                              {(isFutur ? pt.occForecast : pt.occActual) !== null && (isFutur ? pt.occForecast : pt.occActual) !== undefined
+                                ? `${isFutur ? pt.occForecast : pt.occActual} %`
+                                : 'N/D'}
                             </span>
                           </div>
 
@@ -883,7 +1195,9 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
                               <span>{isFutur ? 'ADR prévu :' : 'ADR réalisé :'}</span>
                             </span>
                             <span className="font-black text-teal-300 text-sm tabular-nums">
-                              {isFutur ? pt.adrForecast : pt.adrActual} €
+                              {(isFutur ? pt.adrForecast : pt.adrActual) !== null && (isFutur ? pt.adrForecast : pt.adrActual) !== undefined
+                                ? `${isFutur ? pt.adrForecast : pt.adrActual} €`
+                                : 'N/D'}
                             </span>
                           </div>
 
@@ -891,7 +1205,9 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
                           <div className="flex justify-between items-center">
                             <span className="text-slate-400">RevPAR calculé :</span>
                             <span className="font-bold text-slate-200 tabular-nums">
-                              {isFutur ? pt.revparForecast : pt.revparActual} €
+                              {(isFutur ? pt.revparForecast : pt.revparActual) !== null && (isFutur ? pt.revparForecast : pt.revparActual) !== undefined
+                                ? `${isFutur ? pt.revparForecast : pt.revparActual} €`
+                                : 'N/D'}
                             </span>
                           </div>
 
@@ -903,7 +1219,7 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
                             </div>
                           )}
 
-                          {isFutur && (
+                          {isFutur && pt.demandScore !== null && pt.demandScore !== undefined && (
                             <div className="flex justify-between items-center pt-1 text-[11px]">
                               <span className="text-slate-400">Demand Score :</span>
                               <span className="font-extrabold text-amber-400">
@@ -915,7 +1231,7 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
 
                         {/* Interactive Click Invitation */}
                         <div className="mt-3 pt-2 border-t border-slate-800 text-[10px] text-violet-300 flex items-center gap-1.5 font-bold">
-                          <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0 animate-pulse" />
+                          <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                           <span>Cliquez pour ouvrir le mode de calcul et justificatif</span>
                         </div>
                       </div>
@@ -1077,30 +1393,30 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
 
                   {/* DEMAND SCORE */}
                   <td className="py-3.5 px-3 whitespace-nowrap">
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/70">
-                      <span>{row.demandScore}</span>
-                      <span className="text-[9px] uppercase font-bold text-amber-700 dark:text-amber-300">{row.demandScoreLabel}</span>
+                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold border ${row.demandBadgeColor}`}>
+                      <span className="tabular-nums">{row.demandScore !== null ? row.demandScore : 'N/D'}</span>
+                      <span className="text-[9px] uppercase font-bold">{row.demandScoreLabel}</span>
                     </span>
                   </td>
 
                   {/* OCC. PRÉVUE */}
-                  <td className="py-3.5 px-3 font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                    {row.occPrevue} %
+                  <td className="py-3.5 px-3 font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap tabular-nums">
+                    {row.occPrevue !== null ? `${row.occPrevue} %` : 'N/D'}
                   </td>
 
                   {/* ADR PRÉVU */}
-                  <td className="py-3.5 px-3 font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                    {row.adrPrevu} €
+                  <td className="py-3.5 px-3 font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap tabular-nums">
+                    {row.adrPrevu !== null ? `${row.adrPrevu} €` : 'N/D'}
                   </td>
 
                   {/* REVPAR PRÉVU */}
-                  <td className="py-3.5 px-3 font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                    {row.revparPrevu} €
+                  <td className="py-3.5 px-3 font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap tabular-nums">
+                    {row.revparPrevu !== null ? `${row.revparPrevu} €` : 'N/D'}
                   </td>
 
                   {/* CA PROJETÉ */}
-                  <td className="py-3.5 px-3 font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                    {row.caProjete.toLocaleString('fr-FR')} €
+                  <td className="py-3.5 px-3 font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap tabular-nums">
+                    {row.caProjete !== null ? `${row.caProjete.toLocaleString('fr-FR')} €` : 'N/D'}
                   </td>
 
                   {/* NIVEAUX A/B/C & RISQUES */}
@@ -1113,8 +1429,8 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
 
                   {/* CONFIANCE */}
                   <td className="py-3.5 px-3 text-center whitespace-nowrap">
-                    <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-violet-100/80 dark:bg-violet-900/40 text-violet-900 dark:text-violet-200">
-                      {row.confiance} %
+                    <span className="inline-block px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-violet-100/80 dark:bg-violet-900/40 text-violet-900 dark:text-violet-200 tabular-nums">
+                      {row.confiance !== null ? `${row.confiance} %` : 'N/D'}
                     </span>
                   </td>
 
@@ -1327,23 +1643,35 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-800">
                   <div className="text-[10px] text-slate-500 dark:text-slate-400 uppercase font-bold">Demand Score</div>
-                  <div className="text-xl font-black text-amber-700 dark:text-amber-300 mt-0.5">{selectedForecast.demandScore} / 100</div>
+                  <div className="text-xl font-black text-amber-700 dark:text-amber-300 mt-0.5 tabular-nums">
+                    {selectedForecast.demandScore !== null ? `${selectedForecast.demandScore} / 100` : 'N/D'}
+                  </div>
                   <div className="text-[10px] text-slate-400 font-semibold">{selectedForecast.demandScoreLabel}</div>
                 </div>
                 <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-800">
                   <div className="text-[10px] text-slate-500 dark:text-slate-400 uppercase font-bold">Occ. Prévue</div>
-                  <div className="text-xl font-black text-slate-900 dark:text-slate-100 mt-0.5">{selectedForecast.occPrevue} %</div>
+                  <div className="text-xl font-black text-slate-900 dark:text-slate-100 mt-0.5 tabular-nums">
+                    {selectedForecast.occPrevue !== null ? `${selectedForecast.occPrevue} %` : 'N/D'}
+                  </div>
                   <div className="text-[10px] text-slate-400 font-semibold">OTB : {selectedForecast.levelsAbc.bActuel}</div>
                 </div>
                 <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-800">
                   <div className="text-[10px] text-slate-500 dark:text-slate-400 uppercase font-bold">ADR Prévu</div>
-                  <div className="text-xl font-black text-slate-900 dark:text-slate-100 mt-0.5">{selectedForecast.adrPrevu} €</div>
-                  <div className="text-[10px] text-slate-400 font-semibold">RevPAR : {selectedForecast.revparPrevu} €</div>
+                  <div className="text-xl font-black text-slate-900 dark:text-slate-100 mt-0.5 tabular-nums">
+                    {selectedForecast.adrPrevu !== null ? `${selectedForecast.adrPrevu} €` : 'N/D'}
+                  </div>
+                  <div className="text-[10px] text-slate-400 font-semibold">
+                    RevPAR : {selectedForecast.revparPrevu !== null ? `${selectedForecast.revparPrevu} €` : 'N/D'}
+                  </div>
                 </div>
                 <div className="p-3 bg-violet-50 dark:bg-violet-950/40 rounded-xl border border-violet-200 dark:border-violet-800/70">
                   <div className="text-[10px] text-violet-700 dark:text-violet-300 uppercase font-bold">Confiance Statistique</div>
-                  <div className="text-xl font-black text-violet-900 dark:text-violet-200 mt-0.5">{selectedForecast.auditDetails.confidenceLevel} %</div>
-                  <div className="text-[10px] text-violet-600 dark:text-violet-400 font-semibold">Qualité signaux : Optimale</div>
+                  <div className="text-xl font-black text-violet-900 dark:text-violet-200 mt-0.5 tabular-nums">
+                    {selectedForecast.confiance !== null ? `${selectedForecast.confiance} %` : 'N/D'}
+                  </div>
+                  <div className="text-[10px] text-violet-600 dark:text-violet-400 font-semibold">
+                    {selectedForecast.hasRealData ? 'Données réelles vérifiées' : 'En attente de données'}
+                  </div>
                 </div>
               </div>
 
@@ -1527,11 +1855,16 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
                   <div className="text-[10px] font-bold text-violet-700 dark:text-violet-300 uppercase">
                     {selectedTimelinePoint.isForecast ? 'OCCUPATION PRÉVUE' : 'OCCUPATION RÉALISÉE'}
                   </div>
-                  <div className="text-2xl font-black text-violet-950 dark:text-violet-100 mt-1">
-                    {selectedTimelinePoint.isForecast ? selectedTimelinePoint.occForecast : selectedTimelinePoint.occActual} %
+                  <div className="text-2xl font-black text-violet-950 dark:text-violet-100 mt-1 tabular-nums">
+                    {(selectedTimelinePoint.isForecast ? selectedTimelinePoint.occForecast : selectedTimelinePoint.occActual) !== null &&
+                    (selectedTimelinePoint.isForecast ? selectedTimelinePoint.occForecast : selectedTimelinePoint.occActual) !== undefined
+                      ? `${selectedTimelinePoint.isForecast ? selectedTimelinePoint.occForecast : selectedTimelinePoint.occActual} %`
+                      : 'N/D'}
                   </div>
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    {Math.round(((selectedTimelinePoint.isForecast ? selectedTimelinePoint.occForecast! : selectedTimelinePoint.occActual!) / 100) * (hotel?.roomCount || 44))} / {hotel?.roomCount || 44} ch.
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                    {selectedTimelinePoint.roomsSold !== null && selectedTimelinePoint.roomsSold !== undefined
+                      ? `${selectedTimelinePoint.roomsSold} / ${totalRooms} ch.`
+                      : `${totalRooms} ch. capacité`}
                   </div>
                 </div>
 
@@ -1539,24 +1872,32 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
                   <div className="text-[10px] font-bold text-teal-700 dark:text-teal-300 uppercase">
                     {selectedTimelinePoint.isForecast ? 'ADR PRÉVU' : 'ADR RÉALISÉ'}
                   </div>
-                  <div className="text-2xl font-black text-teal-950 dark:text-teal-100 mt-1">
-                    {selectedTimelinePoint.isForecast ? selectedTimelinePoint.adrForecast : selectedTimelinePoint.adrActual} €
+                  <div className="text-2xl font-black text-teal-950 dark:text-teal-100 mt-1 tabular-nums">
+                    {(selectedTimelinePoint.isForecast ? selectedTimelinePoint.adrForecast : selectedTimelinePoint.adrActual) !== null &&
+                    (selectedTimelinePoint.isForecast ? selectedTimelinePoint.adrForecast : selectedTimelinePoint.adrActual) !== undefined
+                      ? `${selectedTimelinePoint.isForecast ? selectedTimelinePoint.adrForecast : selectedTimelinePoint.adrActual} €`
+                      : 'N/D'}
                   </div>
                   <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">Prix moyen net chambre</div>
                 </div>
 
                 <div className="p-3 bg-emerald-50/70 dark:bg-emerald-950/40 rounded-2xl border border-emerald-200 dark:border-emerald-800/70">
                   <div className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 uppercase">REVPAR PROJETÉ</div>
-                  <div className="text-2xl font-black text-emerald-950 dark:text-emerald-100 mt-1">
-                    {selectedTimelinePoint.isForecast ? selectedTimelinePoint.revparForecast : selectedTimelinePoint.revparActual} €
+                  <div className="text-2xl font-black text-emerald-950 dark:text-emerald-100 mt-1 tabular-nums">
+                    {(selectedTimelinePoint.isForecast ? selectedTimelinePoint.revparForecast : selectedTimelinePoint.revparActual) !== null &&
+                    (selectedTimelinePoint.isForecast ? selectedTimelinePoint.revparForecast : selectedTimelinePoint.revparActual) !== undefined
+                      ? `${selectedTimelinePoint.isForecast ? selectedTimelinePoint.revparForecast : selectedTimelinePoint.revparActual} €`
+                      : 'N/D'}
                   </div>
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">CA net / 44 ch. dispos</div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">CA net / {totalRooms} ch. dispos</div>
                 </div>
 
                 <div className="p-3 bg-amber-50/70 dark:bg-amber-950/40 rounded-2xl border border-amber-200 dark:border-amber-800/70">
                   <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300 uppercase">DEMAND SCORE</div>
-                  <div className="text-2xl font-black text-amber-950 dark:text-amber-100 mt-1">
-                    {selectedTimelinePoint.demandScore} / 100
+                  <div className="text-2xl font-black text-amber-950 dark:text-amber-100 mt-1 tabular-nums">
+                    {selectedTimelinePoint.demandScore !== null && selectedTimelinePoint.demandScore !== undefined
+                      ? `${selectedTimelinePoint.demandScore} / 100`
+                      : 'N/D'}
                   </div>
                   <div className="text-[10px] text-amber-800 dark:text-amber-300 font-bold mt-0.5">
                     {selectedTimelinePoint.demandScoreLabel}
@@ -1625,7 +1966,7 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
             {/* Footer */}
             <div className="p-4 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between">
               <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                Indice de confiance statistique : <strong className="text-slate-800 dark:text-slate-200">{selectedTimelinePoint.confidence} %</strong>
+                Indice de confiance statistique : <strong className="text-slate-800 dark:text-slate-200">{selectedTimelinePoint.confidence !== null ? `${selectedTimelinePoint.confidence} %` : 'N/D'}</strong>
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -1658,11 +1999,11 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({
       <div className="pt-4 border-t border-slate-200/60 dark:border-slate-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-[11px] text-slate-500 dark:text-slate-400">
         <div className="flex items-center gap-3">
           <span className="font-bold text-slate-700 dark:text-slate-300">FLOWTYM REVENUE</span>
-          <span>Accès ouvert — Wali Larabi · Head of Revenue Management</span>
-          <span className="text-slate-400">Groupe Folkestone</span>
+          <span>Session active : {user?.email || 'WaliLarabi@gmail.com'}</span>
+          <span className="text-slate-400">{hotelName}</span>
         </div>
         <div className="text-slate-400">
-          Toute valeur affichée porte sa provenance : importé, calculé, prévision, simulation ou audit.
+          Toute valeur affichée provient des fichiers importés ou des disponibilités saisies en base Supabase.
         </div>
       </div>
     </div>

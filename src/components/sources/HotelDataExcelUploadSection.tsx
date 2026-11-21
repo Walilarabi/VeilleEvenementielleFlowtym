@@ -21,9 +21,38 @@ import {
   RefreshCw,
   Info,
 } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { Hotel } from '../../types';
-import { exportLighthouseWorkbookToXLSX } from '../../services/lighthouseAnalysisEngine';
+import {
+  clearImportedLighthouseDatasets,
+  createDefaultLighthouseDataset,
+  exportLighthouseWorkbookToXLSX,
+  getActiveImportedLighthouseDataset,
+  LighthouseExtractionDataset,
+  parseLighthouseExcelFile,
+  saveImportedLighthouseDataset,
+} from '../../services/lighthouseAnalysisEngine';
+import { recalculateHotelRateIntelligence } from '../../services/rateIntelligenceService';
+import { upsertLighthouseBatchToSupabase } from '../../services/supabaseDataService';
+import {
+  getCompetitiveBatches,
+  getCompetitiveIntelligenceInsights,
+  CompetitiveBatchRecord,
+  CompetitiveIntelligenceInsights,
+  HORIZON_DEFINITIONS,
+} from '../../services/competitiveRateRepository';
+import { refreshPlanningRecommendationsFromRM } from '../../services/ratePlanningSyncService';
 import { addDaysIso, getTodayIsoDate } from '../../utils/eventFilterUtils';
+import {
+  clearOperationalRecords,
+  getOperationalUploadBatches,
+  OperationalParseResult,
+  OperationalUploadBatch,
+  parseOperationalSpreadsheetFile,
+  saveOperationalRecords,
+} from '../../services/operationalDataRepository';
+import { emitRMSUpdate } from '../../services/rmsMetricsEngine';
+import { reconcileExternalDEdgeAvailability } from '../../services/inventoryAvailabilityService';
 
 export type ExcelSourceType = 'lighthouse' | 'dedge' | 'pms';
 
@@ -61,57 +90,71 @@ export const HotelDataExcelUploadSection: React.FC<HotelDataExcelUploadSectionPr
     rows: any[];
     headers: string[];
     sourceType: ExcelSourceType;
+    totalParsedRows: number;
+    dateRange: string;
+    parsedLighthouseDataset?: LighthouseExtractionDataset;
+    parsedOperational?: OperationalParseResult;
   } | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
 
-  const todayStr = getTodayIsoDate();
-  const formatFrDate = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString('fr-FR');
+  const targetHotelId = hotel?.id || 'hotel-opera';
+  const [activeImportedLh, setActiveImportedLh] = useState<LighthouseExtractionDataset | null>(() =>
+    getActiveImportedLighthouseDataset(targetHotelId)
+  );
+  const [centralInsights, setCentralInsights] = useState<CompetitiveIntelligenceInsights | null>(() =>
+    hotel ? getCompetitiveIntelligenceInsights(hotel) : null
+  );
+  const [centralBatches, setCentralBatches] = useState<CompetitiveBatchRecord[]>(() =>
+    getCompetitiveBatches(targetHotelId)
+  );
+  const [operationalBatches, setOperationalBatches] = useState<OperationalUploadBatch[]>(() =>
+    getOperationalUploadBatches(targetHotelId)
+  );
 
-  // Upload history in local storage
+  useEffect(() => {
+    setActiveImportedLh(getActiveImportedLighthouseDataset(targetHotelId));
+    setCentralBatches(getCompetitiveBatches(targetHotelId));
+    setOperationalBatches(getOperationalUploadBatches(targetHotelId));
+    if (hotel) {
+      setCentralInsights(getCompetitiveIntelligenceInsights(hotel));
+    }
+  }, [targetHotelId, hotel]);
+
+  useEffect(() => {
+    const onRmsUpdate = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (!detail || detail.hotelId === targetHotelId) {
+        setActiveImportedLh(getActiveImportedLighthouseDataset(targetHotelId));
+        setCentralBatches(getCompetitiveBatches(targetHotelId));
+        setOperationalBatches(getOperationalUploadBatches(targetHotelId));
+        if (hotel) {
+          setCentralInsights(getCompetitiveIntelligenceInsights(hotel));
+        }
+      }
+    };
+    window.addEventListener('flowtym:rms-data-updated', onRmsUpdate);
+    return () => window.removeEventListener('flowtym:rms-data-updated', onRmsUpdate);
+  }, [targetHotelId, hotel]);
+
+  const todayStr = getTodayIsoDate();
+
+  // Historique réel des fichiers importés (aucune ligne démo factice)
   const [records, setRecords] = useState<UploadedDataRecord[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.filter(
+            (r) => r && r.id !== 'rec-init-lh' && r.id !== 'rec-init-de' && r.id !== 'rec-init-pms'
+          );
+        }
+      }
     } catch (e) {
       console.error('Failed to load upload history', e);
     }
-    const baseIso = getTodayIsoDate();
-    const horizon60Iso = addDaysIso(baseIso, 60);
-    const horizon30Iso = addDaysIso(baseIso, 30);
-    const fmt = (iso: string) => new Date(`${iso}T00:00:00`).toLocaleDateString('fr-FR');
-    // Default initial demonstration logs
-    return [
-      {
-        id: 'rec-init-lh',
-        sourceType: 'lighthouse',
-        fileName: 'folkestone-opéra_bookingdotcom_lowest_los1_2guests.xlsx',
-        uploadedAt: `${fmt(baseIso)} à 08:30`,
-        rowCount: 60,
-        dateRange: `${fmt(baseIso)} — ${fmt(horizon60Iso)}`,
-        status: 'synced',
-        fileSize: '48.2 Ko',
-      },
-      {
-        id: 'rec-init-de',
-        sourceType: 'dedge',
-        fileName: 'dedge_crs_inventory_paris_opera.csv',
-        uploadedAt: `${fmt(baseIso)} à 07:40`,
-        rowCount: 61,
-        dateRange: `${fmt(baseIso)} — ${fmt(horizon60Iso)}`,
-        status: 'synced',
-        fileSize: '24.6 Ko',
-      },
-      {
-        id: 'rec-init-pms',
-        sourceType: 'pms',
-        fileName: 'cloture_night_audit_opera_pms.xlsx',
-        uploadedAt: `${fmt(baseIso)} à 06:10`,
-        rowCount: 30,
-        dateRange: `${fmt(baseIso)} — ${fmt(horizon30Iso)}`,
-        status: 'synced',
-        fileSize: '62.1 Ko',
-      },
-    ];
+    return [];
   });
 
   useEffect(() => {
@@ -125,20 +168,21 @@ export const HotelDataExcelUploadSection: React.FC<HotelDataExcelUploadSectionPr
   // Download Sample Excel/CSV Templates
   const handleDownloadTemplate = (type: ExcelSourceType) => {
     if (type === 'lighthouse') {
-      const u8array = exportLighthouseWorkbookToXLSX();
+      const defaultDataset = createDefaultLighthouseDataset(hotel);
+      const u8array = exportLighthouseWorkbookToXLSX(defaultDataset);
       const blob = new Blob([u8array.buffer as ArrayBuffer], {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = 'folkestone-opéra_bookingdotcom_lowest_los1_2guests.xlsx';
+      link.download = defaultDataset.metadata.fileName || 'folkestone-opéra_bookingdotcom_lowest_los1_2guests.xlsx';
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
       if (onShowToast) {
-        onShowToast('Export officiel Lighthouse (5 onglets) téléchargé : folkestone-opéra_bookingdotcom_lowest_los1_2guests.xlsx');
+        onShowToast(`Export officiel Lighthouse (5 onglets) téléchargé : ${link.download}`);
       }
       return;
     }
@@ -184,82 +228,166 @@ export const HotelDataExcelUploadSection: React.FC<HotelDataExcelUploadSectionPr
     }
   };
 
-  // Simulate file upload and parsing
-  const handleFileDrop = (files: FileList | null) => {
+  // Real file parsing & injection preview
+  const handleFileDrop = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const file = files[0];
+    const lowerName = file.name.toLowerCase();
     const isExcelOrCsv =
-      file.name.endsWith('.xlsx') ||
-      file.name.endsWith('.xls') ||
-      file.name.endsWith('.csv');
+      lowerName.endsWith('.xlsx') ||
+      lowerName.endsWith('.xls') ||
+      lowerName.endsWith('.csv');
 
     if (!isExcelOrCsv) {
       if (onShowToast) onShowToast('Veuillez déposer un fichier Excel (.xlsx, .xls) ou CSV (.csv)');
       return;
     }
 
+    setUploadError(null);
     setIsProcessing(true);
-    setTimeout(() => {
-      setIsProcessing(false);
-      let headers: string[] = [];
-      let rows: any[] = [];
 
-      const p1 = addDaysIso(todayStr, 2);
-      const p2 = addDaysIso(todayStr, 3);
-      const p3 = addDaysIso(todayStr, 4);
-      const p4 = addDaysIso(todayStr, 5);
+    try {
+      const buffer = await file.arrayBuffer();
 
       if (selectedChannel === 'lighthouse') {
-        headers = ['Date', 'Concurrent', 'Étoiles', 'Chambre', 'Tarif BAR', 'Disponibilité', 'Canal'];
-        rows = [
-          [p1, 'Hôtel Saint-Pétersbourg Opéra', '4★', 'Classique', '345€', 'Complet', 'Booking.com'],
-          [p1, 'Hôtel Charing Cross', '4★', 'Supérieure', '310€', 'Disponible', 'Site Direct'],
-          [p2, 'Hôtel Saint-Pétersbourg Opéra', '4★', 'Classique', '360€', 'Complet', 'Booking.com'],
-          [p2, 'Hôtel Astra Opéra', '4★', 'Standard', '295€', 'Disponible', 'Expedia'],
-          [p3, 'Hotel Indigo Paris-Opéra', '4★', 'Deluxe', '385€', 'Disponible', 'Site Direct'],
+        const parsed = parseLighthouseExcelFile(buffer, file.name, hotel);
+        const firstRec = parsed.records[0];
+        const previewComps = firstRec?.competitors.slice(0, 5) || [];
+        const headers = [
+          'Date',
+          'Demande',
+          parsed.metadata.referenceHotel || 'Hôtel Référence',
+          ...previewComps.map((c) => c.name),
         ];
-      } else if (selectedChannel === 'dedge') {
-        headers = ['Date', 'Hotel Code', 'Total Ch.', 'OTB Vendues', 'Stock Dispo', 'Tarif BAR', 'Min Stay'];
-        rows = [
-          [p1, 'FR-PAR-FOLKESTONE-08', '45', '36 (80%)', '9 ch.', '285€', '2 nuits'],
-          [p2, 'FR-PAR-FOLKESTONE-08', '45', '39 (87%)', '6 ch.', '320€', '2 nuits'],
-          [p3, 'FR-PAR-FOLKESTONE-08', '45', '41 (91%)', '4 ch.', '340€', '3 nuits'],
-          [p4, 'FR-PAR-FOLKESTONE-08', '45', '43 (96%)', '2 ch.', '360€', '3 nuits'],
-        ];
+
+        const rows = parsed.records.slice(0, 12).map((rec) => {
+          const refVal =
+            rec.folkestone.status === 'disponible' && rec.folkestone.rate !== null
+              ? `${rec.folkestone.rate}€`
+              : rec.folkestone.statusLabel;
+          const compCells = previewComps.map((pc) => {
+            const matched = rec.competitors.find((c) => c.name === pc.name);
+            if (!matched) return '—';
+            if (matched.status === 'disponible' && matched.rate !== null) return `${matched.rate}€`;
+            return matched.statusLabel || 'Complet';
+          });
+          const demandVal = rec.demandIndexFromFile ?? rec.demandIndex;
+          return [rec.dateStr, demandVal !== null && demandVal !== undefined ? `${demandVal}%` : 'N/D', refVal, ...compCells];
+        });
+
+        setSelectedFile({
+          name: file.name,
+          size: `${(file.size / 1024).toFixed(1)} Ko`,
+          rows,
+          headers,
+          sourceType: 'lighthouse',
+          totalParsedRows: parsed.records.length,
+          dateRange: parsed.metadata.dateRange,
+          parsedLighthouseDataset: parsed,
+        });
+
+        if (onShowToast) {
+          onShowToast(`Fichier Lighthouse "${file.name}" analysé (${parsed.records.length} dates extraites)`);
+        }
       } else {
-        headers = ['Date Séjour', 'Occ. %', 'Ch. Louées', 'Stock Dispo', 'ADR Portefeuille', 'Pickup 24h', 'Pickup 7j'];
-        rows = [
-          [p1, '80.0%', '36 ch.', '9 ch.', '268.50€', '+5 nuits', '+18 nuits'],
-          [p2, '86.7%', '39 ch.', '6 ch.', '282.00€', '+4 nuits', '+16 nuits'],
-          [p3, '91.1%', '41 ch.', '4 ch.', '295.40€', '+6 nuits', '+22 nuits'],
-          [p4, '95.5%', '43 ch.', '2 ch.', '315.00€', '+3 nuits', '+15 nuits'],
-        ];
-      }
+        const parsedOp = parseOperationalSpreadsheetFile(
+          buffer,
+          file.name,
+          selectedChannel === 'dedge' ? 'dedge' : 'pms',
+          hotel
+        );
 
-      setSelectedFile({
-        name: file.name,
-        size: `${(file.size / 1024).toFixed(1)} Ko`,
-        rows,
-        headers,
-        sourceType: selectedChannel,
-      });
+        setSelectedFile({
+          name: file.name,
+          size: `${(file.size / 1024).toFixed(1)} Ko`,
+          rows: parsedOp.previewRows,
+          headers: parsedOp.headers,
+          sourceType: selectedChannel,
+          totalParsedRows: parsedOp.records.length,
+          dateRange: parsedOp.dateRange,
+          parsedOperational: parsedOp,
+        });
 
-      if (onShowToast) {
-        onShowToast(`Fichier "${file.name}" pré-analysé avec succès`);
+        if (onShowToast) {
+          onShowToast(
+            `Fichier ${selectedChannel.toUpperCase()} "${file.name}" analysé (${parsedOp.records.length} dates exploitées)`
+          );
+        }
       }
-    }, 600);
+    } catch (err: any) {
+      const msg = err?.message || 'Impossible de lire ce fichier Excel/CSV.';
+      setUploadError(msg);
+      setSelectedFile(null);
+      if (onShowToast) onShowToast(`Erreur d'analyse : ${msg}`);
+    } finally {
+      setIsProcessing(false);
+    }
   };
 
   const handleConfirmInjection = () => {
     if (!selectedFile) return;
+
+    if (selectedFile.sourceType === 'lighthouse' && selectedFile.parsedLighthouseDataset) {
+      saveImportedLighthouseDataset(targetHotelId, selectedFile.parsedLighthouseDataset);
+      if (hotel) {
+        recalculateHotelRateIntelligence(hotel);
+        refreshPlanningRecommendationsFromRM(hotel);
+        setCentralInsights(getCompetitiveIntelligenceInsights(hotel));
+      }
+      void upsertLighthouseBatchToSupabase(targetHotelId, selectedFile.parsedLighthouseDataset);
+      setActiveImportedLh(selectedFile.parsedLighthouseDataset);
+      setCentralBatches(getCompetitiveBatches(targetHotelId));
+      emitRMSUpdate(targetHotelId, 'import', selectedFile.name);
+    } else if (selectedFile.parsedOperational) {
+      const opResult = selectedFile.parsedOperational;
+      saveOperationalRecords(
+        targetHotelId,
+        opResult.records,
+        {
+          sourceType: opResult.sourceType,
+          fileName: opResult.fileName,
+          dateRange: opResult.dateRange,
+          headers: opResult.headers,
+        },
+        { silent: true }
+      );
+      setOperationalBatches(getOperationalUploadBatches(targetHotelId));
+      if (hotel) {
+        const invRows = opResult.records.filter((r) => r.remainingRooms !== null);
+        if (invRows.length > 0) {
+          const stamp = new Date().toISOString();
+          void Promise.all(
+            invRows.map((rec) =>
+              reconcileExternalDEdgeAvailability({
+                hotel,
+                stayDate: rec.dateStr,
+                incomingAvailable: rec.remainingRooms as number,
+                source: opResult.sourceType === 'dedge_planning' ? 'dedge_sync' : 'excel_import',
+                externalTimestampIso: stamp,
+                externalSyncId: `${opResult.fileName}::${rec.dateStr}::${stamp.slice(0, 16)}`,
+                note: `Import ${opResult.fileName}`,
+              })
+            )
+          ).then(() => {
+            recalculateHotelRateIntelligence(hotel);
+            refreshPlanningRecommendationsFromRM(hotel);
+            emitRMSUpdate(targetHotelId, 'inventory', opResult.fileName);
+          });
+        }
+        recalculateHotelRateIntelligence(hotel);
+        refreshPlanningRecommendationsFromRM(hotel);
+        setCentralInsights(getCompetitiveIntelligenceInsights(hotel));
+      }
+      emitRMSUpdate(targetHotelId, 'import', opResult.fileName);
+    }
 
     const newRec: UploadedDataRecord = {
       id: `rec-${Date.now()}`,
       sourceType: selectedFile.sourceType,
       fileName: selectedFile.name,
       uploadedAt: `${new Date().toLocaleDateString('fr-FR')} à ${new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}`,
-      rowCount: selectedFile.rows.length * 15, // simulation of parsed rows
-      dateRange: `${formatFrDate(todayStr)} — ${formatFrDate(addDaysIso(todayStr, 45))}`,
+      rowCount: selectedFile.totalParsedRows,
+      dateRange: selectedFile.dateRange,
       status: 'synced',
       fileSize: selectedFile.size,
     };
@@ -272,11 +400,27 @@ export const HotelDataExcelUploadSection: React.FC<HotelDataExcelUploadSectionPr
 
     if (onShowToast) {
       onShowToast(
-        `Données ${selectedFile.sourceType.toUpperCase()} injectées avec succès (${newRec.rowCount} lignes synchronisées)`
+        `Données ${selectedFile.sourceType.toUpperCase()} historisées (${newRec.rowCount} dates propagées vers Pricing Intelligent, Planning & Prévisions)`
       );
     }
 
     setSelectedFile(null);
+  };
+
+  const handleResetLighthouseDemo = () => {
+    clearImportedLighthouseDatasets(targetHotelId);
+    clearOperationalRecords(targetHotelId);
+    if (hotel) {
+      recalculateHotelRateIntelligence(hotel);
+      refreshPlanningRecommendationsFromRM(hotel);
+      setCentralInsights(getCompetitiveIntelligenceInsights(hotel));
+    }
+    setActiveImportedLh(null);
+    setCentralBatches(getCompetitiveBatches(targetHotelId));
+    setOperationalBatches([]);
+    if (onShowToast) {
+      onShowToast('Base importée réinitialisée (Lighthouse & D-EDGE/PMS effacés).');
+    }
   };
 
   const handleDeleteRecord = (id: string) => {
@@ -530,6 +674,132 @@ export const HotelDataExcelUploadSection: React.FC<HotelDataExcelUploadSectionPr
         </div>
       </div>
 
+      {/* Active Imported Sources Banner & Centralized Historized Repository Status */}
+      {(activeImportedLh || operationalBatches.length > 0) && (
+        <div className="bg-emerald-50/70 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/70 p-4 rounded-2xl space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                {activeImportedLh && (
+                  <>
+                    <div className="text-xs font-bold text-emerald-950 dark:text-emerald-100">
+                      Base Concurrentielle Active : <span className="font-mono">{activeImportedLh.metadata.fileName}</span>
+                    </div>
+                    <p className="text-[11px] text-emerald-800 dark:text-emerald-300 tabular-nums">
+                      {activeImportedLh.records.length} dates ({activeImportedLh.metadata.dateRange}) ·{' '}
+                      {activeImportedLh.records[0]?.competitors.length ?? 0} concurrents ·{' '}
+                      {centralInsights ? `${centralInsights.totalSnapshots} relevés historisés (${centralInsights.totalBatches} import(s))` : 'Synchronisé avec Pricing Intelligent, Planning & Rapports'}
+                    </p>
+                  </>
+                )}
+                {operationalBatches.length > 0 && (
+                  <div className="text-xs font-bold text-indigo-950 dark:text-indigo-100">
+                    Données Opérationnelles D-EDGE / PMS Actives : <span className="font-mono">{operationalBatches[0].fileName}</span>{' '}
+                    <span className="font-normal text-[11px] text-indigo-800 dark:text-indigo-300">
+                      ({operationalBatches[0].rowCount} dates · {operationalBatches[0].dateRange})
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {onNavigateToPricing && (
+                <button
+                  type="button"
+                  onClick={onNavigateToPricing}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer"
+                >
+                  Voir dans Pricing Intelligence
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleResetLighthouseDemo}
+                className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:text-rose-600 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
+              >
+                Réinitialiser base
+              </button>
+            </div>
+          </div>
+
+          {activeImportedLh && centralInsights && centralInsights.hasRealData && (
+            <div className="pt-3 border-t border-emerald-200/70 dark:border-emerald-800/60 grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px] tabular-nums">
+              {HORIZON_DEFINITIONS.map((h) => {
+                const cov = centralInsights.horizonsCoverage[h.horizon];
+                return (
+                  <div
+                    key={h.horizon}
+                    className="bg-white/80 dark:bg-slate-900/70 border border-emerald-200/60 dark:border-emerald-800/50 rounded-xl px-2.5 py-1.5"
+                  >
+                    <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">{h.label}</div>
+                    <div className="font-bold text-slate-900 dark:text-slate-100">
+                      {cov.availableCount > 0 ? `${cov.availableCount}/${cov.totalCount} séries` : 'En attente d’historique'}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {centralBatches.length > 0 && (
+        <div className="bg-slate-50/80 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-slate-100">
+              <Database className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+              <span>Journal d&apos;Historisation Concurrentielle (Append-Only · {centralBatches.length} relevé(s))</span>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Traçabilité : chambre · plan tarifaire · conditions · date &amp; heure de relevé
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {centralBatches.slice(0, 4).map((b) => (
+              <div
+                key={b.batchId}
+                className="bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 rounded-xl px-3 py-2 text-[11px] space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">{b.fileName}</span>
+                  <span className="text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
+                    {new Date(b.observedAt).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                </div>
+                <div className="text-slate-600 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+                  <span>{b.snapshotsCount} relevés</span>
+                  <span>·</span>
+                  <span>{b.competitorsCount} concurrents</span>
+                  <span>·</span>
+                  <span>{b.roomTypes.join(', ') || 'Chambre Standard'}</span>
+                  <span>·</span>
+                  <span>{b.ratePlans.join(', ') || 'BAR'}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Parse Error Banner */}
+      {uploadError && (
+        <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 p-4 rounded-2xl flex items-start gap-3 text-xs text-rose-900 dark:text-rose-200">
+          <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+          <div className="flex-1">
+            <div className="font-bold">Échec de l&apos;analyse du fichier</div>
+            <p className="mt-0.5 text-[11px]">{uploadError}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setUploadError(null)}
+            className="text-xs font-bold text-rose-700 dark:text-rose-300 hover:underline cursor-pointer"
+          >
+            Fermer
+          </button>
+        </div>
+      )}
+
       {/* Preview Table of Uploaded File */}
       {selectedFile && (
         <div className="border border-violet-200 dark:border-violet-800/70 bg-violet-50/30 dark:bg-violet-950/30 rounded-2xl p-5 space-y-4 animate-in fade-in duration-200">
@@ -538,10 +808,11 @@ export const HotelDataExcelUploadSection: React.FC<HotelDataExcelUploadSectionPr
               <FileCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
               <div>
                 <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                  Prévisualisation des données : <span className="font-mono">{selectedFile.name}</span>
+                  Prévisualisation réelle ({selectedFile.totalParsedRows} dates/lignes détectées) :{' '}
+                  <span className="font-mono">{selectedFile.name}</span>
                 </h4>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Canal : <strong>{selectedFile.sourceType.toUpperCase()}</strong> · Taille : {selectedFile.size} · Schéma vérifié
+                  Canal : <strong>{selectedFile.sourceType.toUpperCase()}</strong> · Taille : {selectedFile.size} · Période : {selectedFile.dateRange}
                 </p>
               </div>
             </div>
@@ -577,21 +848,24 @@ export const HotelDataExcelUploadSection: React.FC<HotelDataExcelUploadSectionPr
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-slate-700 dark:text-slate-300">
                 {selectedFile.rows.map((row, idx) => (
                   <tr key={idx} className="hover:bg-violet-50/40 transition-colors">
-                    {row.map((cell: any, cIdx: number) => (
-                      <td key={cIdx} className="py-2.5 px-3 whitespace-nowrap">
-                        {cIdx === 4 && selectedFile.sourceType === 'lighthouse' ? (
-                          <span className="font-bold text-slate-900 dark:text-slate-100">{cell}</span>
-                        ) : cell === 'Complet' || cell === 'Sold-Out' ? (
-                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300">
-                            {cell}
-                          </span>
-                        ) : cell.startsWith('+') ? (
-                          <span className="text-emerald-700 dark:text-emerald-300 font-bold">{cell}</span>
-                        ) : (
-                          cell
-                        )}
-                      </td>
-                    ))}
+                    {row.map((cell: any, cIdx: number) => {
+                      const cellText = String(cell ?? '');
+                      return (
+                        <td key={cIdx} className="py-2.5 px-3 whitespace-nowrap tabular-nums">
+                          {cIdx === 2 && selectedFile.sourceType === 'lighthouse' ? (
+                            <span className="font-bold text-violet-800 dark:text-violet-300">{cellText}</span>
+                          ) : cellText === 'Complet' || cellText === 'Sold-Out' || cellText === 'Épuisé' ? (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300">
+                              {cellText}
+                            </span>
+                          ) : cellText.startsWith('+') ? (
+                            <span className="text-emerald-700 dark:text-emerald-300 font-bold">{cellText}</span>
+                          ) : (
+                            cellText
+                          )}
+                        </td>
+                      );
+                    })}
                   </tr>
                 ))}
               </tbody>
@@ -610,7 +884,7 @@ export const HotelDataExcelUploadSection: React.FC<HotelDataExcelUploadSectionPr
             </h4>
           </div>
           <span className="text-[11px] text-slate-400">
-            Les données importées écrasent et enrichissent la mémoire de prévision
+            Chaque import ajoute un relevé horodaté sans écraser l&apos;historique et met à jour le Moteur RM
           </span>
         </div>
 

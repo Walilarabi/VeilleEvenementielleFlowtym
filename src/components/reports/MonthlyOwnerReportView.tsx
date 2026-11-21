@@ -6,7 +6,7 @@
  * Grand Hôtel Folkestone Opéra (45 chambres)
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   FileText,
   Download,
@@ -28,6 +28,7 @@ import {
   Layers,
   FileSpreadsheet,
 } from 'lucide-react';
+import { Hotel } from '../../types';
 import {
   getMonthlyOwnerData,
   exportMonthlyOwnerReportToPDF,
@@ -36,17 +37,31 @@ import {
 } from '../../services/monthlyOwnerReportService';
 
 interface MonthlyOwnerReportViewProps {
+  hotel?: Hotel;
   onShowToast: (message: string) => void;
   className?: string;
 }
 
 export const MonthlyOwnerReportView: React.FC<MonthlyOwnerReportViewProps> = ({
+  hotel,
   onShowToast,
   className = '',
 }) => {
   const [selectedYear, setSelectedYear] = useState<number>(() => new Date().getFullYear());
   const [selectedMonth, setSelectedMonth] = useState<number>(() => new Date().getMonth() + 1);
   const [includePastMonths, setIncludePastMonths] = useState<boolean>(false);
+  const [rmsVersion, setRmsVersion] = useState(0);
+
+  useEffect(() => {
+    const onRmsUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ hotelId?: string }>).detail;
+      if (!detail?.hotelId || !hotel?.id || detail.hotelId === hotel.id) {
+        setRmsVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('flowtym:rms-data-updated', onRmsUpdate);
+    return () => window.removeEventListener('flowtym:rms-data-updated', onRmsUpdate);
+  }, [hotel?.id]);
 
   const periodOptions = useMemo(() => {
     const now = new Date();
@@ -73,8 +88,8 @@ export const MonthlyOwnerReportView: React.FC<MonthlyOwnerReportViewProps> = ({
   }, [includePastMonths]);
 
   const kpis: MonthlyOwnerKPIs = useMemo(() => {
-    return getMonthlyOwnerData(selectedYear, selectedMonth);
-  }, [selectedYear, selectedMonth]);
+    return getMonthlyOwnerData(selectedYear, selectedMonth, hotel);
+  }, [selectedYear, selectedMonth, hotel, rmsVersion]);
 
   const handleDownloadPDF = () => {
     exportMonthlyOwnerReportToPDF(kpis);

@@ -17,6 +17,7 @@ import {
   RateAuditHistoryEntry,
   RateCalendarCell,
   RateImportJob,
+  RateRecommendationMetadata,
   RateSyncConflict,
   RateSyncOperation,
   RMAlertItem,
@@ -24,6 +25,35 @@ import {
   Venue,
 } from '../types';
 import { getSupabaseClient, isSupabaseConfigured } from './supabaseClient';
+
+export interface SupabaseMutationResult {
+  ok: boolean;
+  count: number;
+  error?: string;
+  tableMissing?: boolean;
+  schemaMismatch?: boolean;
+  skippedNotConfigured?: boolean;
+}
+
+function classifySupabaseMutationError(err: any): {
+  message: string;
+  tableMissing: boolean;
+  schemaMismatch: boolean;
+} {
+  const message = String(err?.message || err || 'Erreur Supabase inconnue');
+  const lower = message.toLowerCase();
+  const tableMissing =
+    err?.code === '42P01' ||
+    err?.code === 'PGRST205' ||
+    lower.includes('does not exist') ||
+    lower.includes('could not find the table');
+  const schemaMismatch =
+    err?.code === 'PGRST204' ||
+    err?.code === '42703' ||
+    lower.includes('could not find the') ||
+    lower.includes('column') && lower.includes('does not exist');
+  return { message, tableMissing, schemaMismatch };
+}
 import type { HotelRMSConfig } from './rmsSettingsService';
 import type { MajorEventEmailAlertConfig, MajorEventEmailAlertLog } from './majorEventAlertService';
 
@@ -408,58 +438,222 @@ export async function syncConnectivityConfigToSupabase(
   }
 }
 
-export async function syncRatePlanningCellsToSupabase(cells: RateCalendarCell[]): Promise<void> {
+export async function syncRatePlanningCellsToSupabase(
+  cells: RateCalendarCell[]
+): Promise<SupabaseMutationResult> {
+  if (cells.length === 0) return { ok: true, count: 0 };
   const client = getSupabaseClient();
-  if (!client || !isSupabaseConfigured() || cells.length === 0) return;
+  if (!client || !isSupabaseConfigured()) {
+    return { ok: true, count: 0, skippedNotConfigured: true };
+  }
+
   try {
-    const rows = cells.map((c) => ({
-      cell_key: c.cellKey,
-      external_hotel_id: c.hotelId,
-      room_type_code: c.roomTypeCode,
-      room_type_name: c.roomTypeName,
-      rate_plan_code: c.ratePlanCode,
-      rate_plan_name: c.ratePlanName,
-      stay_date: c.stayDate,
-      current_rate_eur: c.currentRateEur,
-      previous_rate_eur: c.previousRateEur,
-      inventory_available: c.inventoryAvailable,
-      total_rooms_in_category: c.totalRoomsInCategory,
-      min_stay: c.minStay,
-      max_stay: c.maxStay,
-      cta: c.cta,
-      ctd: c.ctd,
-      is_closed: c.isClosed,
-      channel_rates: c.channelRates,
-      flowtym_saved_rate_eur: c.flowtymSavedRateEur,
-      transmitted_rate_eur: c.transmittedRateEur,
-      confirmed_external_rate_eur: c.confirmedExternalRateEur,
-      sync_status: c.syncStatus,
-      sync_error_message: c.syncErrorMessage,
-      last_sync_at: c.lastSyncAt,
-      last_sync_ack_id: c.lastSyncAckId,
-      modification_origin: c.modificationOrigin,
-      is_manual_override: c.isManualOverride,
-      version: c.version,
-      external_version: c.externalVersion,
-      last_external_rate_eur: c.lastExternalRateEur,
-      last_external_updated_at: c.lastExternalUpdatedAt,
-      last_external_actor: c.lastExternalActor,
-      updated_by: c.updatedBy,
-      updated_at: c.updatedAt,
-    }));
-    for (let i = 0; i < rows.length; i += 100) {
-      await client.from('rate_calendar_cells').upsert(rows.slice(i, i + 100), { onConflict: 'cell_key' });
+    const mapRow = (c: RateCalendarCell, includeRecommendationJson: boolean) => {
+      const base: Record<string, any> = {
+        cell_key: c.cellKey,
+        external_hotel_id: c.hotelId,
+        room_type_code: c.roomTypeCode,
+        room_type_name: c.roomTypeName,
+        rate_plan_code: c.ratePlanCode,
+        rate_plan_name: c.ratePlanName,
+        stay_date: c.stayDate,
+        current_rate_eur: c.currentRateEur,
+        previous_rate_eur: c.previousRateEur,
+        inventory_available: c.inventoryAvailable,
+        total_rooms_in_category: c.totalRoomsInCategory,
+        min_stay: c.minStay,
+        max_stay: c.maxStay,
+        cta: c.cta,
+        ctd: c.ctd,
+        is_closed: c.isClosed,
+        channel_rates: c.channelRates,
+        flowtym_saved_rate_eur: c.flowtymSavedRateEur,
+        transmitted_rate_eur: c.transmittedRateEur,
+        confirmed_external_rate_eur: c.confirmedExternalRateEur,
+        sync_status: c.syncStatus,
+        sync_error_message: c.syncErrorMessage,
+        last_sync_at: c.lastSyncAt,
+        last_sync_ack_id: c.lastSyncAckId,
+        modification_origin: c.modificationOrigin,
+        is_manual_override: c.isManualOverride,
+        version: c.version,
+        external_version: c.externalVersion,
+        last_external_rate_eur: c.lastExternalRateEur,
+        last_external_updated_at: c.lastExternalUpdatedAt,
+        last_external_actor: c.lastExternalActor,
+        updated_by: c.updatedBy,
+        updated_at: c.updatedAt,
+      };
+      if (includeRecommendationJson) {
+        base.recommendation_json = c.recommendation ?? null;
+      }
+      return base;
+    };
+
+    let includeRecoJson = true;
+    let totalSaved = 0;
+
+    for (let i = 0; i < cells.length; i += 100) {
+      const batch = cells.slice(i, i + 100);
+      let { error } = await client
+        .from('rate_calendar_cells')
+        .upsert(batch.map((c) => mapRow(c, includeRecoJson)), { onConflict: 'cell_key' });
+
+      // Si Migration 10 (recommendation_json) pas encore exécutée sur cette base, réessayer sans cette colonne
+      // car le statut complet des recommandations est aussi enregistré dans rate_recommendations_ledger
+      if (
+        error &&
+        includeRecoJson &&
+        String(error.message || '').toLowerCase().includes('recommendation_json')
+      ) {
+        includeRecoJson = false;
+        const retry = await client
+          .from('rate_calendar_cells')
+          .upsert(batch.map((c) => mapRow(c, false)), { onConflict: 'cell_key' });
+        error = retry.error;
+      }
+
+      if (error) {
+        const classified = classifySupabaseMutationError(error);
+        return {
+          ok: false,
+          count: totalSaved,
+          error: classified.message,
+          tableMissing: classified.tableMissing,
+          schemaMismatch: classified.schemaMismatch,
+        };
+      }
+      totalSaved += batch.length;
     }
-  } catch {
-    // Fallback transparent local
+
+    return { ok: true, count: totalSaved };
+  } catch (err: any) {
+    const classified = classifySupabaseMutationError(err);
+    return {
+      ok: false,
+      count: 0,
+      error: classified.message,
+      tableMissing: classified.tableMissing,
+      schemaMismatch: classified.schemaMismatch,
+    };
   }
 }
 
-export async function syncRateSyncOperationToSupabase(op: RateSyncOperation): Promise<void> {
+export async function upsertRateRecommendationsLedgerToSupabase(
+  recommendations: Array<{
+    recommendation: RateRecommendationMetadata;
+    cellKey?: string;
+    appliedRateEur?: number;
+    decidedBy?: string;
+    decidedAt?: string;
+  }>
+): Promise<SupabaseMutationResult> {
+  if (recommendations.length === 0) return { ok: true, count: 0 };
   const client = getSupabaseClient();
-  if (!client || !isSupabaseConfigured()) return;
+  if (!client || !isSupabaseConfigured()) {
+    return { ok: true, count: 0, skippedNotConfigured: true };
+  }
+
   try {
-    await client.from('rate_sync_operations').upsert(
+    const buildRow = (
+      item: {
+        recommendation: RateRecommendationMetadata;
+        cellKey?: string;
+        appliedRateEur?: number;
+        decidedBy?: string;
+        decidedAt?: string;
+      },
+      includeExtendedCols: boolean
+    ) => {
+      const rec = item.recommendation;
+      const base: Record<string, any> = {
+        recommendation_id: rec.recommendationId,
+        external_hotel_id: rec.hotelId,
+        stay_date: rec.stayDate,
+        room_type_code: rec.roomTypeCode,
+        rate_plan_code: rec.ratePlanCode,
+        current_rate_eur: rec.currentRateEur,
+        recommended_rate_eur: rec.recommendedRateEur,
+        delta_eur: rec.deltaEur,
+        delta_pct: rec.deltaPct,
+        confidence_score: Math.max(0, Math.min(100, Math.round(rec.confidenceScore || 80))),
+        justification: rec.justification || 'Recommandation RM FLOWTYM',
+        algorithm_version: rec.algorithmVersion || 'FLOWTYM-RM-v4.5',
+        suggested_min_stay: Math.max(1, Math.round(rec.suggestedMinStay || 1)),
+        suggested_stop_sell: Boolean(rec.suggestedStopSell),
+        status: rec.status,
+        rejection_reason: rec.rejectionReason || null,
+        decided_by: item.decidedBy || null,
+        decided_at: item.decidedAt || (rec.status !== 'pending' ? new Date().toISOString() : null),
+      };
+      if (includeExtendedCols) {
+        base.cell_key = item.cellKey || `${rec.hotelId}::${rec.roomTypeCode}::${rec.ratePlanCode}::${rec.stayDate}`;
+        base.applied_rate_eur = item.appliedRateEur ?? null;
+        base.target_role = rec.targetRole || null;
+        base.normalized_excl_breakfast_eur = rec.normalizedExclBreakfastEur ?? null;
+        base.updated_at = new Date().toISOString();
+      }
+      return base;
+    };
+
+    let includeExtended = true;
+    let totalSaved = 0;
+
+    for (let i = 0; i < recommendations.length; i += 100) {
+      const batch = recommendations.slice(i, i + 100);
+      let { error } = await client
+        .from('rate_recommendations_ledger')
+        .upsert(batch.map((item) => buildRow(item, includeExtended)), { onConflict: 'recommendation_id' });
+
+      if (
+        error &&
+        includeExtended &&
+        (String(error.message || '').toLowerCase().includes('applied_rate_eur') ||
+          String(error.message || '').toLowerCase().includes('cell_key') ||
+          String(error.message || '').toLowerCase().includes('target_role'))
+      ) {
+        includeExtended = false;
+        const retry = await client
+          .from('rate_recommendations_ledger')
+          .upsert(batch.map((item) => buildRow(item, false)), { onConflict: 'recommendation_id' });
+        error = retry.error;
+      }
+
+      if (error) {
+        const classified = classifySupabaseMutationError(error);
+        return {
+          ok: false,
+          count: totalSaved,
+          error: classified.message,
+          tableMissing: classified.tableMissing,
+          schemaMismatch: classified.schemaMismatch,
+        };
+      }
+      totalSaved += batch.length;
+    }
+
+    return { ok: true, count: totalSaved };
+  } catch (err: any) {
+    const classified = classifySupabaseMutationError(err);
+    return {
+      ok: false,
+      count: 0,
+      error: classified.message,
+      tableMissing: classified.tableMissing,
+      schemaMismatch: classified.schemaMismatch,
+    };
+  }
+}
+
+export async function syncRateSyncOperationToSupabase(
+  op: RateSyncOperation
+): Promise<SupabaseMutationResult> {
+  const client = getSupabaseClient();
+  if (!client || !isSupabaseConfigured()) {
+    return { ok: true, count: 0, skippedNotConfigured: true };
+  }
+  try {
+    const { error } = await client.from('rate_sync_operations').upsert(
       {
         external_op_id: op.id,
         external_hotel_id: op.hotelId,
@@ -482,16 +676,38 @@ export async function syncRateSyncOperationToSupabase(op: RateSyncOperation): Pr
       },
       { onConflict: 'external_op_id' }
     );
-  } catch {
-    // Fallback transparent local
+    if (error) {
+      const classified = classifySupabaseMutationError(error);
+      return {
+        ok: false,
+        count: 0,
+        error: classified.message,
+        tableMissing: classified.tableMissing,
+        schemaMismatch: classified.schemaMismatch,
+      };
+    }
+    return { ok: true, count: 1 };
+  } catch (err: any) {
+    const classified = classifySupabaseMutationError(err);
+    return {
+      ok: false,
+      count: 0,
+      error: classified.message,
+      tableMissing: classified.tableMissing,
+      schemaMismatch: classified.schemaMismatch,
+    };
   }
 }
 
-export async function syncRateConflictToSupabase(conflict: RateSyncConflict): Promise<void> {
+export async function syncRateConflictToSupabase(
+  conflict: RateSyncConflict
+): Promise<SupabaseMutationResult> {
   const client = getSupabaseClient();
-  if (!client || !isSupabaseConfigured()) return;
+  if (!client || !isSupabaseConfigured()) {
+    return { ok: true, count: 0, skippedNotConfigured: true };
+  }
   try {
-    await client.from('rate_sync_conflicts').upsert(
+    const { error } = await client.from('rate_sync_conflicts').upsert(
       {
         external_conflict_id: conflict.id,
         external_hotel_id: conflict.hotelId,
@@ -518,37 +734,97 @@ export async function syncRateConflictToSupabase(conflict: RateSyncConflict): Pr
       },
       { onConflict: 'external_conflict_id' }
     );
-  } catch {
-    // Fallback transparent local
+    if (error) {
+      const classified = classifySupabaseMutationError(error);
+      return {
+        ok: false,
+        count: 0,
+        error: classified.message,
+        tableMissing: classified.tableMissing,
+        schemaMismatch: classified.schemaMismatch,
+      };
+    }
+    return { ok: true, count: 1 };
+  } catch (err: any) {
+    const classified = classifySupabaseMutationError(err);
+    return {
+      ok: false,
+      count: 0,
+      error: classified.message,
+      tableMissing: classified.tableMissing,
+      schemaMismatch: classified.schemaMismatch,
+    };
   }
 }
 
-export async function syncRateAuditHistoryToSupabase(entry: RateAuditHistoryEntry): Promise<void> {
+export async function syncRateAuditHistoryToSupabase(
+  entry: RateAuditHistoryEntry
+): Promise<SupabaseMutationResult> {
   const client = getSupabaseClient();
-  if (!client || !isSupabaseConfigured()) return;
-  try {
-    await client.from('rate_cell_audit_history').insert({
-      external_history_id: entry.id,
-      external_hotel_id: entry.hotelId,
-      cell_key: entry.cellKey,
-      stay_date: entry.stayDate,
-      room_type_code: entry.roomTypeCode,
-      rate_plan_code: entry.ratePlanCode,
-      action_type: entry.actionType,
-      previous_rate_eur: entry.previousRateEur,
-      new_rate_eur: entry.newRateEur,
-      origin: entry.origin,
-      sync_status: entry.syncStatus,
-      recommendation_id: entry.recommendationId || null,
-      sync_operation_id: entry.syncOperationId || null,
-      reverted_from_history_id: entry.revertedFromHistoryId || null,
-      actor: entry.actor,
-      reason: entry.reason,
-      created_at: entry.createdAt,
-    });
-  } catch {
-    // Fallback transparent local
+  if (!client || !isSupabaseConfigured()) {
+    return { ok: true, count: 0, skippedNotConfigured: true };
   }
+  try {
+    const { error } = await client.from('rate_cell_audit_history').upsert(
+      {
+        external_history_id: entry.id,
+        external_hotel_id: entry.hotelId,
+        cell_key: entry.cellKey,
+        stay_date: entry.stayDate,
+        room_type_code: entry.roomTypeCode,
+        rate_plan_code: entry.ratePlanCode,
+        action_type: entry.actionType,
+        previous_rate_eur: entry.previousRateEur,
+        new_rate_eur: entry.newRateEur,
+        origin: entry.origin,
+        sync_status: entry.syncStatus,
+        recommendation_id: entry.recommendationId || null,
+        sync_operation_id: entry.syncOperationId || null,
+        reverted_from_history_id: entry.revertedFromHistoryId || null,
+        actor: entry.actor,
+        reason: entry.reason,
+        created_at: entry.createdAt,
+      },
+      { onConflict: 'external_history_id' }
+    );
+    if (error) {
+      const classified = classifySupabaseMutationError(error);
+      return {
+        ok: false,
+        count: 0,
+        error: classified.message,
+        tableMissing: classified.tableMissing,
+        schemaMismatch: classified.schemaMismatch,
+      };
+    }
+    return { ok: true, count: 1 };
+  } catch (err: any) {
+    const classified = classifySupabaseMutationError(err);
+    return {
+      ok: false,
+      count: 0,
+      error: classified.message,
+      tableMissing: classified.tableMissing,
+      schemaMismatch: classified.schemaMismatch,
+    };
+  }
+}
+
+export async function syncRateAuditHistoryBatchToSupabase(
+  entries: RateAuditHistoryEntry[]
+): Promise<SupabaseMutationResult> {
+  if (entries.length === 0) return { ok: true, count: 0 };
+  const client = getSupabaseClient();
+  if (!client || !isSupabaseConfigured()) {
+    return { ok: true, count: 0, skippedNotConfigured: true };
+  }
+  let saved = 0;
+  for (const entry of entries) {
+    const res = await syncRateAuditHistoryToSupabase(entry);
+    if (!res.ok) return res;
+    saved += res.count;
+  }
+  return { ok: true, count: saved };
 }
 
 export async function syncTariffConfigToSupabase(config: HotelTariffConfiguration): Promise<void> {

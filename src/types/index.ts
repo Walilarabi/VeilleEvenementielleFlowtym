@@ -262,6 +262,9 @@ export interface CompetitorHotel {
   roomCount: number;
   distanceMeters: number;
   address: string;
+  lat?: number;
+  lng?: number;
+  isFullyComparable?: boolean;
   currentRate: number; // e.g. 310€
   baselineRate: number; // e.g. 250€
   isSoldOut: boolean;

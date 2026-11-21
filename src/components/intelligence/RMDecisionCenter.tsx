@@ -147,7 +147,19 @@ export const RMDecisionCenter: React.FC<RMDecisionCenterProps> = ({
     .reduce((sum, a) => sum + a.gapEur * (hotel.roomCount || 45) * 0.85, 0);
 
   // Actions
-  const handleAccept = (alert: RMAlertItem) => {
+  const handleAccept = async (alert: RMAlertItem) => {
+    const syncRes = await syncEngineDecisionToPlanning(
+      hotel,
+      alert.dateStr,
+      alert.recommendedRate,
+      'accepted',
+      alert.minStayRecommended || 1,
+      'Wali Larabi (Head of RM)'
+    );
+    if (!syncRes.ok) {
+      onShowToast(`Échec enregistrement (${alert.dateStr}) : ${syncRes.dbError || syncRes.message}`);
+      return;
+    }
     const { updatedAlerts, newDecision } = recordRMDecision(
       hotel.id,
       alert,
@@ -158,8 +170,7 @@ export const RMDecisionCenter: React.FC<RMDecisionCenterProps> = ({
     );
     setAlerts(updatedAlerts);
     setDecisions((prev) => [newDecision, ...prev]);
-    void syncEngineDecisionToPlanning(hotel, alert.dateStr, alert.recommendedRate, 'accepted', alert.minStayRecommended || 1);
-    onShowToast(`Recommandation acceptée : ${alert.recommendedRate}€ appliqué dans le Planning Tarifaire pour le ${alert.dateStr}`);
+    onShowToast(`Recommandation acceptée et enregistrée : ${alert.recommendedRate}€ pour le ${alert.dateStr}`);
   };
 
   const handleOpenModifyModal = (alert: RMAlertItem) => {
@@ -168,8 +179,20 @@ export const RMDecisionCenter: React.FC<RMDecisionCenterProps> = ({
     setCustomCommentInput('');
   };
 
-  const handleConfirmModify = () => {
+  const handleConfirmModify = async () => {
     if (!modifyingAlert) return;
+    const syncRes = await syncEngineDecisionToPlanning(
+      hotel,
+      modifyingAlert.dateStr,
+      customRateInput,
+      'modified',
+      modifyingAlert.minStayRecommended || 1,
+      'Wali Larabi (Head of RM)'
+    );
+    if (!syncRes.ok) {
+      onShowToast(`Échec enregistrement (${modifyingAlert.dateStr}) : ${syncRes.dbError || syncRes.message}`);
+      return;
+    }
     const { updatedAlerts, newDecision } = recordRMDecision(
       hotel.id,
       modifyingAlert,
@@ -180,12 +203,23 @@ export const RMDecisionCenter: React.FC<RMDecisionCenterProps> = ({
     );
     setAlerts(updatedAlerts);
     setDecisions((prev) => [newDecision, ...prev]);
-    void syncEngineDecisionToPlanning(hotel, modifyingAlert.dateStr, customRateInput, 'modified', modifyingAlert.minStayRecommended || 1);
-    onShowToast(`Tarif modifié et appliqué à ${customRateInput}€ dans le Planning Tarifaire`);
+    onShowToast(`Tarif modifié et enregistré à ${customRateInput}€ pour le ${modifyingAlert.dateStr}`);
     setModifyingAlert(null);
   };
 
-  const handleReject = (alert: RMAlertItem) => {
+  const handleReject = async (alert: RMAlertItem) => {
+    const syncRes = await syncEngineDecisionToPlanning(
+      hotel,
+      alert.dateStr,
+      alert.currentRate,
+      'rejected',
+      alert.minStayRecommended || 1,
+      'Wali Larabi (Head of RM)'
+    );
+    if (!syncRes.ok) {
+      onShowToast(`Échec refus (${alert.dateStr}) : ${syncRes.dbError || syncRes.message}`);
+      return;
+    }
     const { updatedAlerts, newDecision } = recordRMDecision(
       hotel.id,
       alert,
@@ -196,8 +230,7 @@ export const RMDecisionCenter: React.FC<RMDecisionCenterProps> = ({
     );
     setAlerts(updatedAlerts);
     setDecisions((prev) => [newDecision, ...prev]);
-    void syncEngineDecisionToPlanning(hotel, alert.dateStr, alert.currentRate, 'rejected', alert.minStayRecommended || 1);
-    onShowToast(`Recommandation rejetée pour le ${alert.dateStr}`);
+    onShowToast(`Recommandation refusée et tracée pour le ${alert.dateStr}`);
   };
 
   const handlePostpone = (alert: RMAlertItem) => {

@@ -34,6 +34,8 @@ export const FLOWTYM_CORE_TABLES = [
   'reservation_stay_nights',
   'otb_pace_snapshots',
   'dedge_inventory_days',
+  'daily_inventory_states',
+  'daily_inventory_history',
   'season_calendars',
   'pricing_guardrails',
   'learned_calibration_rules',
@@ -170,6 +172,9 @@ export async function testSupabaseConnection(
       'rm_decision_records',
       'ari_push_jobs',
       'audit_logs',
+      'competitive_rate_snapshots',
+      'daily_inventory_states',
+      'daily_inventory_history',
     ];
 
     const checks = await Promise.all(

@@ -40,6 +40,26 @@ export function addDaysIso(dateStr: string, days: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
+/**
+ * Parse strictement une date ISO YYYY-MM-DD à 12:00 UTC afin d'éviter
+ * tout décalage J-1 sur les navigateurs en fuseaux horaires négatifs (ex: UTC-08:00).
+ */
+export function parseIsoDateMidday(dateStr: string): Date {
+  const m = String(dateStr || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return new Date();
+  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
+}
+
+export function formatIsoDateFr(
+  dateStr: string,
+  options: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'short', year: 'numeric' }
+): string {
+  return parseIsoDateMidday(dateStr).toLocaleDateString('fr-FR', {
+    ...options,
+    timeZone: 'UTC',
+  });
+}
+
 export const CURRENT_REFERENCE_DATE = getTodayIsoDate();
 
 export interface EventDateFilterOptions {

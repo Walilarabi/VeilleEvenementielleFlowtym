@@ -13,7 +13,7 @@
  * - Moteur d'apprentissage contrôlé, mesurable et réversible avec journal d'audit complet
  */
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import {
   TrendingUp,
   DollarSign,
@@ -65,6 +65,11 @@ import {
   Eye,
   EyeOff,
   Database,
+  Edit3,
+  Loader2,
+  AlertCircle,
+  Copy,
+  ExternalLink,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -80,13 +85,14 @@ import {
 } from 'recharts';
 import { Hotel, EventItem } from '../../types';
 import { useTheme } from '../../contexts/ThemeContext';
+import { useAuth } from '../../contexts/AuthContext';
 import {
   DailyRateIntelligence,
   getTodayDateStr,
   HOTEL_TOTAL_ROOMS,
   RATE_FLOOR_EUR,
   RATE_CEILING_EUR,
-  getActiveCompSetMetasForHotel,
+  CompetitorMeta,
   RoomCategory,
   RMModificationReasonCode,
   RM_MODIFICATION_REASONS,
@@ -94,18 +100,38 @@ import {
   RMLearnedCalibrationRule,
   calculateCompsetRanking,
   getRateIntelligenceRecords,
-  acceptRateSuggestion,
-  modifyRateSuggestion,
-  rejectRateSuggestion,
-  applyAllRateSuggestions,
   getDecisionAuditLog,
   getLearnedCalibrationRules,
   toggleLearnedCalibrationRule,
   exportRateGridToCSV,
+  recalculateHotelRateIntelligence,
 } from '../../services/rateIntelligenceService';
-import { addDaysIso } from '../../utils/eventFilterUtils';
+import {
+  getCompetitiveIntelligenceInsights,
+  getAllCentralizedCompetitiveSummaries,
+  HORIZON_DEFINITIONS,
+  EvolutionHorizon,
+  CentralizedDayMarketSummary,
+  RateEvolutionMetric,
+} from '../../services/competitiveRateRepository';
+import { addDaysIso, formatIsoDateFr, parseIsoDateMidday } from '../../utils/eventFilterUtils';
 import { getHotelRMSConfig } from '../../services/rmsSettingsService';
-import { syncEngineDecisionToPlanning } from '../../services/ratePlanningSyncService';
+import {
+  hydrateRatePlanningState,
+  validateRateSuggestionUnified,
+  applyAllRateSuggestionsUnified,
+  syncInventoryAvailabilityToPlanning,
+} from '../../services/ratePlanningSyncService';
+import {
+  hydrateInventoryAvailabilityFromSupabase,
+  syncPendingInventoryFallbackToSupabase,
+  getDailyInventoryState,
+  getDailyInventoryHistoryForDate,
+  updateManualAvailableRooms,
+  DailyInventoryHistoryEntry,
+  resolveBaselineAvailableRooms,
+} from '../../services/inventoryAvailabilityService';
+import { emitRMSUpdate } from '../../services/rmsMetricsEngine';
 import { exportCompleteHistoricalExcel } from '../../services/excelHistoricalExportService';
 import { LighthouseCompetitiveIntelligenceView } from './LighthouseCompetitiveIntelligenceView';
 import { HistoricalDataImportView } from './HistoricalDataImportView';
@@ -113,6 +139,9 @@ import { BacktestingValidationDashboard } from './BacktestingValidationDashboard
 import { PredictiveRecommendationDetailDrawer } from './PredictiveRecommendationDetailDrawer';
 import { computeFullPredictivePricingRecommendation } from '../../services/predictiveRevenueEngine';
 import { FullPredictivePricingRecommendation } from '../../types/historicalData';
+import { getActiveImportedLighthouseDataset, LighthouseExtractionDataset } from '../../services/lighthouseAnalysisEngine';
+import { INVENTORY_AVAILABILITY_MIGRATION_SQL, RATE_VALIDATION_MIGRATION_SQL } from '../../supabase/schemaSqlString';
+import { getSupabaseCredentials } from '../../services/supabaseClient';
 
 export type ColumnId =
   | 'date_day'
@@ -416,12 +445,13 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
   configVersion = 0,
 }) => {
   const { chartTokens } = useTheme();
+  const { user } = useAuth();
+  const actorEmail = user?.email || 'WaliLarabi@gmail.com';
   // Navigation principale interne
   const [activeSubTab, setActiveSubTab] = useState<'grid' | 'lighthouse' | 'historical' | 'backtest' | 'learning'>(initialTab);
 
   // Configuration RM & Compset dynamique de l'hôtel (jusqu'à 10 concurrents)
   const rmsConfig = useMemo(() => getHotelRMSConfig(hotel), [hotel, configVersion]);
-  const activeCompsetMetas = useMemo(() => getActiveCompSetMetasForHotel(hotel), [hotel, configVersion]);
   const hotelTotalRooms = hotel.roomCount || HOTEL_TOTAL_ROOMS;
   const barFloor = rmsConfig.rmRules.barFloorEur || RATE_FLOOR_EUR;
   const barCeiling = rmsConfig.rmRules.barCeilingEur || RATE_CEILING_EUR;
@@ -430,15 +460,173 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
   // Fiche détaillée d'une date (Section 12)
   const [selectedPredictiveRec, setSelectedPredictiveRec] = useState<FullPredictivePricingRecommendation | null>(null);
 
-  // Base des enregistrements chargés pour cet établissement
+  // Base des enregistrements réels chargés pour cet établissement
   const [records, setRecords] = useState<DailyRateIntelligence[]>(() =>
-    getRateIntelligenceRecords(hotel)
+    getRateIntelligenceRecords(hotel, events)
   );
 
   // Synchronisation lors du changement d'hôtel ou de configuration dans Paramètres
+  const [activeLhImport, setActiveLhImport] = useState<LighthouseExtractionDataset | null>(() =>
+    getActiveImportedLighthouseDataset(hotel.id)
+  );
+  const [rmsVersion, setRmsVersion] = useState(0);
+  const [showCentralizedIntelPanel, setShowCentralizedIntelPanel] = useState(true);
+  const [intelHorizon, setIntelHorizon] = useState<EvolutionHorizon>('1d');
+  const [selectedIntelDate, setSelectedIntelDate] = useState<string>('');
+
+  // Édition directe en ligne (type Excel) des disponibilités (chambres en vente) + persistance Supabase
+  const [editingAvailDate, setEditingAvailDate] = useState<string | null>(null);
+  const [editingAvailValue, setEditingAvailValue] = useState<string>('');
+  const [savingAvailDates, setSavingAvailDates] = useState<Record<string, boolean>>({});
+  const [cellAvailErrors, setCellAvailErrors] = useState<Record<string, string>>({});
+  const [cellAvailConfirmed, setCellAvailConfirmed] = useState<
+    Record<string, { delta: number; skipped?: boolean; ts: number }>
+  >({});
+  const [inlineAvailErrorBanner, setInlineAvailErrorBanner] = useState<{
+    dateStr: string;
+    message: string;
+    tableMissing?: boolean;
+  } | null>(null);
+  const [migration09NoticeVisible, setMigration09NoticeVisible] = useState<boolean>(false);
+  const [migration09Dismissed, setMigration09Dismissed] = useState<boolean>(false);
+  const [copiedMigrationSql, setCopiedMigrationSql] = useState<boolean>(false);
+  const [showMigrationSqlPreview, setShowMigrationSqlPreview] = useState<boolean>(false);
+  const [checkingAvailabilityTables, setCheckingAvailabilityTables] = useState<boolean>(false);
+  const [quickEmptyDate, setQuickEmptyDate] = useState<string>(() => getTodayDateStr());
+  const [quickEmptyRooms, setQuickEmptyRooms] = useState<string>(String(hotelTotalRooms));
+  const [quickEmptySaving, setQuickEmptySaving] = useState<boolean>(false);
+  const [validatingDateKey, setValidatingDateKey] = useState<string | null>(null);
+  const [bulkValidating, setBulkValidating] = useState<boolean>(false);
+  const [rateValidationErrorBanner, setRateValidationErrorBanner] = useState<{
+    dateStr: string;
+    message: string;
+    schemaIssue?: boolean;
+  } | null>(null);
+  const [copiedRateMigrationSql, setCopiedRateMigrationSql] = useState<boolean>(false);
+
+  const [focusTriggerSeq, setFocusTriggerSeq] = useState<number>(0);
+
+  const inlineAvailInputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
+  const editingAvailDateRef = useRef<string | null>(null);
+  editingAvailDateRef.current = editingAvailDate;
+  const inFlightAvailDatesRef = useRef<Set<string>>(new Set());
+  const suppressedBlurDateRef = useRef<string | null>(null);
+  const pendingFocusTargetRef = useRef<{ stayDate: string; mode: 'selectAll' | 'caretEnd' } | null>(null);
+  const queuedNextInputRef = useRef<{ targetDate: string; text: string; commitNext: boolean } | null>(null);
+  const activeSaveNavTargetRef = useRef<{ fromDate: string; nextRecord: DailyRateIntelligence | null } | null>(null);
+  const confirmationTimersRef = useRef<Map<string, number>>(new Map());
+
+  // Concurrents réels extraits des données importées (jamais de concurrents fictifs si absents)
+  const activeCompsetMetas = useMemo<CompetitorMeta[]>(() => {
+    const compPalette = [
+      '#6366f1',
+      '#0ea5e9',
+      '#10b981',
+      '#f59e0b',
+      '#ec4899',
+      '#14b8a6',
+      '#8b5cf6',
+      '#ef4444',
+      '#84cc16',
+      '#f97316',
+    ];
+    const seen = new Map<string, CompetitorMeta>();
+    records.forEach((rec) => {
+      rec.competitors.forEach((c) => {
+        if (!c.hotelName || seen.has(c.hotelName)) return;
+        const cfgMatch = rmsConfig.compSet.find(
+          (m) => m.name.toLowerCase() === c.hotelName.toLowerCase()
+        );
+        seen.set(c.hotelName, {
+          name: c.hotelName,
+          stars: c.stars || cfgMatch?.stars || 4,
+          color: cfgMatch?.color || compPalette[seen.size % compPalette.length],
+          defaultRoomType: c.roomType || cfgMatch?.defaultRoomType || 'Standard',
+        });
+      });
+    });
+    return Array.from(seen.values()).slice(0, 10);
+  }, [records, rmsConfig.compSet]);
+
   useEffect(() => {
-    setRecords(getRateIntelligenceRecords(hotel));
-  }, [hotel, configVersion]);
+    let active = true;
+    setRecords(getRateIntelligenceRecords(hotel, events));
+    setActiveLhImport(getActiveImportedLighthouseDataset(hotel.id));
+    setRateValidationErrorBanner(null);
+    setRmsVersion((v) => v + 1);
+
+    void Promise.all([
+      hydrateInventoryAvailabilityFromSupabase(hotel.id),
+      hydrateRatePlanningState(hotel),
+    ]).then(([invRes]) => {
+      if (!active) return;
+      setMigration09NoticeVisible(Boolean(invRes.tableMissing));
+      setRecords(recalculateHotelRateIntelligence(hotel, events, false));
+      setAuditLogs(getDecisionAuditLog());
+      setRmsVersion((v) => v + 1);
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [hotel.id, configVersion, events]);
+
+  useEffect(() => {
+    const onRmsDataUpdated = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      // Éviter un recalcul intermédiaire redondant pendant qu'une saisie inline enchaînée finalise déjà son recalcul
+      if (detail?.domain === 'inventory' && inFlightAvailDatesRef.current.size > 0) {
+        return;
+      }
+      if (
+        !detail ||
+        (detail.hotelId === hotel.id &&
+          (detail.domain === 'lighthouse' ||
+            detail.domain === 'compset' ||
+            detail.domain === 'pricing' ||
+            detail.domain === 'import' ||
+            detail.domain === 'inventory' ||
+            detail.domain === 'reservations' ||
+            detail.domain === 'planning' ||
+            detail.domain === 'supabase_sync'))
+      ) {
+        const nextRecords =
+          detail?.domain === 'pricing'
+            ? getRateIntelligenceRecords(hotel, events)
+            : recalculateHotelRateIntelligence(hotel, events, false);
+        setRecords(nextRecords);
+        setActiveLhImport(getActiveImportedLighthouseDataset(hotel.id));
+        setRmsVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('flowtym:rms-data-updated', onRmsDataUpdated);
+    return () => window.removeEventListener('flowtym:rms-data-updated', onRmsDataUpdated);
+  }, [hotel, events]);
+
+  const centralSummaries = useMemo(
+    () => getAllCentralizedCompetitiveSummaries(hotel.id),
+    [hotel.id, rmsVersion, activeLhImport]
+  );
+
+  const centralDayMap = useMemo(() => {
+    const m = new Map<string, CentralizedDayMarketSummary>();
+    centralSummaries.forEach((s) => m.set(s.dateStr, s));
+    return m;
+  }, [centralSummaries]);
+
+  const competitiveInsights = useMemo(() => {
+    const rateByDate = new Map<string, number | null>(
+      records.map((r) => [
+        r.dateStr,
+        r.hasRealBarRate && r.currentBarEur > 0 ? r.currentBarEur : null,
+      ])
+    );
+    return getCompetitiveIntelligenceInsights(
+      hotel,
+      (dStr) => rateByDate.get(dStr) ?? null,
+      { horizon: intelHorizon }
+    );
+  }, [hotel, records, intelHorizon, rmsVersion, activeLhImport]);
 
   // Mode d'affichage de la grille : 'both' (Graph + Grille), 'table', 'chart'
   const [viewMode, setViewMode] = useState<'both' | 'table' | 'chart'>('both');
@@ -573,6 +761,29 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
     };
   }, [dayOffset, periodDuration, startDateFilter, showPastDates, todayStr]);
 
+  // Auto-alignement de la fenêtre si les dates réelles importées sont hors du créneau affiché
+  useEffect(() => {
+    if (records.length === 0) return;
+    const anyInView = records.some(
+      (r) =>
+        (showPastDates || r.dateStr >= todayStr) &&
+        (periodDuration === 'all' ||
+          (r.dateStr >= activeDateRange.startStr && r.dateStr <= activeDateRange.endStr))
+    );
+    if (!anyInView) {
+      const firstFuture = records.find((r) => r.dateStr >= todayStr);
+      if (firstFuture) {
+        setShowPastDates(false);
+        setStartDateFilter(firstFuture.dateStr);
+        setDayOffset(0);
+      } else {
+        setShowPastDates(true);
+        setStartDateFilter(records[0].dateStr);
+        setDayOffset(0);
+      }
+    }
+  }, [records, activeDateRange.startStr, activeDateRange.endStr, periodDuration, showPastDates, todayStr]);
+
   // 2. Filtrage des enregistrements synchronisés (Single Source of Truth pour Graphe & Tableau)
   const synchronizedRecords = useMemo(() => {
     return records
@@ -631,8 +842,8 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
   const chartData = useMemo(() => {
     return synchronizedRecords.map((r) => {
       const ranking = calculateCompsetRanking(r, hotel.name);
-      const dObj = new Date(r.dateStr);
-      const formattedDate = `${dObj.getUTCDate()} ${dObj.toLocaleDateString('fr-FR', { month: 'short' })}`;
+      const dObj = parseIsoDateMidday(r.dateStr);
+      const formattedDate = `${dObj.getUTCDate()} ${formatIsoDateFr(r.dateStr, { month: 'short' })}`;
 
       const compValues: Record<string, number | null> = {};
       r.competitors.forEach((c) => {
@@ -644,10 +855,10 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
         displayDate: formattedDate,
         fullDate: r.dateStr,
         event: r.eventTitle || 'Sans événement',
-        currentBar: r.currentBarEur,
+        currentBar: r.hasRealBarRate && r.currentBarEur > 0 ? r.currentBarEur : null,
         compsetMedian: r.lighthouse.hasExploitableCompset ? r.lighthouse.compsetMedianEur : null,
         compsetAvg: r.lighthouse.hasExploitableCompset ? r.lighthouse.compsetAvgEur : null,
-        suggestedBar: r.suggestedBarEur,
+        suggestedBar: r.suggestedBarEur > 0 ? r.suggestedBarEur : null,
         occupancy: r.occupancyPercent,
         soldOutCount: r.compsetSoldOutCount,
         exploitableSummary: r.lighthouse.exploitableSummary,
@@ -661,17 +872,20 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
     });
   }, [synchronizedRecords, hotel.name]);
 
-  // 4. Synthèse globale des métriques RM sur la période affichée
+  // 4. Synthèse globale des métriques RM sur la période affichée (100 % données réelles)
   const summaryKpis = useMemo(() => {
     if (!synchronizedRecords.length) {
       return {
-        avgRank: '1.0',
-        avgTotalAvailable: 6,
+        avgRank: '—',
+        avgTotalAvailable: 0,
         avgCurrentBar: 0,
+        hasRealBarAvg: false,
         avgCompsetMedian: 0,
+        hasCompsetAvg: false,
         avgAdrNet: 0,
         avgRevpar: 0,
         avgOccupancy: 0,
+        hasPmsAvg: false,
         totalNetRevenue: 0,
         totalGainPotential: 0,
         cheapestDaysCount: 0,
@@ -689,10 +903,14 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
     }
 
     let sumCurrentBar = 0;
+    let barCount = 0;
     let sumMedian = 0;
+    let medianCount = 0;
     let sumAdr = 0;
+    let adrCount = 0;
     let sumRevpar = 0;
     let sumOcc = 0;
+    let pmsCount = 0;
     let sumNetRevenue = 0;
     let totalGain = 0;
     let cheapestDays = 0;
@@ -700,6 +918,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
     let soldOutDates = 0;
     let pendingCount = 0;
     let sumRank = 0;
+    let rankCount = 0;
     let sumTotalAvail = 0;
     let significantlyCheaper = 0;
     let aligned = 0;
@@ -712,46 +931,64 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
 
     synchronizedRecords.forEach((r) => {
       const ranking = calculateCompsetRanking(r, hotel.name);
-      sumRank += ranking.rank;
-      sumTotalAvail += ranking.totalAvailable;
-      sumCurrentBar += r.currentBarEur;
-      sumMedian += r.lighthouse.compsetMedianEur;
-      sumAdr += r.dedgeReservations.adrNetEur;
-      sumRevpar += r.dedgeReservations.revparEur;
-      sumOcc += r.occupancyPercent;
-      sumNetRevenue += r.dedgeReservations.netAccommodationRevenue;
+      if (r.hasRealBarRate && r.lighthouse.hasExploitableCompset) {
+        sumRank += ranking.rank;
+        sumTotalAvail += ranking.totalAvailable;
+        rankCount++;
+        if (ranking.isCheapest) cheapestDays++;
+        if (ranking.statusClassification === 'significantly_cheaper') significantlyCheaper++;
+        else if (ranking.statusClassification === 'more_expensive') moreExpensive++;
+        else aligned++;
+      }
 
-      if (ranking.isCheapest) cheapestDays++;
-      if (ranking.statusClassification === 'significantly_cheaper') significantlyCheaper++;
-      else if (ranking.statusClassification === 'more_expensive') moreExpensive++;
-      else aligned++;
+      if (r.hasRealBarRate && r.currentBarEur > 0) {
+        sumCurrentBar += r.currentBarEur;
+        barCount++;
+      }
+      if (r.lighthouse.hasExploitableCompset && r.lighthouse.compsetMedianEur > 0) {
+        sumMedian += r.lighthouse.compsetMedianEur;
+        medianCount++;
+      }
+      if (r.hasInternalPmsData) {
+        sumOcc += r.occupancyPercent;
+        pmsCount++;
+        if (r.dedgeReservations.adrNetEur > 0) {
+          sumAdr += r.dedgeReservations.adrNetEur;
+          sumRevpar += r.dedgeReservations.revparEur;
+          sumNetRevenue += r.dedgeReservations.netAccommodationRevenue;
+          adrCount++;
+        }
+      }
 
       if (r.underpricedAlert) underpricedDays++;
       if (r.compsetSoldOutCount > 0) soldOutDates++;
-      if (r.status === 'pending') {
+      if (r.status === 'pending' && r.hasRealBarRate) {
         pendingCount++;
         totalGain += r.revenueGainPotentialEur;
       }
 
-      const alert = detectSafetyAlert(r, barFloor, barCeiling, maxJumpEur);
-      if (alert.hasAlert) {
-        safetyAlertCount++;
-        if (alert.type === 'floor') floorAlertCount++;
-        if (alert.type === 'ceiling') ceilingAlertCount++;
-        if (alert.type === 'large_step') largeStepAlertCount++;
+      if (r.hasRealBarRate) {
+        const alert = detectSafetyAlert(r, barFloor, barCeiling, maxJumpEur);
+        if (alert.hasAlert) {
+          safetyAlertCount++;
+          if (alert.type === 'floor') floorAlertCount++;
+          if (alert.type === 'ceiling') ceilingAlertCount++;
+          if (alert.type === 'large_step') largeStepAlertCount++;
+        }
       }
     });
 
-    const count = synchronizedRecords.length;
-
     return {
-      avgRank: (sumRank / count).toFixed(1),
-      avgTotalAvailable: Math.round(sumTotalAvail / count),
-      avgCurrentBar: Math.round(sumCurrentBar / count),
-      avgCompsetMedian: Math.round(sumMedian / count),
-      avgAdrNet: Math.round(sumAdr / count),
-      avgRevpar: Math.round((sumRevpar / count) * 10) / 10,
-      avgOccupancy: Math.round((sumOcc / count) * 10) / 10,
+      avgRank: rankCount > 0 ? (sumRank / rankCount).toFixed(1) : '—',
+      avgTotalAvailable: rankCount > 0 ? Math.round(sumTotalAvail / rankCount) : 0,
+      avgCurrentBar: barCount > 0 ? Math.round(sumCurrentBar / barCount) : 0,
+      hasRealBarAvg: barCount > 0,
+      avgCompsetMedian: medianCount > 0 ? Math.round(sumMedian / medianCount) : 0,
+      hasCompsetAvg: medianCount > 0,
+      avgAdrNet: adrCount > 0 ? Math.round(sumAdr / adrCount) : 0,
+      avgRevpar: adrCount > 0 ? Math.round((sumRevpar / adrCount) * 10) / 10 : 0,
+      avgOccupancy: pmsCount > 0 ? Math.round((sumOcc / pmsCount) * 10) / 10 : 0,
+      hasPmsAvg: pmsCount > 0,
       totalNetRevenue: sumNetRevenue,
       totalGainPotential: totalGain,
       cheapestDaysCount: cheapestDays,
@@ -768,19 +1005,19 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
     };
   }, [synchronizedRecords, hotel.name, barFloor, barCeiling, maxJumpEur]);
 
-  // Statistiques d'apprentissage contrôlé
+  // Statistiques d'apprentissage contrôlé (sans taux fictifs si aucune décision tracée)
   const learningStats = useMemo(() => {
     const totalDecisions = auditLogs.length;
     const acceptedCount = auditLogs.filter((l) => l.action === 'accept').length;
     const modifiedCount = auditLogs.filter((l) => l.action === 'modify').length;
     const rejectedCount = auditLogs.filter((l) => l.action === 'reject').length;
-    const agreementRate = totalDecisions > 0 ? Math.round((acceptedCount / totalDecisions) * 100) : 85;
+    const agreementRate = totalDecisions > 0 ? Math.round((acceptedCount / totalDecisions) * 100) : null;
 
-    // Écart moyen lors des modifications
     const deltas = auditLogs
       .filter((l) => l.action === 'modify')
       .map((l) => l.finalRateEur - l.suggestedRateEur);
-    const avgDelta = deltas.length > 0 ? Math.round(deltas.reduce((a, b) => a + b, 0) / deltas.length) : 12;
+    const avgDelta =
+      deltas.length > 0 ? Math.round(deltas.reduce((a, b) => a + b, 0) / deltas.length) : null;
 
     return {
       totalDecisions,
@@ -815,38 +1052,91 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
     setDayOffset(0);
   };
 
-  // Actions de validation humaine (Section 9) -> Synchronisées avec Planning Tarifaire + Connecteur externe
-  const handleAcceptSingle = (record: DailyRateIntelligence) => {
-    const updated = acceptRateSuggestion(hotel.id, record.id);
-    setRecords(updated);
-    refreshAuditAndRules();
-    void syncEngineDecisionToPlanning(hotel, record.dateStr, record.suggestedBarEur, 'accepted', record.suggestedMinStay);
-    onShowToast?.(`Tarif ${record.suggestedBarEur}€ validé pour le ${record.dateStr} — mis à jour dans le Planning Tarifaire et transmis`);
+  // Actions de validation humaine (Section 9) -> Persistance vérifiée Supabase/Serveur + Planning Tarifaire + Audit
+  const handleAcceptSingle = async (record: DailyRateIntelligence) => {
+    if (validatingDateKey) return;
+    setValidatingDateKey(record.dateStr);
+    setRateValidationErrorBanner(null);
+    try {
+      const res = await validateRateSuggestionUnified({
+        hotel,
+        stayDate: record.dateStr,
+        action: 'accept',
+        recordId: record.id,
+        customRateEur: record.suggestedBarEur,
+        minStay: record.suggestedMinStay,
+        actor: actorEmail,
+      });
+      setRecords(res.records);
+      refreshAuditAndRules();
+      if (!res.ok) {
+        const msg = res.dbError || res.message || 'Échec de validation en base de données.';
+        setRateValidationErrorBanner({
+          dateStr: record.dateStr,
+          message: msg,
+          schemaIssue: Boolean(
+            msg.includes('recommendation_json') ||
+              msg.includes('rate_calendar_cells') ||
+              msg.includes('rate_recommendations_ledger') ||
+              msg.includes('Migration')
+          ),
+        });
+        onShowToast?.(`Erreur : ${msg}`);
+        return;
+      }
+      onShowToast?.(res.message);
+    } finally {
+      setValidatingDateKey(null);
+    }
   };
 
   const handleOpenModifyModal = (record: DailyRateIntelligence) => {
     setModifyingRecord(record);
-    setCustomRate(record.suggestedBarEur);
+    setCustomRate(record.suggestedBarEur || record.currentBarEur || barFloor);
     setCustomMinStay(record.suggestedMinStay);
     setSelectedReasonCode('increase_higher');
     setCustomNote('');
   };
 
-  const handleConfirmModify = () => {
-    if (!modifyingRecord) return;
-    const updated = modifyRateSuggestion(
-      hotel.id,
-      modifyingRecord.id,
-      customRate,
-      customMinStay,
-      selectedReasonCode,
-      customNote
-    );
-    setRecords(updated);
-    refreshAuditAndRules();
-    void syncEngineDecisionToPlanning(hotel, modifyingRecord.dateStr, customRate, 'modified', customMinStay);
-    setModifyingRecord(null);
-    onShowToast?.(`Tarif personnalisé de ${customRate}€ enregistré dans le Planning Tarifaire pour le ${modifyingRecord.dateStr}`);
+  const handleConfirmModify = async () => {
+    if (!modifyingRecord || validatingDateKey) return;
+    const targetDate = modifyingRecord.dateStr;
+    setValidatingDateKey(targetDate);
+    setRateValidationErrorBanner(null);
+    try {
+      const res = await validateRateSuggestionUnified({
+        hotel,
+        stayDate: targetDate,
+        action: 'modify',
+        recordId: modifyingRecord.id,
+        customRateEur: customRate,
+        minStay: customMinStay,
+        reasonCode: selectedReasonCode,
+        reasonNote: customNote,
+        actor: actorEmail,
+      });
+      setRecords(res.records);
+      refreshAuditAndRules();
+      if (!res.ok) {
+        const msg = res.dbError || res.message || 'Échec de modification tarifaire en base de données.';
+        setRateValidationErrorBanner({
+          dateStr: targetDate,
+          message: msg,
+          schemaIssue: Boolean(
+            msg.includes('recommendation_json') ||
+              msg.includes('rate_calendar_cells') ||
+              msg.includes('rate_recommendations_ledger') ||
+              msg.includes('Migration')
+          ),
+        });
+        onShowToast?.(`Erreur : ${msg}`);
+        return;
+      }
+      setModifyingRecord(null);
+      onShowToast?.(res.message);
+    } finally {
+      setValidatingDateKey(null);
+    }
   };
 
   const handleOpenRejectModal = (record: DailyRateIntelligence) => {
@@ -854,25 +1144,394 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
     setRejectNote('Maintien de la politique tarifaire actuelle');
   };
 
-  const handleConfirmReject = () => {
-    if (!rejectingRecord) return;
-    const updated = rejectRateSuggestion(hotel.id, rejectingRecord.id, rejectNote);
-    setRecords(updated);
-    refreshAuditAndRules();
-    void syncEngineDecisionToPlanning(hotel, rejectingRecord.dateStr, rejectingRecord.currentBarEur, 'rejected', rejectingRecord.currentMinStay);
-    setRejectingRecord(null);
-    onShowToast?.(`Recommandation refusée pour le ${rejectingRecord.dateStr}. Tarif maintenu à ${rejectingRecord.currentBarEur}€`);
+  const handleConfirmReject = async () => {
+    if (!rejectingRecord || validatingDateKey) return;
+    const targetDate = rejectingRecord.dateStr;
+    setValidatingDateKey(targetDate);
+    setRateValidationErrorBanner(null);
+    try {
+      const res = await validateRateSuggestionUnified({
+        hotel,
+        stayDate: targetDate,
+        action: 'reject',
+        recordId: rejectingRecord.id,
+        reasonNote: rejectNote,
+        actor: actorEmail,
+      });
+      setRecords(res.records);
+      refreshAuditAndRules();
+      if (!res.ok) {
+        const msg = res.dbError || res.message || 'Échec d’enregistrement du refus en base de données.';
+        setRateValidationErrorBanner({
+          dateStr: targetDate,
+          message: msg,
+          schemaIssue: Boolean(
+            msg.includes('recommendation_json') ||
+              msg.includes('rate_calendar_cells') ||
+              msg.includes('rate_recommendations_ledger') ||
+              msg.includes('Migration')
+          ),
+        });
+        onShowToast?.(`Erreur : ${msg}`);
+        return;
+      }
+      setRejectingRecord(null);
+      onShowToast?.(res.message);
+    } finally {
+      setValidatingDateKey(null);
+    }
   };
 
-  const handleApplyAllPending = () => {
-    const pendingBefore = records.filter((r) => r.status !== 'applied');
-    const { updated, count } = applyAllRateSuggestions(hotel.id);
-    setRecords(updated);
-    refreshAuditAndRules();
-    pendingBefore.slice(0, 30).forEach((rec) => {
-      void syncEngineDecisionToPlanning(hotel, rec.dateStr, rec.suggestedBarEur, 'accepted', rec.suggestedMinStay);
+  const handleApplyAllPending = async () => {
+    if (bulkValidating) return;
+    setBulkValidating(true);
+    setRateValidationErrorBanner(null);
+    try {
+      const res = await applyAllRateSuggestionsUnified(hotel, records, actorEmail);
+      setRecords(res.records);
+      refreshAuditAndRules();
+      if (!res.ok) {
+        const msg = res.firstError || 'Aucune suggestion valide à enregistrer.';
+        setRateValidationErrorBanner({
+          dateStr: 'Validation groupée',
+          message: msg,
+          schemaIssue: Boolean(
+            msg.includes('recommendation_json') ||
+              msg.includes('rate_calendar_cells') ||
+              msg.includes('rate_recommendations_ledger')
+          ),
+        });
+        onShowToast?.(
+          res.appliedCount > 0
+            ? `${res.appliedCount} enregistrée(s), arrêt sur erreur : ${msg}`
+            : `Échec validation groupée : ${msg}`
+        );
+        return;
+      }
+      onShowToast?.(`${res.appliedCount} recommandations RM validées, enregistrées en base et synchronisées avec le Planning Tarifaire`);
+    } finally {
+      setBulkValidating(false);
+    }
+  };
+
+  // Helpers d'édition directe en ligne (type Excel) sur la colonne Disponibilité
+  const getEditableBaselineValue = useCallback(
+    (stayDate: string, record?: DailyRateIntelligence): number => {
+      const existing = getDailyInventoryState(hotel.id, stayDate);
+      if (existing) return existing.availableRooms;
+      if (record?.hasInternalPmsData) return record.remainingRooms;
+      return resolveBaselineAvailableRooms(hotel, stayDate).baselineAvailable;
+    },
+    [hotel]
+  );
+
+  // Garantie stricte de focus + sélection intégrale après commit DOM React
+  useLayoutEffect(() => {
+    const target = pendingFocusTargetRef.current;
+    if (!target || editingAvailDate !== target.stayDate) return;
+    const el = inlineAvailInputRefs.current.get(target.stayDate);
+    if (!el) return;
+    pendingFocusTargetRef.current = null;
+    el.focus();
+    if (target.mode === 'selectAll') {
+      el.select();
+      try {
+        el.setSelectionRange(0, el.value.length);
+      } catch {
+        // ignore si non supporté
+      }
+    } else {
+      try {
+        el.setSelectionRange(el.value.length, el.value.length);
+      } catch {
+        // ignore si non supporté
+      }
+    }
+    el.scrollIntoView?.({ block: 'nearest', behavior: 'auto' });
+  }, [editingAvailDate, focusTriggerSeq]);
+
+  const focusInlineAvailabilityCell = useCallback(
+    (
+      stayDate: string,
+      record?: DailyRateIntelligence,
+      overrideText?: string,
+      selectionMode: 'selectAll' | 'caretEnd' = 'selectAll'
+    ) => {
+      const baseVal = overrideText !== undefined ? overrideText : String(getEditableBaselineValue(stayDate, record));
+      pendingFocusTargetRef.current = { stayDate, mode: selectionMode };
+      editingAvailDateRef.current = stayDate;
+      setEditingAvailDate(stayDate);
+      setEditingAvailValue(baseVal);
+      setFocusTriggerSeq((s) => s + 1);
+      setCellAvailErrors((prev) => {
+        if (!prev[stayDate]) return prev;
+        const next = { ...prev };
+        delete next[stayDate];
+        return next;
+      });
+    },
+    [getEditableBaselineValue]
+  );
+
+  const cancelInlineAvailabilityEdit = useCallback((stayDate: string) => {
+    suppressedBlurDateRef.current = stayDate;
+    pendingFocusTargetRef.current = null;
+    queuedNextInputRef.current = null;
+    if (editingAvailDateRef.current === stayDate) {
+      editingAvailDateRef.current = null;
+    }
+    setEditingAvailDate((curr) => (curr === stayDate ? null : curr));
+    setEditingAvailValue('');
+    setCellAvailErrors((prev) => {
+      if (!prev[stayDate]) return prev;
+      const next = { ...prev };
+      delete next[stayDate];
+      return next;
     });
-    onShowToast?.(`${count} recommandations RM validées, injectées dans le Planning Tarifaire et transmises`);
+  }, []);
+
+  const commitInlineAvailability = useCallback(
+    async (
+      record: DailyRateIntelligence,
+      rawText: string,
+      nextRowToFocus?: DailyRateIntelligence | null
+    ): Promise<boolean> => {
+      const targetDate = record.dateStr;
+      if (inFlightAvailDatesRef.current.has(targetDate)) {
+        return false;
+      }
+
+      const trimmed = rawText.trim();
+      const rowTotalRooms = record.totalRooms || hotelTotalRooms;
+      if (!trimmed || !/^\d+$/.test(trimmed)) {
+        const errMsg = `Saisissez un entier entre 0 et ${rowTotalRooms}.`;
+        queuedNextInputRef.current = null;
+        activeSaveNavTargetRef.current = null;
+        suppressedBlurDateRef.current = null;
+        setCellAvailErrors((prev) => ({ ...prev, [targetDate]: errMsg }));
+        setInlineAvailErrorBanner({ dateStr: targetDate, message: errMsg });
+        pendingFocusTargetRef.current = { stayDate: targetDate, mode: 'selectAll' };
+        editingAvailDateRef.current = targetDate;
+        setEditingAvailDate(targetDate);
+        setEditingAvailValue(rawText);
+        setFocusTriggerSeq((s) => s + 1);
+        return false;
+      }
+
+      const parsedVal = parseInt(trimmed, 10);
+      if (Number.isNaN(parsedVal) || parsedVal < 0 || parsedVal > rowTotalRooms) {
+        const errMsg = `Valeur hors capacité : entre 0 et ${rowTotalRooms} ch.`;
+        queuedNextInputRef.current = null;
+        activeSaveNavTargetRef.current = null;
+        suppressedBlurDateRef.current = null;
+        setCellAvailErrors((prev) => ({ ...prev, [targetDate]: errMsg }));
+        setInlineAvailErrorBanner({ dateStr: targetDate, message: errMsg });
+        pendingFocusTargetRef.current = { stayDate: targetDate, mode: 'selectAll' };
+        editingAvailDateRef.current = targetDate;
+        setEditingAvailDate(targetDate);
+        setEditingAvailValue(rawText);
+        setFocusTriggerSeq((s) => s + 1);
+        return false;
+      }
+
+      inFlightAvailDatesRef.current.add(targetDate);
+      activeSaveNavTargetRef.current = {
+        fromDate: targetDate,
+        nextRecord: nextRowToFocus || null,
+      };
+      queuedNextInputRef.current = null;
+      setSavingAvailDates((prev) => ({ ...prev, [targetDate]: true }));
+      setCellAvailErrors((prev) => {
+        if (!prev[targetDate]) return prev;
+        const next = { ...prev };
+        delete next[targetDate];
+        return next;
+      });
+
+      try {
+        const outcome = await updateManualAvailableRooms({
+          hotel,
+          stayDate: targetDate,
+          newAvailableRooms: parsedVal,
+          currentVisibleAvailableRooms: record.hasInternalPmsData ? record.remainingRooms : undefined,
+          actorEmail,
+        });
+
+        if (!outcome.success) {
+          const errMsg = outcome.error || 'Échec de l’enregistrement dans Supabase.';
+          queuedNextInputRef.current = null;
+          activeSaveNavTargetRef.current = null;
+          suppressedBlurDateRef.current = null;
+          setCellAvailErrors((prev) => ({ ...prev, [targetDate]: errMsg }));
+          setInlineAvailErrorBanner({
+            dateStr: targetDate,
+            message: errMsg,
+            tableMissing: Boolean(outcome.tableMissing),
+          });
+          // Conserver la saisie dans la cellule active sans passer à la ligne suivante
+          pendingFocusTargetRef.current = { stayDate: targetDate, mode: 'selectAll' };
+          editingAvailDateRef.current = targetDate;
+          setEditingAvailDate(targetDate);
+          setEditingAvailValue(rawText);
+          setFocusTriggerSeq((s) => s + 1);
+          return false;
+        }
+
+        // Succès confirmé (Supabase ou persistance locale & serveur si Migration 09 absente)
+        setInlineAvailErrorBanner((curr) => (curr?.dateStr === targetDate ? null : curr));
+        if (outcome.tableMissing) {
+          setMigration09NoticeVisible(true);
+        } else if (outcome.storageMode === 'supabase') {
+          setMigration09NoticeVisible(false);
+        }
+
+        if (!outcome.skipped) {
+          void syncInventoryAvailabilityToPlanning(
+            hotel,
+            targetDate,
+            outcome.state?.availableRooms ?? parsedVal,
+            outcome.state?.totalRooms ?? rowTotalRooms
+          );
+        }
+
+        const recalculated = recalculateHotelRateIntelligence(hotel, events, false);
+        setRecords(recalculated);
+        setRmsVersion((v) => v + 1);
+
+        const confirmedDelta = outcome.skipped ? 0 : (outcome.historyEntry?.pickupDelta ?? 0);
+        setCellAvailConfirmed((prev) => ({
+          ...prev,
+          [targetDate]: { delta: confirmedDelta, skipped: outcome.skipped, ts: Date.now() },
+        }));
+
+        const oldTimer = confirmationTimersRef.current.get(targetDate);
+        if (oldTimer) window.clearTimeout(oldTimer);
+        const timerId = window.setTimeout(() => {
+          setCellAvailConfirmed((prev) => {
+            if (!prev[targetDate]) return prev;
+            const next = { ...prev };
+            delete next[targetDate];
+            return next;
+          });
+        }, 2600);
+        confirmationTimersRef.current.set(targetDate, timerId);
+
+        const signedPickup = confirmedDelta > 0 ? `+${confirmedDelta}` : `${confirmedDelta}`;
+        if (outcome.skipped) {
+          onShowToast?.(`${targetDate} : ${parsedVal} ch. confirmées (Pickup 0)`);
+        } else {
+          onShowToast?.(
+            `${targetDate} enregistré : ${parsedVal} ch. · Pickup ${signedPickup} · Occ ${outcome.state?.occupancyPercent ?? 0}%`
+          );
+        }
+
+        activeSaveNavTargetRef.current = null;
+        const buffered = queuedNextInputRef.current as {
+          targetDate: string;
+          text: string;
+          commitNext: boolean;
+        } | null;
+        queuedNextInputRef.current = null;
+
+        if (nextRowToFocus) {
+          const freshNextRec = recalculated.find((r) => r.dateStr === nextRowToFocus.dateStr) || nextRowToFocus;
+          if (buffered && buffered.targetDate === freshNextRec.dateStr && buffered.text.length > 0) {
+            focusInlineAvailabilityCell(freshNextRec.dateStr, freshNextRec, buffered.text, 'caretEnd');
+            if (buffered.commitNext) {
+              const sortedFresh = [...recalculated]
+                .filter((x) => x.dateStr >= freshNextRec.dateStr)
+                .sort((a, b) => a.dateStr.localeCompare(b.dateStr));
+              const afterNext = sortedFresh[1] || null;
+              queueMicrotask(() => {
+                void commitInlineAvailability(freshNextRec, buffered.text, afterNext);
+              });
+            }
+          } else {
+            focusInlineAvailabilityCell(freshNextRec.dateStr, freshNextRec, undefined, 'selectAll');
+          }
+        } else {
+          if (editingAvailDateRef.current === targetDate) {
+            editingAvailDateRef.current = null;
+            setEditingAvailDate(null);
+            setEditingAvailValue('');
+          }
+        }
+        return true;
+      } finally {
+        inFlightAvailDatesRef.current.delete(targetDate);
+        if (activeSaveNavTargetRef.current?.fromDate === targetDate) {
+          activeSaveNavTargetRef.current = null;
+        }
+        setSavingAvailDates((prev) => {
+          if (!prev[targetDate]) return prev;
+          const next = { ...prev };
+          delete next[targetDate];
+          return next;
+        });
+      }
+    },
+    [hotel, hotelTotalRooms, actorEmail, events, onShowToast, focusInlineAvailabilityCell]
+  );
+
+  const handleQuickEmptySave = async () => {
+    if (quickEmptySaving) return;
+    const trimmed = quickEmptyRooms.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(quickEmptyDate)) {
+      setInlineAvailErrorBanner({ dateStr: quickEmptyDate || todayStr, message: 'Date invalide.' });
+      return;
+    }
+    if (!trimmed || !/^\d+$/.test(trimmed)) {
+      setInlineAvailErrorBanner({
+        dateStr: quickEmptyDate,
+        message: `Saisissez un entier entre 0 et ${hotelTotalRooms}.`,
+      });
+      return;
+    }
+    const parsedVal = parseInt(trimmed, 10);
+    if (parsedVal < 0 || parsedVal > hotelTotalRooms) {
+      setInlineAvailErrorBanner({
+        dateStr: quickEmptyDate,
+        message: `La valeur doit être comprise entre 0 et ${hotelTotalRooms} chambres.`,
+      });
+      return;
+    }
+
+    setQuickEmptySaving(true);
+    try {
+      const outcome = await updateManualAvailableRooms({
+        hotel,
+        stayDate: quickEmptyDate,
+        newAvailableRooms: parsedVal,
+        actorEmail,
+      });
+      if (!outcome.success) {
+        setInlineAvailErrorBanner({
+          dateStr: quickEmptyDate,
+          message: outcome.error || 'Échec de l’enregistrement Supabase.',
+          tableMissing: outcome.tableMissing,
+        });
+        return;
+      }
+      setInlineAvailErrorBanner(null);
+      if (outcome.tableMissing) {
+        setMigration09NoticeVisible(true);
+      } else if (outcome.storageMode === 'supabase') {
+        setMigration09NoticeVisible(false);
+      }
+      if (!outcome.skipped) {
+        await syncInventoryAvailabilityToPlanning(
+          hotel,
+          quickEmptyDate,
+          outcome.state?.availableRooms ?? parsedVal,
+          outcome.state?.totalRooms ?? hotelTotalRooms
+        );
+      }
+      setRecords(recalculateHotelRateIntelligence(hotel, events));
+      setRmsVersion((v) => v + 1);
+      onShowToast?.(`Disponibilité ${quickEmptyDate} enregistrée en base (${parsedVal} ch.)`);
+    } finally {
+      setQuickEmptySaving(false);
+    }
   };
 
   const handleExportCSV = () => {
@@ -1037,6 +1696,12 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
             <span className="text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/60 px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-800 tabular-nums">
               Bornes : {barFloor}€ – {barCeiling}€
             </span>
+            {activeLhImport && (
+              <span className="inline-flex items-center gap-1.5 text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 px-2.5 py-0.5 rounded-md border border-emerald-200 dark:border-emerald-800/70 font-bold">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>Source Lighthouse : Import réel ({activeLhImport.metadata.fileName})</span>
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
@@ -1065,122 +1730,137 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
           hotel={hotel}
           configVersion={configVersion}
           onShowToast={onShowToast}
-          onApplyRecommendationToRMS={(dateStr, rate, reason) => {
+          onApplyRecommendationToRMS={async (dateStr, rate, reason) => {
             const matched = records.find((r) => r.dateStr === dateStr);
-            const targetRecId = matched ? matched.id : `rec-${dateStr}`;
-            modifyRateSuggestion(
-              hotel.id,
-              targetRecId,
-              rate,
-              1,
-              'custom',
-              `Recommandation Veille Concurrentielle Lighthouse : ${reason}`,
-              'Wali Larabi'
-            );
-            setRecords(getRateIntelligenceRecords(hotel));
-            onShowToast(`✓ Tarif conseillé de ${rate}€ validé et enregistré pour le ${dateStr}`);
+            const res = await validateRateSuggestionUnified({
+              hotel,
+              stayDate: dateStr,
+              action: 'modify',
+              recordId: matched?.id,
+              customRateEur: rate,
+              minStay: 1,
+              reasonCode: 'custom',
+              reasonNote: `Recommandation Veille Concurrentielle Lighthouse : ${reason}`,
+              actor: actorEmail,
+            });
+            setRecords(res.records);
+            refreshAuditAndRules();
+            if (!res.ok) {
+              onShowToast(`Échec enregistrement (${dateStr}) : ${res.dbError || res.message}`);
+              return;
+            }
+            onShowToast(`✓ Tarif conseillé de ${rate}€ validé, enregistré et synchronisé pour le ${dateStr}`);
           }}
         />
       ) : activeSubTab === 'grid' ? (
         <>
-          {/* 2. Cartes Synthétiques de Performance RM & Positionnement */}
+          {/* 2. Cartes Synthétiques de Performance RM & Positionnement (100 % données réelles) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
             {/* KPI 1 : Position Compset & Rang */}
-            <div className="bg-gradient-to-br from-violet-50 dark:from-violet-950/50 to-indigo-50/60 dark:to-indigo-950/40 rounded-2xl border border-violet-200/90 dark:border-violet-800/70 p-4 shadow-2xs space-y-1">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-1">
               <div className="flex items-center justify-between text-violet-800 dark:text-violet-300 text-xs font-semibold">
                 <span className="flex items-center gap-1.5">
                   <Trophy className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
                   <span>Position Compset</span>
                 </span>
-                <span className="text-[10px] font-bold text-violet-700 dark:text-violet-300 bg-violet-100 dark:bg-violet-900/40 px-2 py-0.5 rounded-full">
-                  Rang {summaryKpis.avgRank} / {summaryKpis.avgTotalAvailable}
+                <span className="text-[10px] font-bold text-violet-700 dark:text-violet-300 bg-violet-100 dark:bg-violet-900/40 px-2 py-0.5 rounded tabular-nums">
+                  {summaryKpis.avgTotalAvailable > 0
+                    ? `Rang ${summaryKpis.avgRank} / ${summaryKpis.avgTotalAvailable}`
+                    : 'N/D'}
                 </span>
               </div>
-              <div className="text-xl font-black text-violet-950 dark:text-violet-100 tracking-tight">
-                {Number(summaryKpis.avgRank) <= 1.8
+              <div className="text-xl font-black text-slate-900 dark:text-slate-100 tracking-tight">
+                {summaryKpis.avgTotalAvailable === 0
+                  ? 'Aucune donnée'
+                  : Number(summaryKpis.avgRank) <= 1.8
                   ? '1er moins cher du quartier'
                   : Number(summaryKpis.avgRank) <= 2.8
                   ? '2e moins cher'
                   : 'Position Médiane'}
               </div>
-              <p className="text-[11px] text-violet-700 dark:text-violet-300 leading-tight">
-                BAR Moyen : <strong>{summaryKpis.avgCurrentBar} €</strong> vs Méd. <strong>{summaryKpis.avgCompsetMedian} €</strong>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-tight tabular-nums">
+                BAR Moyen : <strong>{summaryKpis.hasRealBarAvg ? `${summaryKpis.avgCurrentBar} €` : 'N/D'}</strong> vs Méd.{' '}
+                <strong>{summaryKpis.hasCompsetAvg ? `${summaryKpis.avgCompsetMedian} €` : 'N/D'}</strong>
               </p>
             </div>
 
             {/* KPI 2 : ADR Net & RevPAR Réel */}
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 p-4 shadow-2xs space-y-1">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-1">
               <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs font-medium">
                 <span>ADR Net & RevPAR</span>
                 <span className="text-[10px] font-bold text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded">
-                  D-EDGE Résas
+                  PMS / Dispo Live
                 </span>
               </div>
               <div className="text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums flex items-baseline gap-2">
-                <span>{summaryKpis.avgAdrNet} €</span>
-                <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-                  (RevPAR {summaryKpis.avgRevpar} €)
-                </span>
+                <span>{summaryKpis.avgAdrNet > 0 ? `${summaryKpis.avgAdrNet} €` : 'N/D'}</span>
+                {summaryKpis.avgRevpar > 0 && (
+                  <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                    (RevPAR {summaryKpis.avgRevpar} €)
+                  </span>
+                )}
               </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Occ. Moyenne OTB : <strong>{summaryKpis.avgOccupancy}%</strong>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                Occ. Moyenne OTB : <strong>{summaryKpis.hasPmsAvg ? `${summaryKpis.avgOccupancy}%` : 'N/D'}</strong>
               </p>
             </div>
 
             {/* KPI 3 : Chiffre d'Affaires Net Hébergement */}
-            <div className="bg-emerald-50/60 dark:bg-slate-900 rounded-2xl border border-emerald-200/90 dark:border-emerald-800/60 p-4 shadow-2xs space-y-1">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-1">
               <div className="flex items-center justify-between text-emerald-800 dark:text-emerald-300 text-xs font-semibold">
                 <span>CA Hébergement Net</span>
-                <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-100 dark:bg-emerald-950/60 px-1.5 py-0.5 rounded border border-transparent dark:border-emerald-800/50">
+                <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-800/50">
                   Par Nuitée
                 </span>
               </div>
               <div className="text-2xl font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
-                {summaryKpis.totalNetRevenue.toLocaleString('fr-FR')} €
+                {summaryKpis.totalNetRevenue > 0
+                  ? `${summaryKpis.totalNetRevenue.toLocaleString('fr-FR')} €`
+                  : 'N/D'}
               </div>
-              <p className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">
-                Hors petit-déj & net des annulations
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Calculé uniquement sur les nuits avec ADR & stock réels
               </p>
             </div>
 
             {/* KPI 4 : Répartition des Statuts de Marché */}
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 p-4 shadow-2xs space-y-1">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-1">
               <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs font-medium">
                 <span>Statuts de Positionnement</span>
                 <span className="text-[10px] font-bold text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/40 px-1.5 py-0.5 rounded border border-violet-200/60 dark:border-violet-800/60">
                   Lighthouse
                 </span>
               </div>
-              <div className="flex items-center gap-1.5 pt-0.5">
+              <div className="flex items-center gap-1.5 pt-0.5 tabular-nums">
                 <span
                   className="inline-flex items-center gap-1 text-xs font-black text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 rounded-md border border-emerald-200 dark:border-emerald-800/70"
-                  title="Significativement moins cher (Significantly cheaper)"
+                  title="Significativement moins cher"
                 >
                   <ArrowDownRight className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
                   {summaryKpis.significantlyCheaperDays}j
                 </span>
                 <span
                   className="inline-flex items-center gap-1 text-xs font-black text-sky-800 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/40 px-2 py-0.5 rounded-md border border-sky-200 dark:border-sky-800/70"
-                  title="Aligné sur le marché (Aligned)"
+                  title="Aligné sur le marché"
                 >
                   <CheckCircle2 className="w-3 h-3 text-sky-600 dark:text-sky-400" />
                   {summaryKpis.alignedDays}j
                 </span>
                 <span
                   className="inline-flex items-center gap-1 text-xs font-black text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 px-2 py-0.5 rounded-md border border-amber-200 dark:border-amber-800/70"
-                  title="Plus cher que le compset (More expensive)"
+                  title="Plus cher que le compset"
                 >
                   <ArrowUpRight className="w-3 h-3 text-amber-600 dark:text-amber-400" />
                   {summaryKpis.moreExpensiveDays}j
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                🟢 Moins cher • 🔵 Aligné • 🟠 Plus cher
+                Moins cher · Aligné · Plus cher (hors N/D)
               </p>
             </div>
 
             {/* KPI 5 : Décisions RM en Attente & Gain Détecté */}
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 p-4 shadow-2xs space-y-1">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-1">
               <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 text-xs font-medium">
                 <span>Décisions en Attente</span>
                 <span className="text-[10px] font-bold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 px-1.5 py-0.5 rounded border border-rose-200/60 dark:border-rose-800/60">
@@ -1191,7 +1871,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                 <span>{summaryKpis.pendingDecisionsCount}</span>
                 <span className="text-xs font-normal text-slate-500 dark:text-slate-400">à valider</span>
               </div>
-              <p className="text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold">
+              <p className="text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold tabular-nums">
                 Gain potentiel : +{summaryKpis.totalGainPotential.toLocaleString('fr-FR')} €
               </p>
             </div>
@@ -1233,6 +1913,450 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
               </div>
             </div>
           )}
+
+          {/* 2b. Veille Concurrentielle Centralisée — Évolutions J-1 à J-30 & Opportunités RM */}
+          {(() => {
+            const firstSyncCentralDate =
+              synchronizedRecords.find((r) => centralDayMap.has(r.dateStr))?.dateStr ||
+              centralSummaries[0]?.dateStr ||
+              '';
+            const activeExplorerDate =
+              selectedIntelDate && centralDayMap.has(selectedIntelDate)
+                ? selectedIntelDate
+                : firstSyncCentralDate;
+            const activeExplorerSummary = activeExplorerDate
+              ? centralDayMap.get(activeExplorerDate) || null
+              : null;
+
+            const formatEvolutionCell = (m: RateEvolutionMetric) => {
+              if (m.direction === 'indisponible') {
+                return {
+                  badge: 'Indisponible',
+                  tone: 'text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800/60',
+                  detail: 'Complet / Restriction',
+                };
+              }
+              if (m.direction === 'donnee_manquante' || m.deltaEur === null || m.currentRateEur === null) {
+                return {
+                  badge: 'Donnée manquante',
+                  tone: 'text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700',
+                  detail: m.currentRateEur !== null ? `N/D → ${m.currentRateEur}€` : 'N/D',
+                };
+              }
+              const sign = m.deltaEur > 0 ? '+' : '';
+              const pctTxt =
+                m.deltaPct !== null ? ` (${m.deltaPct > 0 ? '+' : ''}${m.deltaPct}%)` : '';
+              if (m.direction === 'hausse') {
+                return {
+                  badge: `Hausse ${sign}${m.deltaEur}€${pctTxt}`,
+                  tone: 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800/60',
+                  detail: `${m.previousRateEur ?? 'N/D'}€ → ${m.currentRateEur}€`,
+                };
+              }
+              if (m.direction === 'baisse') {
+                return {
+                  badge: `Baisse ${m.deltaEur}€${pctTxt}`,
+                  tone: 'text-rose-800 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800/60',
+                  detail: `${m.previousRateEur ?? 'N/D'}€ → ${m.currentRateEur}€`,
+                };
+              }
+              return {
+                badge: `Stabilité (0€)`,
+                tone: 'text-sky-800 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800/60',
+                detail: `${m.previousRateEur ?? m.currentRateEur}€ → ${m.currentRateEur}€`,
+              };
+            };
+
+            return (
+              <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-2xs overflow-hidden">
+                <div className="p-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center gap-3">
+                    <span className="p-2 rounded-xl bg-violet-100 dark:bg-violet-950/50 text-violet-700 dark:text-violet-300 shrink-0">
+                      <Database className="w-4 h-4" />
+                    </span>
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
+                          Veille Concurrentielle Centralisée — Évolutions J-1 / J-3 / J-7 / J-14 / J-30 & Opportunités RM
+                        </h3>
+                        {competitiveInsights.hasRealData ? (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70 tabular-nums">
+                            {competitiveInsights.totalSnapshots} relevés · {competitiveInsights.totalBatches} import(s)
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                            Aucun relevé importé
+                          </span>
+                        )}
+                      </div>
+                      {competitiveInsights.hasRealData ? (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span>
+                            Source : <strong className="text-slate-700 dark:text-slate-200">{competitiveInsights.lastFileName || 'Base centralisée'}</strong>
+                          </span>
+                          {competitiveInsights.lastObservedAt && (
+                            <span>
+                              · Relevé :{' '}
+                              <strong className="tabular-nums">
+                                {new Date(competitiveInsights.lastObservedAt).toLocaleString('fr-FR', {
+                                  day: '2-digit',
+                                  month: '2-digit',
+                                  year: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </strong>
+                            </span>
+                          )}
+                          {competitiveInsights.roomTypesTracked.length > 0 && (
+                            <span>· Chambres : {competitiveInsights.roomTypesTracked.slice(0, 3).join(', ')}</span>
+                          )}
+                          {competitiveInsights.ratePlansTracked.length > 0 && (
+                            <span>· Plans : {competitiveInsights.ratePlansTracked.slice(0, 3).join(', ')}</span>
+                          )}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Importez un fichier Lighthouse / OTA dans l&apos;onglet Sources pour alimenter automatiquement le Pricing Intelligent sans données simulées.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {competitiveInsights.hasRealData && (
+                      <div className="hidden sm:flex items-center bg-slate-100 dark:bg-slate-800 p-0.5 rounded-xl border border-slate-200 dark:border-slate-700 text-[11px] font-bold">
+                        {HORIZON_DEFINITIONS.map((h) => (
+                          <button
+                            key={h.horizon}
+                            type="button"
+                            onClick={() => setIntelHorizon(h.horizon)}
+                            className={`px-2 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                              intelHorizon === h.horizon
+                                ? 'bg-violet-600 text-white shadow-2xs'
+                                : 'text-slate-600 dark:text-slate-300 hover:bg-white/70 dark:hover:bg-slate-700'
+                            }`}
+                            title={`Analyser les hausses et baisses sur ${h.label}`}
+                          >
+                            {h.shortLabel}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActiveSubTab('lighthouse')}
+                      className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800/60 hover:bg-violet-100 dark:hover:bg-violet-900/50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Analyse concurrentielle complète
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowCentralizedIntelPanel((v) => !v)}
+                      className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      {showCentralizedIntelPanel ? (
+                        <>
+                          <ChevronUp className="w-3.5 h-3.5" />
+                          <span>Réduire</span>
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="w-3.5 h-3.5" />
+                          <span>Déplier</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {showCentralizedIntelPanel && competitiveInsights.hasRealData && (
+                  <div className="p-4 space-y-4">
+                    {/* 4 Cartes Signaux RM */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 text-xs">
+                      {/* Signal 1 : Concurrents en hausse */}
+                      <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-800/60 bg-emerald-50/40 dark:bg-emerald-950/20 p-3 space-y-2">
+                        <div className="flex items-center justify-between font-bold text-emerald-900 dark:text-emerald-200">
+                          <span className="flex items-center gap-1.5">
+                            <ArrowUpRight className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                            Concurrents en hausse ({HORIZON_DEFINITIONS.find((h) => h.horizon === competitiveInsights.activeHorizon)?.shortLabel || 'J-1'})
+                          </span>
+                          <span className="tabular-nums text-[11px] bg-emerald-100 dark:bg-emerald-900/50 px-1.5 py-0.5 rounded">
+                            {competitiveInsights.competitorsRaising.length}
+                          </span>
+                        </div>
+                        {competitiveInsights.competitorsRaising.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">Aucune hausse exploitable sur cet horizon.</p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {competitiveInsights.competitorsRaising.slice(0, 3).map((c) => {
+                              const dateFr = c.maxDeltaDate ? c.maxDeltaDate.split('-').reverse().join('/') : '';
+                              const pctStr = c.maxDeltaPct !== null ? ` (+${c.maxDeltaPct}%)` : '';
+                              return (
+                                <button
+                                  key={`${c.competitorName}-${c.maxDeltaDate || 'na'}`}
+                                  type="button"
+                                  onClick={() => {
+                                    if (c.maxDeltaDate) {
+                                      setStartDateFilter(c.maxDeltaDate);
+                                      setSelectedIntelDate(c.maxDeltaDate);
+                                    }
+                                  }}
+                                  className="w-full flex items-center justify-between gap-2 text-[11px] hover:underline cursor-pointer text-left"
+                                >
+                                  <span className="flex items-center gap-1 min-w-0 flex-1">
+                                    <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                                      {c.competitorName}
+                                    </span>
+                                    {dateFr ? (
+                                      <span className="text-slate-500 dark:text-slate-400 font-normal tabular-nums shrink-0">
+                                        · {dateFr}
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                  <span className="font-bold text-emerald-700 dark:text-emerald-300 tabular-nums shrink-0 text-right">
+                                    {c.previousRateEur && c.currentRateEur ? `${c.previousRateEur}→${c.currentRateEur}€ ` : ''}
+                                    +{c.maxDeltaEur}€{pctStr}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Signal 2 : Concurrents en baisse */}
+                      <div className="rounded-xl border border-rose-200/80 dark:border-rose-800/60 bg-rose-50/40 dark:bg-rose-950/20 p-3 space-y-2">
+                        <div className="flex items-center justify-between font-bold text-rose-900 dark:text-rose-200">
+                          <span className="flex items-center gap-1.5">
+                            <ArrowDownRight className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                            Concurrents en baisse ({HORIZON_DEFINITIONS.find((h) => h.horizon === competitiveInsights.activeHorizon)?.shortLabel || 'J-1'})
+                          </span>
+                          <span className="tabular-nums text-[11px] bg-rose-100 dark:bg-rose-900/50 px-1.5 py-0.5 rounded">
+                            {competitiveInsights.competitorsLowering.length}
+                          </span>
+                        </div>
+                        {competitiveInsights.competitorsLowering.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">Aucune baisse exploitable sur cet horizon.</p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {competitiveInsights.competitorsLowering.slice(0, 3).map((c) => {
+                              const dateFr = c.maxDeltaDate ? c.maxDeltaDate.split('-').reverse().join('/') : '';
+                              const pctStr = c.maxDeltaPct !== null ? ` (${c.maxDeltaPct}%)` : '';
+                              return (
+                                <button
+                                  key={`${c.competitorName}-${c.maxDeltaDate || 'na'}`}
+                                  type="button"
+                                  onClick={() => {
+                                    if (c.maxDeltaDate) {
+                                      setStartDateFilter(c.maxDeltaDate);
+                                      setSelectedIntelDate(c.maxDeltaDate);
+                                    }
+                                  }}
+                                  className="w-full flex items-center justify-between gap-2 text-[11px] hover:underline cursor-pointer text-left"
+                                >
+                                  <span className="flex items-center gap-1 min-w-0 flex-1">
+                                    <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                                      {c.competitorName}
+                                    </span>
+                                    {dateFr ? (
+                                      <span className="text-slate-500 dark:text-slate-400 font-normal tabular-nums shrink-0">
+                                        · {dateFr}
+                                      </span>
+                                    ) : null}
+                                  </span>
+                                  <span className="font-bold text-rose-700 dark:text-rose-300 tabular-nums shrink-0 text-right">
+                                    {c.previousRateEur && c.currentRateEur ? `${c.previousRateEur}→${c.currentRateEur}€ ` : ''}
+                                    {c.maxDeltaEur}€{pctStr}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Signal 3 : Périodes de haute pression */}
+                      <div className="rounded-xl border border-amber-200/80 dark:border-amber-800/60 bg-amber-50/40 dark:bg-amber-950/20 p-3 space-y-2">
+                        <div className="flex items-center justify-between font-bold text-amber-900 dark:text-amber-200">
+                          <span className="flex items-center gap-1.5">
+                            <Zap className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                            Périodes haute pression
+                          </span>
+                          <span className="tabular-nums text-[11px] bg-amber-100 dark:bg-amber-900/50 px-1.5 py-0.5 rounded">
+                            {competitiveInsights.highPressurePeriods.length}
+                          </span>
+                        </div>
+                        {competitiveInsights.highPressurePeriods.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">Aucune saturation critique détectée.</p>
+                        ) : (
+                          <div className="space-y-1">
+                            {competitiveInsights.highPressurePeriods.slice(0, 3).map((p) => (
+                              <button
+                                key={p.dateStr}
+                                type="button"
+                                onClick={() => {
+                                  setStartDateFilter(p.dateStr);
+                                  setSelectedIntelDate(p.dateStr);
+                                }}
+                                className="w-full flex items-center justify-between gap-2 text-[11px] hover:underline cursor-pointer text-left"
+                              >
+                                <span className="font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                                  {p.dateStr.split('-').reverse().join('/')}
+                                </span>
+                                <span className="font-bold text-amber-800 dark:text-amber-300 tabular-nums shrink-0">
+                                  Score {p.pressureScore} · {p.soldOutCount} complet(s) · {p.medianEur ? `${p.medianEur}€` : 'N/D'}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Signal 4 : Opportunités de repositionnement */}
+                      <div className="rounded-xl border border-violet-200/80 dark:border-violet-800/60 bg-violet-50/40 dark:bg-violet-950/20 p-3 space-y-2">
+                        <div className="flex items-center justify-between font-bold text-violet-900 dark:text-violet-200">
+                          <span className="flex items-center gap-1.5">
+                            <Sparkles className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
+                            Opportunités repositionnement
+                          </span>
+                          <span className="tabular-nums text-[11px] bg-violet-100 dark:bg-violet-900/50 px-1.5 py-0.5 rounded">
+                            {competitiveInsights.repricingOpportunities.length}
+                          </span>
+                        </div>
+                        {competitiveInsights.repricingOpportunities.length === 0 ? (
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">Positionnement aligné sur la médiane marché (dates BAR exploitable).</p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {competitiveInsights.repricingOpportunities.slice(0, 3).map((op) => (
+                              <button
+                                key={op.dateStr}
+                                type="button"
+                                onClick={() => {
+                                  setStartDateFilter(op.dateStr);
+                                  setSelectedIntelDate(op.dateStr);
+                                }}
+                                className="w-full flex items-center justify-between gap-2 text-[11px] hover:underline cursor-pointer text-left"
+                              >
+                                <span className="font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                                  {op.dateStr.split('-').reverse().join('/')} ({op.ourRateEur}€ vs {op.marketMedianEur}€)
+                                </span>
+                                <span className="font-bold text-violet-700 dark:text-violet-300 tabular-nums shrink-0">
+                                  +{op.gapVsMedianEur}€ (+{op.gapPct}%)
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Explorateur 5 Horizons par date de séjour */}
+                    {activeExplorerSummary && (
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 p-3 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="font-bold text-slate-800 dark:text-slate-200">
+                              Comparatif à conditions équivalentes :
+                            </span>
+                            <select
+                              value={activeExplorerSummary.dateStr}
+                              onChange={(e) => setSelectedIntelDate(e.target.value)}
+                              className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums cursor-pointer"
+                            >
+                              {centralSummaries.slice(0, 90).map((s) => (
+                                <option key={s.dateStr} value={s.dateStr}>
+                                  {s.dateStr.split('-').reverse().join('/')} · Médiane{' '}
+                                  {s.medianEur !== null ? `${s.medianEur}€` : 'N/D'} ({s.availableCount}/{s.totalCompetitorsCount})
+                                </option>
+                              ))}
+                            </select>
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                              {activeExplorerSummary.roomType} · {activeExplorerSummary.ratePlan} · {activeExplorerSummary.bookingConditions}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center bg-white dark:bg-slate-900 p-1 rounded-xl border border-slate-200 dark:border-slate-800 text-[11px] font-bold">
+                            {HORIZON_DEFINITIONS.map((h) => {
+                              const cov = competitiveInsights.horizonsCoverage[h.horizon];
+                              return (
+                                <button
+                                  key={h.horizon}
+                                  type="button"
+                                  onClick={() => setIntelHorizon(h.horizon)}
+                                  className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                                    intelHorizon === h.horizon
+                                      ? 'bg-violet-600 text-white'
+                                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                  }`}
+                                  title={`${h.label} (${cov.availableCount}/${cov.totalCount} relevés comparables)`}
+                                >
+                                  {h.shortLabel}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-xs border-collapse">
+                            <thead>
+                              <tr className="border-b border-slate-200 dark:border-slate-700 text-[10px] uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                <th className="py-2 pr-3 font-bold">Concurrent</th>
+                                <th className="py-2 px-3 font-bold">Chambre · Plan · Conditions</th>
+                                <th className="py-2 px-3 font-bold text-right">Tarif actuel</th>
+                                <th className="py-2 px-3 font-bold text-right">
+                                  Évolution {HORIZON_DEFINITIONS.find((d) => d.horizon === intelHorizon)?.shortLabel}
+                                </th>
+                                <th className="py-2 pl-3 font-bold text-right">Relevé</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800">
+                              {activeExplorerSummary.competitors.map((comp) => {
+                                const metric = comp.evolutions[intelHorizon];
+                                const formatted = formatEvolutionCell(metric);
+                                return (
+                                  <tr key={`${comp.competitorName}-${comp.roomType}-${comp.ratePlan}`}>
+                                    <td className="py-2 pr-3 font-semibold text-slate-900 dark:text-slate-100">
+                                      {comp.competitorName}
+                                    </td>
+                                    <td className="py-2 px-3 text-[11px] text-slate-500 dark:text-slate-400">
+                                      {comp.roomType} · {comp.ratePlan} · {comp.bookingConditions}
+                                    </td>
+                                    <td className="py-2 px-3 text-right font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                                      {comp.rateEur !== null ? `${comp.rateEur} €` : comp.statusLabel || 'N/D'}
+                                    </td>
+                                    <td className="py-2 px-3 text-right">
+                                      <div className="inline-flex flex-col items-end gap-0.5">
+                                        <span className={`px-2 py-0.5 rounded border text-[10px] font-bold tabular-nums ${formatted.tone}`}>
+                                          {formatted.badge}
+                                        </span>
+                                        <span className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                          {formatted.detail}
+                                        </span>
+                                      </div>
+                                    </td>
+                                    <td className="py-2 pl-3 text-right text-[10px] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                                      {new Date(comp.observedAt).toLocaleString('fr-FR', {
+                                        day: '2-digit',
+                                        month: '2-digit',
+                                        hour: '2-digit',
+                                        minute: '2-digit',
+                                      })}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* 3. Barre d'Outils Complète & Sélecteur d'Horizon Temporel */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 p-4 shadow-2xs space-y-3">
@@ -1317,9 +2441,9 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
 
                 {/* Badge d'indication de dates synchronisées */}
                 <div className="hidden xl:inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 px-2.5 py-1 rounded-xl">
-                  <span>📅 {new Date(activeDateRange.startStr).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}</span>
+                  <span>📅 {formatIsoDateFr(activeDateRange.startStr, { day: 'numeric', month: 'short' })}</span>
                   <span>→</span>
-                  <span>{new Date(activeDateRange.endStr).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}</span>
+                  <span>{formatIsoDateFr(activeDateRange.endStr, { day: 'numeric', month: 'short' })}</span>
                   <span className="text-violet-700 dark:text-violet-300 font-bold ml-1">({activeDateRange.numDays}j synchronisés)</span>
                 </div>
 
@@ -1346,11 +2470,12 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
               <div className="flex items-center gap-2">
                 {summaryKpis.pendingDecisionsCount > 0 && (
                   <button
-                    onClick={handleApplyAllPending}
-                    className="px-3.5 py-1.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-bold transition-all shadow-2xs cursor-pointer flex items-center gap-1.5"
+                    onClick={() => void handleApplyAllPending()}
+                    disabled={bulkValidating}
+                    className="px-3.5 py-1.5 bg-violet-600 hover:bg-violet-700 disabled:opacity-60 text-white rounded-xl text-xs font-bold transition-all shadow-2xs cursor-pointer flex items-center gap-1.5"
                   >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>Valider les {summaryKpis.pendingDecisionsCount} tarifs</span>
+                    {bulkValidating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                    <span>{bulkValidating ? 'Enregistrement...' : `Valider les ${summaryKpis.pendingDecisionsCount} tarifs`}</span>
                   </button>
                 )}
 
@@ -1422,11 +2547,11 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                     className="bg-transparent text-slate-700 dark:text-slate-300 font-semibold focus:outline-hidden cursor-pointer"
                   >
                     <option value="all">Toutes demandes</option>
-                    <option value="exceptionnel">Exceptionnel (96%)</option>
-                    <option value="tres_fort">Très fort (86%)</option>
-                    <option value="eleve">Élevé (74%)</option>
-                    <option value="modere">Modéré (58%)</option>
-                    <option value="faible">Faible (38%)</option>
+                    <option value="exceptionnel">Exceptionnel (&ge; 80%)</option>
+                    <option value="tres_fort">Très fort (65–79%)</option>
+                    <option value="eleve">Élevé (50–64%)</option>
+                    <option value="modere">Modéré (30–49%)</option>
+                    <option value="faible">Faible (&lt; 30%)</option>
                   </select>
                 </div>
 
@@ -1549,7 +2674,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                               <div className="space-y-1 font-mono text-[11px] tabular-nums">
                                 <div className="flex justify-between text-white font-bold bg-slate-800/80 px-1.5 py-0.5 rounded">
                                   <span>Mon BAR Actuel :</span>
-                                  <span>{data.currentBar} €</span>
+                                  <span>{data.currentBar !== null ? `${data.currentBar} €` : 'N/D'}</span>
                                 </div>
                                 <div className="flex justify-between text-amber-300">
                                   <span>Médiane Compset :</span>
@@ -1557,7 +2682,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                                 </div>
                                 <div className="flex justify-between text-violet-300 font-bold">
                                   <span>Tarif Suggéré RM :</span>
-                                  <span>{data.suggestedBar} €</span>
+                                  <span>{data.suggestedBar !== null ? `${data.suggestedBar} €` : 'N/D'}</span>
                                 </div>
                                 <div className="flex justify-between text-slate-300 pt-1 border-t border-slate-800">
                                   <span>Position Compset ({data.exploitableSummary}) :</span>
@@ -1647,6 +2772,11 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <span className="hidden lg:inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 rounded-xl">
+                    <Edit3 className="w-3 h-3 text-violet-600 dark:text-violet-400" />
+                    <span>Saisie directe Dispo : cliquer → saisir → Entrée</span>
+                  </span>
+
                   <button
                     onClick={() => setShowColumnConfigModal(true)}
                     className="flex items-center gap-1.5 text-xs font-bold text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/40 hover:bg-violet-100 dark:hover:bg-violet-900/50 border border-violet-200 dark:border-violet-800/70 px-3 py-1.5 rounded-xl transition-all cursor-pointer shadow-2xs"
@@ -1663,6 +2793,226 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Bandeau d'erreur de validation/persistance tarifaire Supabase */}
+              {rateValidationErrorBanner && (
+                <div className="mx-4 mt-3 p-3 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-900 dark:text-rose-100 text-xs space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                      <div>
+                        <span className="font-bold">Échec d&apos;enregistrement tarifaire ({rateValidationErrorBanner.dateStr}) : </span>
+                        <span>{rateValidationErrorBanner.message}</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setRateValidationErrorBanner(null)}
+                      className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/40 text-rose-600 dark:text-rose-300 cursor-pointer"
+                      aria-label="Fermer l'alerte"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  {rateValidationErrorBanner.schemaIssue && (
+                    <div className="flex flex-wrap items-center gap-2 pl-6">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(RATE_VALIDATION_MIGRATION_SQL);
+                          setCopiedRateMigrationSql(true);
+                          onShowToast?.('Script SQL Migration 10 copié dans le presse-papier.');
+                          setTimeout(() => setCopiedRateMigrationSql(false), 2500);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {copiedRateMigrationSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedRateMigrationSql ? 'SQL copié !' : 'Copier SQL (Migration 10)'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Bandeau d'erreur inline uniquement en cas de véritable erreur de validation / réseau / RLS */}
+              {inlineAvailErrorBanner && (
+                <div className="mx-4 mt-3 p-3 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-900 dark:text-rose-100 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                      <div>
+                        <span className="font-bold">Échec d&apos;enregistrement ({inlineAvailErrorBanner.dateStr}) : </span>
+                        <span>{inlineAvailErrorBanner.message}</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setInlineAvailErrorBanner(null)}
+                      className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/40 text-rose-600 dark:text-rose-300 cursor-pointer"
+                      aria-label="Fermer l'alerte"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Notice compacte non bloquante lorsque les tables Migration 09 ne sont pas encore créées dans Supabase */}
+              {migration09NoticeVisible && !migration09Dismissed && (() => {
+                const { url: supabaseUrl } = getSupabaseCredentials();
+                const projectRefMatch = supabaseUrl.match(/^https?:\/\/([a-z0-9-]+)\.supabase\.co/i);
+                const sqlEditorUrl = projectRefMatch
+                  ? `https://supabase.com/dashboard/project/${projectRefMatch[1]}/sql/new`
+                  : 'https://supabase.com/dashboard';
+
+                return (
+                  <div className="mx-4 mt-3 px-3 py-2.5 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/80 dark:bg-amber-950/30 text-amber-900 dark:text-amber-100 text-xs space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Info className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <span className="leading-snug">
+                          <span className="font-bold">Persistance locale &amp; serveur active :</span>{' '}
+                          les tables Supabase (<code className="font-mono text-[11px]">Migration 09</code>) ne sont pas encore créées. Vos saisies sont enregistrées sans blocage et prêtes à être synchronisées.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setMigration09Dismissed(true)}
+                        className="p-1 rounded-lg hover:bg-amber-100 dark:hover:bg-amber-900/40 text-amber-700 dark:text-amber-300 cursor-pointer shrink-0"
+                        aria-label="Masquer cette information"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(INVENTORY_AVAILABILITY_MIGRATION_SQL);
+                          setCopiedMigrationSql(true);
+                          onShowToast?.('Script SQL Migration 09 copié dans le presse-papier.');
+                          setTimeout(() => setCopiedMigrationSql(false), 2500);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        {copiedMigrationSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedMigrationSql ? 'SQL copié !' : 'Copier SQL (Migration 09)'}</span>
+                      </button>
+
+                      <a
+                        href={sqlEditorUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-800 dark:text-amber-200 font-semibold text-[11px] inline-flex items-center gap-1.5"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Ouvrir SQL Editor Supabase</span>
+                      </a>
+
+                      <button
+                        type="button"
+                        disabled={checkingAvailabilityTables}
+                        onClick={async () => {
+                          setCheckingAvailabilityTables(true);
+                          const syncRes = await syncPendingInventoryFallbackToSupabase(hotel.id);
+                          setCheckingAvailabilityTables(false);
+                          if (syncRes.ok) {
+                            setMigration09NoticeVisible(false);
+                            setShowMigrationSqlPreview(false);
+                            setRecords(recalculateHotelRateIntelligence(hotel, events));
+                            setRmsVersion((v) => v + 1);
+                            onShowToast?.(
+                              syncRes.syncedCount > 0
+                                ? `Supabase synchronisé (${syncRes.syncedCount} saisie(s) transférée(s)) !`
+                                : 'Tables Supabase Migration 09 détectées et actives !'
+                            );
+                          } else {
+                            onShowToast?.(
+                              syncRes.error || 'Les tables Supabase Migration 09 ne sont pas encore détectées.'
+                            );
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 font-bold text-[11px] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${checkingAvailabilityTables ? 'animate-spin' : ''}`} />
+                        <span>{checkingAvailabilityTables ? 'Synchronisation...' : 'Vérifier & Synchroniser'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowMigrationSqlPreview((v) => !v)}
+                        className="px-2 py-1 rounded-lg text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {showMigrationSqlPreview ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        <span>{showMigrationSqlPreview ? 'Masquer SQL' : 'Afficher SQL'}</span>
+                      </button>
+                    </div>
+
+                    {showMigrationSqlPreview && (
+                      <pre className="p-3 rounded-lg bg-slate-900 text-slate-100 text-[10px] font-mono overflow-x-auto max-h-44 select-all border border-slate-700">
+                        {INVENTORY_AVAILABILITY_MIGRATION_SQL}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {synchronizedRecords.length === 0 ? (
+                <div className="p-8 text-center space-y-4">
+                  <div className="mx-auto w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-500 dark:text-slate-300">
+                    <Database className="w-5 h-5" />
+                  </div>
+                  <div className="max-w-lg mx-auto space-y-1.5">
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                      Aucune donnée réelle importée ou saisie pour {hotel.name}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                      Aucune donnée de démonstration n&apos;est affichée. Importez vos fichiers Lighthouse / D-EDGE ou initialisez une date ci-dessous pour démarrer la saisie directe dans le tableau.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                    {onGoToExcelUpload && (
+                      <button
+                        type="button"
+                        onClick={onGoToExcelUpload}
+                        className="px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>Importer Lighthouse / D-EDGE</span>
+                      </button>
+                    )}
+                    <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60">
+                      <input
+                        type="date"
+                        value={quickEmptyDate}
+                        onChange={(e) => setQuickEmptyDate(e.target.value)}
+                        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-semibold text-slate-800 dark:text-slate-100 tabular-nums"
+                      />
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={quickEmptyRooms}
+                        onChange={(e) => setQuickEmptyRooms(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleQuickEmptySave();
+                          }
+                        }}
+                        placeholder={`Dispo (0-${hotelTotalRooms})`}
+                        className="w-24 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-bold text-center text-slate-900 dark:text-slate-100 tabular-nums"
+                        title="Appuyez sur Entrée pour enregistrer directement en base"
+                      />
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        ch. · Entrée ↵
+                      </span>
+                      {quickEmptySaving && <Loader2 className="w-3.5 h-3.5 animate-spin text-violet-600" />}
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <>
 
               {/* Table avec défilement horizontal fluide et colonnes dynamiques */}
               <div className="overflow-x-auto">
@@ -1693,7 +3043,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                    {synchronizedRecords.map((r) => {
+                    {synchronizedRecords.map((r, idx) => {
                       const isExpanded = expandedRowId === r.id;
                       const ranking = calculateCompsetRanking(r, hotel.name);
                       const isUnderpriced = r.underpricedAlert && r.status === 'pending';
@@ -1721,7 +3071,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                                 <div className="flex items-center gap-1.5">
                                   <div>
                                     <div className="font-bold text-slate-900 dark:text-slate-100">
-                                      {r.dayOfWeek.slice(0, 3)}. {new Date(r.dateStr).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}
+                                      {r.dayOfWeek.slice(0, 3)}. {formatIsoDateFr(r.dateStr, { day: 'numeric', month: 'short' })}
                                     </div>
                                     <div className="text-[10px] text-slate-400 font-mono">{r.dateStr}</div>
                                   </div>
@@ -1778,65 +3128,79 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                               </td>
                             )}
 
-                            {/* 4. Demande Marché avec Taux en % */}
+                            {/* 4. Demande Marché réelle (score réel ou N/D) */}
                             {visibleColumns.demand && (
                               <td className="py-3 px-2 text-center whitespace-nowrap">
-                                <span
-                                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wide ${
-                                    r.demandLevel === 'exceptionnel'
-                                      ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70'
+                                {!r.hasRealDemand ? (
+                                  <span className="text-[11px] font-semibold text-slate-400">N/D</span>
+                                ) : (
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide tabular-nums ${
+                                      r.demandLevel === 'exceptionnel'
+                                        ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70'
+                                        : r.demandLevel === 'tres_fort'
+                                        ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70'
+                                        : r.demandLevel === 'eleve'
+                                        ? 'bg-violet-100 dark:bg-violet-900/40 text-violet-800 dark:text-violet-300 border border-violet-200 dark:border-violet-800/70'
+                                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800'
+                                    }`}
+                                    title={`Indice de demande marché calculé : ${r.rmScore}%`}
+                                  >
+                                    {r.demandLevel === 'exceptionnel'
+                                      ? `Excep. (${r.rmScore}%)`
                                       : r.demandLevel === 'tres_fort'
-                                      ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70'
+                                      ? `T. Fort (${r.rmScore}%)`
                                       : r.demandLevel === 'eleve'
-                                      ? 'bg-violet-100 dark:bg-violet-900/40 text-violet-800 dark:text-violet-300 border border-violet-200 dark:border-violet-800/70'
-                                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800'
-                                  }`}
-                                  title={`Taux de tension du marché estimé : ${
-                                    r.demandLevel === 'exceptionnel' ? '96%' : r.demandLevel === 'tres_fort' ? '86%' : r.demandLevel === 'eleve' ? '74%' : '58%'
-                                  }`}
-                                >
-                                  {r.demandLevel === 'exceptionnel'
-                                    ? '🔥 Excep. (96%)'
-                                    : r.demandLevel === 'tres_fort'
-                                    ? '⚡ T. Fort (86%)'
-                                    : r.demandLevel === 'eleve'
-                                    ? '📈 Élevé (74%)'
-                                    : '⚖️ Modéré (58%)'}
-                                </span>
+                                      ? `Élevé (${r.rmScore}%)`
+                                      : r.demandLevel === 'modere'
+                                      ? `Modéré (${r.rmScore}%)`
+                                      : `Faible (${r.rmScore}%)`}
+                                  </span>
+                                )}
                               </td>
                             )}
 
                             {/* 5. Tarif Actuel commercialisé */}
                             {visibleColumns.current_bar && (
                               <td className="py-3 px-2 text-right whitespace-nowrap">
-                                <span className="font-black text-slate-900 dark:text-slate-100 text-xs tabular-nums">
-                                  {r.currentBarEur} €
-                                </span>
-                                <div className="text-[9px] text-slate-400">Min {r.currentMinStay}n</div>
+                                {r.hasRealBarRate && r.currentBarEur > 0 ? (
+                                  <>
+                                    <span className="font-black text-slate-900 dark:text-slate-100 text-xs tabular-nums">
+                                      {r.currentBarEur} €
+                                    </span>
+                                    <div className="text-[9px] text-slate-400">Min {r.currentMinStay}n</div>
+                                  </>
+                                ) : (
+                                  <span className="text-[11px] font-semibold text-slate-400">N/D</span>
+                                )}
                               </td>
                             )}
 
                             {/* Position Compset & Statut Visuel */}
                             {visibleColumns.compset_rank && (
                               <td className="py-3 px-2 text-center whitespace-nowrap">
-                                <div className="flex flex-col items-center gap-0.5">
-                                  <span
-                                    className={`inline-flex items-center gap-1 font-black text-[11px] px-2 py-0.5 rounded-md border tabular-nums shadow-2xs ${
-                                      ranking.isCheapest
-                                        ? 'bg-violet-100 dark:bg-violet-900/40 text-violet-900 dark:text-violet-200 border-violet-300 dark:border-violet-700/70 ring-1 ring-violet-400/30'
-                                        : ranking.isMostExpensive
-                                        ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700/70'
-                                        : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700'
-                                    }`}
-                                    title={`Position : ${ranking.rankingFraction} (${r.lighthouse.exploitableSummary})`}
-                                  >
-                                    <Trophy className="w-3 h-3 text-violet-700 dark:text-violet-300" />
-                                    <span>{ranking.rankingFraction}</span>
-                                  </span>
-                                  <span className="text-[9px] text-slate-400 tabular-nums">
-                                    {r.lighthouse.exploitableSummary}
-                                  </span>
-                                </div>
+                                {r.hasRealBarRate && r.lighthouse.hasExploitableCompset ? (
+                                  <div className="flex flex-col items-center gap-0.5">
+                                    <span
+                                      className={`inline-flex items-center gap-1 font-black text-[11px] px-2 py-0.5 rounded-md border tabular-nums shadow-2xs ${
+                                        ranking.isCheapest
+                                          ? 'bg-violet-100 dark:bg-violet-900/40 text-violet-900 dark:text-violet-200 border-violet-300 dark:border-violet-700/70 ring-1 ring-violet-400/30'
+                                          : ranking.isMostExpensive
+                                          ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700/70'
+                                          : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                                      }`}
+                                      title={`Position : ${ranking.rankingFraction} (${r.lighthouse.exploitableSummary})`}
+                                    >
+                                      <Trophy className="w-3 h-3 text-violet-700 dark:text-violet-300" />
+                                      <span>{ranking.rankingFraction}</span>
+                                    </span>
+                                    <span className="text-[9px] text-slate-400 tabular-nums">
+                                      {r.lighthouse.exploitableSummary}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] font-semibold text-slate-400">N/D</span>
+                                )}
                               </td>
                             )}
 
@@ -1859,106 +3223,342 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                               <td className="py-3 px-2 text-center whitespace-nowrap text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
                                 {r.lighthouse.hasExploitableCompset
                                   ? `[${r.lighthouse.compsetMinEur}€ - ${r.lighthouse.compsetMaxEur}€]`
-                                  : 'Indisponible'}
+                                  : 'N/D'}
                               </td>
                             )}
 
-                            {/* 10. Pickup 24h / J-1 */}
-                            {visibleColumns.pickup && (
-                              <td className="py-3 px-2 text-center whitespace-nowrap">
-                                <span
-                                  className={`font-bold tabular-nums text-xs px-1.5 py-0.5 rounded ${
-                                    r.dedgePickup.pickup1d >= 5
-                                      ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 font-black'
-                                      : r.dedgePickup.pickup1d >= 2
-                                      ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300'
-                                      : 'text-slate-600 dark:text-slate-400'
-                                  }`}
+                            {/* 10. Pickup net (variation sur la dernière saisie + horizons J-1 / J-3 / J-7) */}
+                            {visibleColumns.pickup && (() => {
+                              const primaryPickup =
+                                r.lastPickupDelta !== undefined ? r.lastPickupDelta : r.dedgePickup.pickup1d;
+                              const signedPrimary = primaryPickup > 0 ? `+${primaryPickup}` : `${primaryPickup}`;
+                              const show24hSub = r.dedgePickup.pickup1d !== primaryPickup;
+                              return (
+                                <td className="py-3 px-2 text-center whitespace-nowrap">
+                                  {r.hasInternalPmsData ? (
+                                    <div className="flex flex-col items-center gap-0.5">
+                                      <span
+                                        title={`Dernière variation (Ancien - Nouveau) : ${signedPrimary} ch. · J-1 : ${r.dedgePickup.pickup1d >= 0 ? `+${r.dedgePickup.pickup1d}` : r.dedgePickup.pickup1d} · J-3 : ${(r.pickup3d ?? r.dedgePickup.pickup3d) >= 0 ? `+${r.pickup3d ?? r.dedgePickup.pickup3d}` : (r.pickup3d ?? r.dedgePickup.pickup3d)} · J-7 : ${r.dedgePickup.pickup7d >= 0 ? `+${r.dedgePickup.pickup7d}` : r.dedgePickup.pickup7d}`}
+                                        className={`font-bold tabular-nums text-xs px-1.5 py-0.5 rounded ${
+                                          primaryPickup >= 5
+                                            ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 font-black'
+                                            : primaryPickup > 0
+                                            ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                                            : primaryPickup < 0
+                                            ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+                                            : 'text-slate-600 dark:text-slate-400'
+                                        }`}
+                                      >
+                                        {signedPrimary}
+                                      </span>
+                                      {show24hSub && (
+                                        <span className="text-[9px] text-slate-400 tabular-nums">
+                                          J-1: {r.dedgePickup.pickup1d > 0 ? `+${r.dedgePickup.pickup1d}` : r.dedgePickup.pickup1d}
+                                        </span>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <span className="text-[11px] font-semibold text-slate-400">N/D</span>
+                                  )}
+                                </td>
+                              );
+                            })()}
+
+                            {/* 11. Disponibilité — Édition directe inline type Excel (Entrée = Save & Ligne suivante) */}
+                            {visibleColumns.dispo && (() => {
+                              const isEditingThis = editingAvailDate === r.dateStr;
+                              const isSavingThis = Boolean(savingAvailDates[r.dateStr]);
+                              const cellErr = cellAvailErrors[r.dateStr];
+                              const confirmedBadge = cellAvailConfirmed[r.dateStr];
+                              const nextRowRec =
+                                idx + 1 < synchronizedRecords.length ? synchronizedRecords[idx + 1] : null;
+                              const prevRowRec = idx > 0 ? synchronizedRecords[idx - 1] : null;
+
+                              return (
+                                <td
+                                  className="py-2 px-2 text-center whitespace-nowrap tabular-nums"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (!isEditingThis && !isSavingThis) {
+                                      focusInlineAvailabilityCell(r.dateStr, r);
+                                    }
+                                  }}
                                 >
-                                  {r.dedgePickup.pickup1d > 0 ? `+${r.dedgePickup.pickup1d}` : `${r.dedgePickup.pickup1d}`}
-                                </span>
-                              </td>
-                            )}
+                                  {isEditingThis ? (
+                                    <div className="inline-flex flex-col items-center gap-0.5">
+                                      <div className="inline-flex items-center gap-1">
+                                        <input
+                                          ref={(el) => {
+                                            if (el) inlineAvailInputRefs.current.set(r.dateStr, el);
+                                            else inlineAvailInputRefs.current.delete(r.dateStr);
+                                          }}
+                                          type="text"
+                                          inputMode="numeric"
+                                          data-inline-dispo-date={r.dateStr}
+                                          value={editingAvailValue}
+                                          readOnly={isSavingThis}
+                                          onFocus={() => {
+                                            if (suppressedBlurDateRef.current === r.dateStr) {
+                                              suppressedBlurDateRef.current = null;
+                                            }
+                                          }}
+                                          onChange={(e) => {
+                                            if (isSavingThis || inFlightAvailDatesRef.current.has(r.dateStr)) {
+                                              return;
+                                            }
+                                            const raw = e.target.value;
+                                            if (/^[0-9]*$/.test(raw) || raw === '') {
+                                              setEditingAvailValue(raw);
+                                            }
+                                            if (cellErr) {
+                                              setCellAvailErrors((prev) => {
+                                                const next = { ...prev };
+                                                delete next[r.dateStr];
+                                                return next;
+                                              });
+                                            }
+                                          }}
+                                          onKeyDown={(e) => {
+                                            if (isSavingThis || inFlightAvailDatesRef.current.has(r.dateStr)) {
+                                              const navTarget = activeSaveNavTargetRef.current;
+                                              const targetNextDate = navTarget?.fromDate === r.dateStr ? navTarget.nextRecord?.dateStr : null;
+                                              if (e.key === 'Enter' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                                if (
+                                                  e.key === 'Enter' &&
+                                                  !e.shiftKey &&
+                                                  targetNextDate &&
+                                                  queuedNextInputRef.current?.targetDate === targetNextDate &&
+                                                  queuedNextInputRef.current.text.length > 0
+                                                ) {
+                                                  queuedNextInputRef.current.commitNext = true;
+                                                }
+                                                return;
+                                              }
+                                              if (/^[0-9]$/.test(e.key) && targetNextDate) {
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                                const prevBuf =
+                                                  queuedNextInputRef.current?.targetDate === targetNextDate
+                                                    ? queuedNextInputRef.current
+                                                    : { targetDate: targetNextDate, text: '', commitNext: false };
+                                                queuedNextInputRef.current = {
+                                                  ...prevBuf,
+                                                  text: prevBuf.text + e.key,
+                                                };
+                                                return;
+                                              }
+                                              if (
+                                                e.key === 'Backspace' &&
+                                                targetNextDate &&
+                                                queuedNextInputRef.current?.targetDate === targetNextDate &&
+                                                queuedNextInputRef.current.text.length > 0
+                                              ) {
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                                queuedNextInputRef.current = {
+                                                  ...queuedNextInputRef.current,
+                                                  text: queuedNextInputRef.current.text.slice(0, -1),
+                                                };
+                                                return;
+                                              }
+                                              if (e.key === 'Escape') {
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                                queuedNextInputRef.current = null;
+                                              }
+                                              return;
+                                            }
 
-                            {/* 11. Disponibilité (Stock restant sur 45 ch.) */}
-                            {visibleColumns.dispo && (
-                              <td className="py-3 px-2 text-center whitespace-nowrap tabular-nums">
-                                <span className={`font-bold text-xs ${r.remainingRooms <= 8 ? 'text-rose-600 dark:text-rose-400 font-black' : 'text-slate-800 dark:text-slate-200'}`}>
-                                  {r.remainingRooms} ch.
-                                </span>
-                              </td>
-                            )}
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              suppressedBlurDateRef.current = r.dateStr;
+                                              const targetNav = e.shiftKey ? prevRowRec : nextRowRec;
+                                              void commitInlineAvailability(r, e.currentTarget.value, targetNav);
+                                            } else if (e.key === 'Escape') {
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              cancelInlineAvailabilityEdit(r.dateStr);
+                                            } else if (e.key === 'ArrowDown') {
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              suppressedBlurDateRef.current = r.dateStr;
+                                              void commitInlineAvailability(r, e.currentTarget.value, nextRowRec);
+                                            } else if (e.key === 'ArrowUp') {
+                                              e.preventDefault();
+                                              e.stopPropagation();
+                                              suppressedBlurDateRef.current = r.dateStr;
+                                              void commitInlineAvailability(r, e.currentTarget.value, prevRowRec);
+                                            }
+                                          }}
+                                          onBlur={(e) => {
+                                            if (suppressedBlurDateRef.current === r.dateStr) {
+                                              suppressedBlurDateRef.current = null;
+                                              return;
+                                            }
+                                            if (isSavingThis || inFlightAvailDatesRef.current.has(r.dateStr)) {
+                                              return;
+                                            }
+                                            const currentInputVal = e.currentTarget.value;
+                                            const baselineStr = String(getEditableBaselineValue(r.dateStr, r));
+                                            if (currentInputVal.trim() === baselineStr) {
+                                              if (editingAvailDateRef.current === r.dateStr) {
+                                                editingAvailDateRef.current = null;
+                                                setEditingAvailDate(null);
+                                              }
+                                              return;
+                                            }
+                                            void commitInlineAvailability(r, currentInputVal, null);
+                                          }}
+                                          aria-label={`Chambres disponibles le ${r.dateStr}`}
+                                          className={`w-16 px-1.5 py-1 rounded-lg border-2 text-xs font-black text-center tabular-nums select-text bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-hidden ${
+                                            cellErr
+                                              ? 'border-rose-500 ring-2 ring-rose-500/20'
+                                              : 'border-violet-600 ring-2 ring-violet-500/20'
+                                          } ${isSavingThis ? 'opacity-70' : ''}`}
+                                        />
+                                        {isSavingThis && (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin text-violet-600 dark:text-violet-400 shrink-0" />
+                                        )}
+                                      </div>
+                                      {cellErr && (
+                                        <span className="text-[9px] font-bold text-rose-600 dark:text-rose-400 max-w-[140px] truncate" title={cellErr}>
+                                          {cellErr}
+                                        </span>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <div className="inline-flex flex-col items-center gap-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          focusInlineAvailabilityCell(r.dateStr, r);
+                                        }}
+                                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs font-bold transition-colors cursor-text ${
+                                          cellErr
+                                            ? 'border-rose-400 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+                                            : confirmedBadge
+                                            ? 'border-emerald-400 dark:border-emerald-600 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                                            : r.hasInternalPmsData && r.remainingRooms <= 8
+                                            ? 'border-rose-200 dark:border-rose-800/70 bg-rose-50/70 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:border-rose-400'
+                                            : r.hasInternalPmsData
+                                            ? 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-800 dark:text-slate-100 hover:border-violet-500 hover:text-violet-700 dark:hover:text-violet-300'
+                                            : 'border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-slate-500 dark:text-slate-400 hover:border-violet-500 hover:text-violet-700 dark:hover:text-violet-300'
+                                        }`}
+                                        title="Cliquer pour modifier directement, saisir le nombre puis appuyer sur Entrée"
+                                      >
+                                        <span>{r.hasInternalPmsData ? `${r.remainingRooms} ch.` : 'Saisir'}</span>
+                                        {confirmedBadge ? (
+                                          <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                                        ) : (
+                                          <Edit3 className="w-2.5 h-2.5 opacity-55" />
+                                        )}
+                                        {(r.inventoryHistoryCount ?? 0) > 0 && (
+                                          <span className="text-[9px] font-bold px-1 rounded bg-violet-100 dark:bg-violet-900/50 text-violet-700 dark:text-violet-300">
+                                            {r.inventoryHistoryCount ?? 0}
+                                          </span>
+                                        )}
+                                      </button>
+                                      {confirmedBadge && (
+                                        <span className="text-[9px] font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                                          ✓ {confirmedBadge.delta > 0 ? `+${confirmedBadge.delta}` : confirmedBadge.delta}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </td>
+                              );
+                            })()}
 
                             {/* 12. Taux d'Occupation */}
                             {visibleColumns.occ && (
                               <td className="py-3 px-2 text-center whitespace-nowrap tabular-nums">
-                                <span className="font-semibold text-slate-800 dark:text-slate-200">{r.occupancyPercent}%</span>
+                                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                  {r.hasInternalPmsData ? `${r.occupancyPercent}%` : 'N/D'}
+                                </span>
                               </td>
                             )}
 
                             {/* 13. ADR Net */}
                             {visibleColumns.adr && (
                               <td className="py-3 px-2 text-right whitespace-nowrap tabular-nums font-bold text-slate-800 dark:text-slate-200">
-                                {r.dedgeReservations.adrNetEur} €
+                                {r.hasInternalPmsData && r.dedgeReservations.adrNetEur > 0
+                                  ? `${r.dedgeReservations.adrNetEur} €`
+                                  : 'N/D'}
                               </td>
                             )}
 
-                            {/* 14. RevPAR (sur 45 chambres) */}
+                            {/* 14. RevPAR */}
                             {visibleColumns.revpar && (
                               <td className="py-3 px-2 text-right whitespace-nowrap tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
-                                {r.dedgeReservations.revparEur} €
+                                {r.hasInternalPmsData && r.dedgeReservations.revparEur > 0
+                                  ? `${r.dedgeReservations.revparEur} €`
+                                  : 'N/D'}
                               </td>
                             )}
 
                             {/* 15. Lead Time Majoritaire */}
                             {visibleColumns.lead_time && (
-                              <td className="py-3 px-2 text-center whitespace-nowrap text-[10px] text-slate-600 dark:text-slate-400 font-medium">
-                                {r.dedgeReservations.leadTimeMajorityBucket}
+                              <td className="py-3 px-2 text-center whitespace-nowrap text-[10px] text-slate-600 dark:text-slate-400 font-medium tabular-nums">
+                                {r.hasInternalPmsData
+                                  ? r.leadTimeDaysAvg !== null && r.leadTimeDaysAvg !== undefined
+                                    ? `${r.leadTimeDaysAvg}j (${r.dedgeReservations.leadTimeMajorityBucket})`
+                                    : r.dedgeReservations.leadTimeMajorityBucket
+                                  : 'N/D'}
                               </td>
                             )}
 
                             {/* 16. Tarif Suggéré Moteur RM */}
                             {visibleColumns.suggested && (
                               <td className="py-3 px-3 text-right whitespace-nowrap bg-violet-50/50 dark:bg-violet-950/35">
-                                <div className="flex flex-col items-end gap-0.5">
-                                  <div className="flex items-center gap-1.5">
+                                {r.hasRealBarRate || r.lighthouse.hasExploitableCompset ? (
+                                  <div className="flex flex-col items-end gap-0.5">
+                                    <div className="flex items-center gap-1.5">
+                                      {safetyAlert.hasAlert && (
+                                        <span
+                                          className={`p-0.5 rounded ${
+                                            safetyAlert.type === 'ceiling'
+                                              ? 'text-rose-600 dark:text-rose-400 bg-rose-100 dark:bg-rose-900/40'
+                                              : safetyAlert.type === 'floor'
+                                              ? 'text-amber-600 dark:text-amber-400 bg-amber-100 dark:bg-amber-900/40'
+                                              : 'text-orange-600 dark:text-orange-400 bg-orange-100 dark:bg-orange-900/40'
+                                          }`}
+                                          title={safetyAlert.description}
+                                        >
+                                          <ShieldAlert className="w-3.5 h-3.5" />
+                                        </span>
+                                      )}
+                                      <span className="font-black text-violet-700 dark:text-violet-300 text-sm tabular-nums">
+                                        {r.suggestedBarEur} €
+                                      </span>
+                                    </div>
                                     {safetyAlert.hasAlert && (
                                       <span
-                                        className={`p-0.5 rounded ${
-                                          safetyAlert.type === 'ceiling'
-                                            ? 'text-rose-600 dark:text-rose-400 bg-rose-100 dark:bg-rose-900/40'
-                                            : safetyAlert.type === 'floor'
-                                            ? 'text-amber-600 dark:text-amber-400 bg-amber-100 dark:bg-amber-900/40'
-                                            : 'text-orange-600 dark:text-orange-400 bg-orange-100 dark:bg-orange-900/40'
-                                        }`}
+                                        className={`text-[9px] font-black px-1.5 py-0.2 rounded border shadow-2xs ${safetyAlert.badgeStyle}`}
                                         title={safetyAlert.description}
                                       >
-                                        <ShieldAlert className="w-3.5 h-3.5 animate-pulse" />
+                                        {safetyAlert.shortBadge}
                                       </span>
                                     )}
-                                    <span className="font-black text-violet-700 dark:text-violet-300 text-sm tabular-nums">
-                                      {r.suggestedBarEur} €
-                                    </span>
+                                    {r.suggestedMinStay > 1 && (
+                                      <div className="text-[9px] font-bold text-violet-600 dark:text-violet-400">Min {r.suggestedMinStay}n</div>
+                                    )}
                                   </div>
-                                  {safetyAlert.hasAlert && (
-                                    <span
-                                      className={`text-[9px] font-black px-1.5 py-0.2 rounded border shadow-2xs ${safetyAlert.badgeStyle}`}
-                                      title={safetyAlert.description}
-                                    >
-                                      {safetyAlert.shortBadge}
-                                    </span>
-                                  )}
-                                  {r.suggestedMinStay > 1 && (
-                                    <div className="text-[9px] font-bold text-violet-600 dark:text-violet-400">Min {r.suggestedMinStay}n</div>
-                                  )}
-                                </div>
+                                ) : (
+                                  <span className="text-[11px] font-semibold text-slate-400">N/D</span>
+                                )}
                               </td>
                             )}
 
-                            {/* 🚨 Alertes Bornes de Sécurité (Plancher / Plafond / Sauts) */}
+                            {/* Alertes Bornes de Sécurité */}
                             {visibleColumns.safety_alert && (
                               <td className="py-3 px-2 text-center whitespace-nowrap">
-                                {safetyAlert.hasAlert ? (
+                                {!r.hasRealBarRate ? (
+                                  <span className="text-[11px] font-semibold text-slate-400">N/D</span>
+                                ) : safetyAlert.hasAlert ? (
                                   <div className="inline-flex flex-col items-center gap-0.5">
                                     <span
                                       className={`inline-flex items-center gap-1 text-[10px] font-black px-2 py-0.5 rounded-md border shadow-2xs ${safetyAlert.badgeStyle}`}
@@ -1987,7 +3587,9 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                             {/* 17. Variation */}
                             {visibleColumns.delta && (
                               <td className="py-3 px-2 text-center whitespace-nowrap">
-                                {r.deltaVsCurrentEur > 0 ? (
+                                {!r.hasRealBarRate ? (
+                                  <span className="text-[10px] text-slate-400 font-medium">N/D</span>
+                                ) : r.deltaVsCurrentEur > 0 ? (
                                   <span className="inline-flex items-center text-[10px] font-bold px-1.5 py-0.2 rounded bg-violet-100 dark:bg-violet-900/40 text-violet-800 dark:text-violet-300 tabular-nums">
                                     +{r.deltaVsCurrentEur} € (+{r.deltaVsCurrentPercent}%)
                                   </span>
@@ -2123,24 +3725,31 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                                   ) : (
                                     <>
                                       <button
-                                        onClick={() => handleAcceptSingle(r)}
-                                        title="Accepter la recommandation (Envoyer à D-EDGE)"
-                                        className="px-2 py-1 bg-violet-600 hover:bg-violet-700 text-white rounded-lg text-xs font-bold transition-all shadow-2xs cursor-pointer flex items-center gap-1"
+                                        onClick={() => void handleAcceptSingle(r)}
+                                        disabled={validatingDateKey === r.dateStr || bulkValidating}
+                                        title="Accepter et persister la recommandation"
+                                        className="px-2 py-1 bg-violet-600 hover:bg-violet-700 disabled:opacity-60 text-white rounded-lg text-xs font-bold transition-all shadow-2xs cursor-pointer flex items-center gap-1"
                                       >
-                                        <Check className="w-3 h-3" />
-                                        <span>Valider</span>
+                                        {validatingDateKey === r.dateStr ? (
+                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                        ) : (
+                                          <Check className="w-3 h-3" />
+                                        )}
+                                        <span>{validatingDateKey === r.dateStr ? 'Enreg...' : 'Valider'}</span>
                                       </button>
                                       <button
                                         onClick={() => handleOpenModifyModal(r)}
+                                        disabled={validatingDateKey === r.dateStr || bulkValidating}
                                         title="Modifier le tarif avec motif RM"
-                                        className="p-1 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-400 rounded-lg transition-colors cursor-pointer"
+                                        className="p-1 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-400 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
                                       >
                                         <Sliders className="w-3.5 h-3.5" />
                                       </button>
                                       <button
                                         onClick={() => handleOpenRejectModal(r)}
+                                        disabled={validatingDateKey === r.dateStr || bulkValidating}
                                         title="Refuser la recommandation"
-                                        className="p-1 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-600 dark:text-rose-400 rounded-lg transition-colors cursor-pointer"
+                                        className="p-1 hover:bg-rose-100 dark:hover:bg-rose-900/50 text-rose-600 dark:text-rose-400 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
                                       >
                                         <X className="w-3.5 h-3.5" />
                                       </button>
@@ -2335,27 +3944,44 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                                                 {item.isCurrentHotel ? (
                                                   <span className="text-slate-400">—</span>
                                                 ) : (
-                                                  <div className="inline-flex items-center gap-1.5">
-                                                    {[
-                                                      { lbl: '1j', val: item.evolution1dEur },
-                                                      { lbl: '3j', val: item.evolution3dEur },
-                                                      { lbl: '7j', val: item.evolution7dEur },
-                                                    ].map((ev) => (
-                                                      <span
-                                                        key={ev.lbl}
-                                                        className={`px-1 py-0.5 rounded ${
-                                                          ev.val == null
-                                                            ? 'text-slate-300'
-                                                            : ev.val > 0
-                                                            ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-bold'
-                                                            : ev.val < 0
-                                                            ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold'
-                                                            : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
-                                                        }`}
-                                                      >
-                                                        {ev.val == null ? `${ev.lbl}:—` : `${ev.val > 0 ? `+${ev.val}` : ev.val}€`}
-                                                      </span>
-                                                    ))}
+                                                  <div className="inline-flex items-center gap-1 flex-wrap justify-center">
+                                                    {(
+                                                      [
+                                                        { lbl: '1j', horizon: '1d' as const, val: item.evolution1dEur },
+                                                        { lbl: '3j', horizon: '3d' as const, val: item.evolution3dEur },
+                                                        { lbl: '7j', horizon: '7d' as const, val: item.evolution7dEur },
+                                                      ]
+                                                    ).map((ev) => {
+                                                      const m = item.evolutions?.[ev.horizon];
+                                                      const effectiveDelta = m && m.comparisonSource !== 'aucun' ? m.deltaEur : ev.val;
+                                                      const pctTxt = m?.deltaPct !== null && m?.deltaPct !== undefined ? ` (${m.deltaPct > 0 ? '+' : ''}${m.deltaPct}%)` : '';
+                                                      const tooltip = m
+                                                        ? `${m.label} : ${m.previousRateEur ?? (m.previousStatusLabel || 'N/D')} → ${m.currentRateEur ?? item.rateEur ?? 'N/D'}€${pctTxt}`
+                                                        : ev.lbl;
+                                                      return (
+                                                        <span
+                                                          key={ev.lbl}
+                                                          title={tooltip}
+                                                          className={`px-1.5 py-0.5 rounded ${
+                                                            m?.direction === 'indisponible'
+                                                              ? 'bg-rose-50/70 dark:bg-rose-950/30 text-rose-600 dark:text-rose-300'
+                                                              : effectiveDelta == null
+                                                              ? 'text-slate-300'
+                                                              : effectiveDelta > 0
+                                                              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-bold'
+                                                              : effectiveDelta < 0
+                                                              ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold'
+                                                              : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                                                          }`}
+                                                        >
+                                                          {m?.direction === 'indisponible'
+                                                            ? `${ev.lbl}:Indisp.`
+                                                            : effectiveDelta == null
+                                                            ? `${ev.lbl}:—`
+                                                            : `${ev.lbl}:${effectiveDelta > 0 ? `+${effectiveDelta}` : effectiveDelta}€`}
+                                                        </span>
+                                                      );
+                                                    })}
                                                   </div>
                                                 )}
                                               </td>
@@ -2401,6 +4027,85 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                                       </tbody>
                                     </table>
                                   </div>
+
+                                  {/* Historique horodaté des disponibilités & Pickup pour cette date */}
+                                  {(() => {
+                                    const dateInvHistory: DailyInventoryHistoryEntry[] = getDailyInventoryHistoryForDate(
+                                      hotel.id,
+                                      r.dateStr
+                                    );
+                                    if (dateInvHistory.length === 0) return null;
+                                    return (
+                                      <div className="pt-2 space-y-1.5">
+                                        <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center justify-between flex-wrap gap-2">
+                                          <span className="inline-flex items-center gap-1.5">
+                                            <History className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
+                                            <span>Historique des disponibilités & Pickup ({dateInvHistory.length})</span>
+                                          </span>
+                                          <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400 tabular-nums">
+                                            Horizons : J-1 {r.dedgePickup.pickup1d > 0 ? `+${r.dedgePickup.pickup1d}` : r.dedgePickup.pickup1d} · J-3 {(r.pickup3d ?? r.dedgePickup.pickup3d) > 0 ? `+${r.pickup3d ?? r.dedgePickup.pickup3d}` : (r.pickup3d ?? r.dedgePickup.pickup3d)} · J-7 {r.dedgePickup.pickup7d > 0 ? `+${r.dedgePickup.pickup7d}` : r.dedgePickup.pickup7d}
+                                          </span>
+                                        </div>
+                                        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+                                          <table className="w-full text-left text-[11px] border-collapse">
+                                            <thead className="bg-slate-50 dark:bg-slate-800/60 text-[10px] uppercase font-bold text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                                              <tr>
+                                                <th className="py-1.5 px-3">Horodatage</th>
+                                                <th className="py-1.5 px-2">Source</th>
+                                                <th className="py-1.5 px-2 text-center">Ancien → Nouveau</th>
+                                                <th className="py-1.5 px-2 text-center">Pickup net</th>
+                                                <th className="py-1.5 px-2 text-center">Lead Time</th>
+                                                <th className="py-1.5 px-2 text-right">Occ %</th>
+                                                <th className="py-1.5 px-3">Utilisateur</th>
+                                              </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                              {dateInvHistory.slice(0, 12).map((h) => (
+                                                <tr key={h.id}>
+                                                  <td className="py-1.5 px-3 tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                                    {new Date(h.createdAt).toLocaleString('fr-FR', {
+                                                      day: '2-digit',
+                                                      month: '2-digit',
+                                                      hour: '2-digit',
+                                                      minute: '2-digit',
+                                                    })}
+                                                  </td>
+                                                  <td className="py-1.5 px-2 whitespace-nowrap">
+                                                    <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-violet-100 dark:bg-violet-900/40 text-violet-800 dark:text-violet-300">
+                                                      {h.source === 'manual' ? 'Manuel' : h.source === 'dedge_sync' ? 'D-EDGE' : 'Import'}
+                                                    </span>
+                                                  </td>
+                                                  <td className="py-1.5 px-2 text-center font-bold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                                    {h.previousAvailable} → {h.newAvailable} ch.
+                                                  </td>
+                                                  <td
+                                                    className={`py-1.5 px-2 text-center font-black tabular-nums whitespace-nowrap ${
+                                                      h.pickupDelta > 0
+                                                        ? 'text-emerald-600 dark:text-emerald-400'
+                                                        : h.pickupDelta < 0
+                                                        ? 'text-rose-600 dark:text-rose-400'
+                                                        : 'text-slate-500'
+                                                    }`}
+                                                  >
+                                                    {h.pickupDelta > 0 ? `+${h.pickupDelta}` : h.pickupDelta}
+                                                  </td>
+                                                  <td className="py-1.5 px-2 text-center tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                                    J-{h.leadTimeDays}
+                                                  </td>
+                                                  <td className="py-1.5 px-2 text-right tabular-nums font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                                    {h.occupancyAfter}%
+                                                  </td>
+                                                  <td className="py-1.5 px-3 font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                                                    {h.actorEmail}
+                                                  </td>
+                                                </tr>
+                                              ))}
+                                            </tbody>
+                                          </table>
+                                        </div>
+                                      </div>
+                                    );
+                                  })()}
                                 </div>
                               </td>
                             </tr>
@@ -2411,6 +4116,8 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                   </tbody>
                 </table>
               </div>
+              </>
+              )}
             </div>
           )}
         </>
@@ -2419,27 +4126,33 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
         <div className="space-y-6">
           {/* Cartes d'indicateurs d'apprentissage */}
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-2xs space-y-1">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-1">
               <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">Décisions Humaines Tracées</div>
-              <div className="text-2xl font-black text-slate-900 dark:text-slate-100">{learningStats.totalDecisions}</div>
+              <div className="text-2xl font-black text-slate-900 dark:text-slate-100 tabular-nums">{learningStats.totalDecisions}</div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">Validation systématique requise</p>
             </div>
 
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-2xs space-y-1">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-1">
               <div className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">Taux de Concordance RM / IA</div>
-              <div className="text-2xl font-black text-emerald-700 dark:text-emerald-300">{learningStats.agreementRate}%</div>
+              <div className="text-2xl font-black text-emerald-700 dark:text-emerald-300 tabular-nums">
+                {learningStats.agreementRate !== null ? `${learningStats.agreementRate}%` : 'N/D'}
+              </div>
               <p className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80">Recommandations acceptées sans retouche</p>
             </div>
 
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-2xs space-y-1">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-1">
               <div className="text-xs font-semibold text-indigo-700 dark:text-indigo-300">Écart Moyen lors des Modifications</div>
-              <div className="text-2xl font-black text-indigo-700 dark:text-indigo-300">+{learningStats.avgDelta} €</div>
-              <p className="text-[11px] text-indigo-700/80 dark:text-indigo-300/80">Biais positif du RM sur les dates à fort potentiel</p>
+              <div className="text-2xl font-black text-indigo-700 dark:text-indigo-300 tabular-nums">
+                {learningStats.avgDelta !== null
+                  ? `${learningStats.avgDelta > 0 ? `+${learningStats.avgDelta}` : learningStats.avgDelta} €`
+                  : 'N/D'}
+              </div>
+              <p className="text-[11px] text-indigo-700/80 dark:text-indigo-300/80">Écart moyen appliqué par le RM</p>
             </div>
 
-            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 shadow-2xs space-y-1">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-1">
               <div className="text-xs font-semibold text-amber-700 dark:text-amber-300">Règles Actives Calibrées</div>
-              <div className="text-2xl font-black text-amber-700 dark:text-amber-300">
+              <div className="text-2xl font-black text-amber-700 dark:text-amber-300 tabular-nums">
                 {calibrationRules.filter((r) => r.isActive).length} / {calibrationRules.length}
               </div>
               <p className="text-[11px] text-amber-700/80 dark:text-amber-300/80">Règles réversibles avec switch direct</p>
@@ -2673,11 +4386,12 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                 Annuler
               </button>
               <button
-                onClick={handleConfirmModify}
-                className="px-5 py-2 rounded-xl text-xs font-bold bg-violet-600 hover:bg-violet-700 text-white shadow-2xs transition-all cursor-pointer flex items-center gap-1.5"
+                onClick={() => void handleConfirmModify()}
+                disabled={Boolean(validatingDateKey)}
+                className="px-5 py-2 rounded-xl text-xs font-bold bg-violet-600 hover:bg-violet-700 disabled:opacity-60 text-white shadow-2xs transition-all cursor-pointer flex items-center gap-1.5"
               >
-                <Check className="w-3.5 h-3.5" />
-                <span>Enregistrer & Transmettre au CRS</span>
+                {validatingDateKey ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                <span>{validatingDateKey ? 'Enregistrement...' : 'Enregistrer & Transmettre au CRS'}</span>
               </button>
             </div>
           </div>
@@ -2729,11 +4443,12 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                 Annuler
               </button>
               <button
-                onClick={handleConfirmReject}
-                className="px-5 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white shadow-2xs cursor-pointer flex items-center gap-1.5"
+                onClick={() => void handleConfirmReject()}
+                disabled={Boolean(validatingDateKey)}
+                className="px-5 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white shadow-2xs cursor-pointer flex items-center gap-1.5"
               >
-                <X className="w-3.5 h-3.5" />
-                <span>Confirmer le Refus</span>
+                {validatingDateKey ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <X className="w-3.5 h-3.5" />}
+                <span>{validatingDateKey ? 'Enregistrement...' : 'Confirmer le Refus'}</span>
               </button>
             </div>
           </div>
@@ -2944,7 +4659,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                   </span>
                   <span className="text-xs font-bold text-slate-700 dark:text-slate-300">
                     {activeExplanationPopover.dayOfWeek}{' '}
-                    {new Date(activeExplanationPopover.dateStr).toLocaleDateString('fr-FR', {
+                    {formatIsoDateFr(activeExplanationPopover.dateStr, {
                       day: 'numeric',
                       month: 'long',
                       year: 'numeric',
@@ -3071,20 +4786,26 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
           recommendation={selectedPredictiveRec}
           hotelName={hotel.name}
           onClose={() => setSelectedPredictiveRec(null)}
-          onApplyScenario={(scenarioName, rate, explanation) => {
+          onApplyScenario={async (scenarioName, rate, explanation) => {
             const matched = records.find((r) => r.dateStr === selectedPredictiveRec.dateStr);
-            const targetRecId = matched ? matched.id : `rec-${selectedPredictiveRec.dateStr}`;
-            modifyRateSuggestion(
-              hotel.id,
-              targetRecId,
-              rate,
-              selectedPredictiveRec.recommendedAction.minStaySuggested || 1,
-              'custom',
-              explanation,
-              'Wali Larabi'
-            );
-            setRecords(getRateIntelligenceRecords(hotel.id));
-            onShowToast(`✓ Tarif scénario ${scenarioName.toUpperCase()} (${rate}€) validé pour le ${selectedPredictiveRec.dateStr}`);
+            const res = await validateRateSuggestionUnified({
+              hotel,
+              stayDate: selectedPredictiveRec.dateStr,
+              action: 'modify',
+              recordId: matched?.id,
+              customRateEur: rate,
+              minStay: selectedPredictiveRec.recommendedAction.minStaySuggested || 1,
+              reasonCode: 'custom',
+              reasonNote: explanation,
+              actor: actorEmail,
+            });
+            setRecords(res.records);
+            refreshAuditAndRules();
+            if (!res.ok) {
+              onShowToast(`Échec enregistrement (${selectedPredictiveRec.dateStr}) : ${res.dbError || res.message}`);
+              return;
+            }
+            onShowToast(`Tarif scénario ${scenarioName.toUpperCase()} (${rate}€) validé et enregistré pour le ${selectedPredictiveRec.dateStr}`);
           }}
         />
       )}

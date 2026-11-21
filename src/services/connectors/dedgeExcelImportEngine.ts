@@ -38,6 +38,10 @@ import {
   saveRatePlanningCells,
 } from '../ratePlanningSyncService';
 import { appendLocalSyncLog } from './connectorRegistry';
+import { OperationalDailyRecord, saveOperationalRecords } from '../operationalDataRepository';
+import { recalculateHotelRateIntelligence } from '../rateIntelligenceService';
+import { emitRMSUpdate } from '../rmsMetricsEngine';
+import { reconcileExternalDEdgeAvailability } from '../inventoryAvailabilityService';
 
 const IMPORT_TEMPLATES_KEY_PREFIX = 'flowtym_import_templates_v1_';
 
@@ -990,6 +994,105 @@ export function executeDedgeImport(
 
   const finalCells = Array.from(cellMap.values()).sort((a, b) => a.stayDate.localeCompare(b.stayDate));
   saveRatePlanningCells(hotel.id, finalCells);
+
+  // Agréger les vrais tarifs BAR et stocks restants par date pour alimenter Pricing Intelligent et le RMS
+  const opByDate = new Map<string, { barRates: number[]; invTotal: number; hasInv: boolean; minStay: number | null; stopSell: boolean | null }>();
+  const refRoomCode = nextConfig.roomCategories[0]?.code;
+  const refPlanCode = (nextConfig.globalReferencePlanCode || 'BAR').toUpperCase();
+  const invSeenPerRoomDate = new Set<string>();
+
+  for (const c of finalCells) {
+    if (!params.analysis.dateRange.start || !params.analysis.dateRange.end) continue;
+    if (c.stayDate < params.analysis.dateRange.start || c.stayDate > params.analysis.dateRange.end) continue;
+    const entry = opByDate.get(c.stayDate) || { barRates: [], invTotal: 0, hasInv: false, minStay: null, stopSell: null };
+    if (c.ratePlanCode.toUpperCase() === refPlanCode && (!refRoomCode || c.roomTypeCode === refRoomCode)) {
+      entry.barRates.push(c.currentRateEur);
+    } else if (c.ratePlanCode.toUpperCase().includes('BAR') && entry.barRates.length === 0) {
+      entry.barRates.push(c.currentRateEur);
+    }
+    const roomDateKey = `${c.roomTypeCode}::${c.stayDate}`;
+    if (inventoryUpdatesByRoomDate.has(roomDateKey) && !invSeenPerRoomDate.has(roomDateKey)) {
+      invSeenPerRoomDate.add(roomDateKey);
+      entry.invTotal += inventoryUpdatesByRoomDate.get(roomDateKey) || 0;
+      entry.hasInv = true;
+    }
+    if (c.minStay > 1) entry.minStay = Math.max(entry.minStay ?? 1, c.minStay);
+    if (c.isClosed) entry.stopSell = true;
+    opByDate.set(c.stayDate, entry);
+  }
+
+  const totalCap = hotel.roomCount || nextConfig.roomCategories.reduce((s, r) => s + r.physicalRooms, 0) || 45;
+  const opRecords: OperationalDailyRecord[] = [];
+  opByDate.forEach((v, dStr) => {
+    const barVal = v.barRates.length > 0 ? Math.round(v.barRates[0]) : null;
+    const rem = v.hasInv ? Math.max(0, v.invTotal) : null;
+    const sold = rem !== null ? Math.max(0, totalCap - rem) : null;
+    const occPct = sold !== null && totalCap > 0 ? Math.round(Math.min(100, (sold / totalCap) * 100) * 10) / 10 : null;
+    if (barVal !== null || rem !== null) {
+      opRecords.push({
+        id: `op-dedge-plan-${hotel.id}-${dStr}`,
+        hotelId: hotel.id,
+        dateStr: dStr,
+        sourceType: 'dedge_planning',
+        fileName: params.analysis.fileName,
+        uploadedAt: now,
+        totalRooms: totalCap,
+        roomsSoldOtb: sold,
+        remainingRooms: rem,
+        occupancyPercent: occPct,
+        currentBarEur: barVal,
+        minStay: v.minStay,
+        stopSell: v.stopSell,
+        adrNetEur: null,
+        revparEur: null,
+        bookedAccommodationRevenue: null,
+        netAccommodationRevenue: null,
+        cancelledRevenue: null,
+        cancellationRatePercent: null,
+        cancellationsCount: null,
+        pickup1d: null,
+        pickup3d: null,
+        pickup7d: null,
+        pickup14d: null,
+        leadTimeDaysAvg: null,
+      });
+    }
+  });
+
+  if (opRecords.length > 0) {
+    saveOperationalRecords(
+      hotel.id,
+      opRecords,
+      {
+        sourceType: 'dedge_planning',
+        fileName: params.analysis.fileName,
+        dateRange: `${params.analysis.dateRange.start} — ${params.analysis.dateRange.end}`,
+      },
+      { silent: true }
+    );
+    const invRows = opRecords.filter((r) => r.remainingRooms !== null);
+    if (invRows.length > 0) {
+      void Promise.all(
+        invRows.map((rec) =>
+          reconcileExternalDEdgeAvailability({
+            hotel,
+            stayDate: rec.dateStr,
+            incomingAvailable: rec.remainingRooms as number,
+            source: 'dedge_sync',
+            externalTimestampIso: now,
+            externalSyncId: `${params.analysis.fileName}::${rec.dateStr}::${now.slice(0, 16)}`,
+            actorEmail: actor,
+            note: `Sync D-EDGE (${params.analysis.fileName})`,
+          })
+        )
+      ).then(() => {
+        recalculateHotelRateIntelligence(hotel);
+        emitRMSUpdate(hotel.id, 'inventory', params.analysis.fileName);
+      });
+    }
+    recalculateHotelRateIntelligence(hotel);
+    emitRMSUpdate(hotel.id, 'import', params.analysis.fileName);
+  }
 
   const jobId = `IMP-DEDGE-${Date.now()}`;
   const report: DedgeImportReport = {

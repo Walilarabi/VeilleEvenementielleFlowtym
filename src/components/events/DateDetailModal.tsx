@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   X,
   Calendar,
@@ -36,6 +36,8 @@ import { getCompsetForDate } from '../../services/compsetBenchmarkService';
 import { getDEdgeInventoryForDate } from '../../services/dedgeConnectivityService';
 import { generateRMEpistemologicalBreakdown } from '../../services/rmEpistemologicalEngine';
 import { formatEventDateRange, getCategoryLabel, getImpactColorClasses } from '../../utils/helpers';
+import { formatIsoDateFr } from '../../utils/eventFilterUtils';
+import { getCentralizedCompetitiveSummaryForDate, RateEvolutionMetric } from '../../services/competitiveRateRepository';
 
 interface DateDetailModalProps {
   isOpen: boolean;
@@ -56,20 +58,25 @@ export const DateDetailModal: React.FC<DateDetailModalProps> = ({
   onSelectEvent,
   onApplyRecommendation,
 }) => {
-  if (!isOpen || !dateStr) return null;
+  const [rmsVersion, setRmsVersion] = useState(0);
 
-  const dateObj = new Date(dateStr);
-  const formattedDateFr = dateObj.toLocaleDateString('fr-FR', {
-    weekday: 'long',
-    day: 'numeric',
-    month: 'long',
-    year: 'numeric',
-  });
+  useEffect(() => {
+    const onRmsUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ hotelId?: string }>).detail;
+      if (!detail?.hotelId || detail.hotelId === hotel.id) {
+        setRmsVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('flowtym:rms-data-updated', onRmsUpdate);
+    return () => window.removeEventListener('flowtym:rms-data-updated', onRmsUpdate);
+  }, [hotel.id]);
+
+  const safeDateStr = dateStr || new Date().toISOString().split('T')[0];
 
   // Événements actifs à cette date
   const dayEvents = useMemo(
-    () => events.filter((e) => e.startDate <= dateStr && e.endDate >= dateStr),
-    [events, dateStr]
+    () => (isOpen && dateStr ? events.filter((e) => e.startDate <= safeDateStr && e.endDate >= safeDateStr) : []),
+    [isOpen, dateStr, events, safeDateStr]
   );
   const totalPax = dayEvents.reduce((acc, e) => acc + (e.expectedAttendance || 0), 0);
   const maxScore =
@@ -77,21 +84,35 @@ export const DateDetailModal: React.FC<DateDetailModalProps> = ({
 
   // Données de veille tarifaire Lighthouse Compset
   const compset = useMemo(
-    () => getCompsetForDate(hotel.id, dateStr, hotel.baseADR, dayEvents.length, maxScore, totalPax),
-    [hotel.id, dateStr, hotel.baseADR, dayEvents.length, maxScore, totalPax]
+    () => getCompsetForDate(hotel.id, safeDateStr, hotel.baseADR, dayEvents.length, maxScore, totalPax),
+    [hotel.id, safeDateStr, hotel.baseADR, dayEvents.length, maxScore, totalPax, rmsVersion]
+  );
+
+  const centralSummary = useMemo(
+    () => getCentralizedCompetitiveSummaryForDate(hotel.id, safeDateStr),
+    [hotel.id, safeDateStr, rmsVersion]
   );
 
   // Données internes de stock et de pickup CRS D-EDGE
   const dedge = useMemo(
-    () => getDEdgeInventoryForDate(hotel.id, dateStr, hotel.roomCount, hotel.baseADR),
-    [hotel.id, dateStr, hotel.roomCount, hotel.baseADR]
+    () => getDEdgeInventoryForDate(hotel.id, safeDateStr, hotel.roomCount, hotel.baseADR),
+    [hotel.id, safeDateStr, hotel.roomCount, hotel.baseADR, rmsVersion]
   );
 
   // Moteur de justification épistémologique RM (5 Niveaux)
   const breakdown = useMemo(
-    () => generateRMEpistemologicalBreakdown(dateStr, hotel, dayEvents, compset, dedge),
-    [dateStr, hotel, dayEvents, compset, dedge]
+    () => generateRMEpistemologicalBreakdown(safeDateStr, hotel, dayEvents, compset, dedge),
+    [safeDateStr, hotel, dayEvents, compset, dedge]
   );
+
+  if (!isOpen || !dateStr) return null;
+
+  const formattedDateFr = formatIsoDateFr(dateStr, {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
 
   // Qualification standard de la demande
   const demandLevel: StandardDemandLevel = compset.demandLevel;
@@ -171,6 +192,14 @@ export const DateDetailModal: React.FC<DateDetailModalProps> = ({
               </span>
               <span className="text-xs text-slate-300">·</span>
               <span className="text-xs font-semibold text-slate-200 capitalize">{formattedDateFr}</span>
+              {centralSummary?.demandIndex !== null && centralSummary?.demandIndex !== undefined && (
+                <>
+                  <span className="text-xs text-slate-400">·</span>
+                  <span className="text-[11px] text-sky-300 font-semibold tabular-nums">
+                    Demande marché : {centralSummary.demandIndex}%
+                  </span>
+                </>
+              )}
               <span className="text-xs text-slate-400">·</span>
               <span className="text-[11px] text-emerald-400 font-medium flex items-center gap-1">
                 <ShieldCheck className="w-3.5 h-3.5" />
@@ -438,67 +467,174 @@ export const DateDetailModal: React.FC<DateDetailModalProps> = ({
           {/* TAB 2: VEILLE TARIFAIRE LIGHTHOUSE (COMPSET) */}
           {activeSubTab === 'market_compset' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100 uppercase tracking-wider">
-                    Relevé Concurrentiel Lighthouse Rate Insight (v3)
+                    {centralSummary?.hasRealData
+                      ? 'Relevé Concurrentiel Centralisé (Base Historisée)'
+                      : 'Relevé Concurrentiel Lighthouse Rate Insight'}
                   </h4>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    5 établissements comparables dans un rayon de 400m · Relevé direct OTA & Web
+                    {centralSummary?.hasRealData
+                      ? `${centralSummary.totalCompetitorsCount} concurrents · ${centralSummary.roomType} · ${centralSummary.ratePlan} · ${centralSummary.bookingConditions}`
+                      : `${compset.totalCompetitors} établissements comparables · Veille tarifaire`}
                   </p>
                 </div>
-                <span className="text-xs font-bold text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/40 px-2.5 py-1 rounded-lg border border-violet-200 dark:border-violet-800/70">
-                  Moyenne Compset : {compset.compsetAverage}€
-                </span>
+                <div className="flex items-center gap-2">
+                  {centralSummary?.hasRealData && centralSummary.sourceFileName && (
+                    <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 px-2 py-1 rounded-lg border border-emerald-200 dark:border-emerald-800/70">
+                      Source : {centralSummary.sourceFileName}
+                    </span>
+                  )}
+                  <span className="text-xs font-bold text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/40 px-2.5 py-1 rounded-lg border border-violet-200 dark:border-violet-800/70 tabular-nums">
+                    Médiane Compset :{' '}
+                    {centralSummary?.hasRealData
+                      ? centralSummary.medianEur !== null
+                        ? `${centralSummary.medianEur}€`
+                        : 'N/D'
+                      : `${compset.compsetMedian || compset.compsetAverage}€`}
+                  </span>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {compset.competitors.map((comp) => (
-                  <div
-                    key={comp.id}
-                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 space-y-2 shadow-2xs"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h5 className="text-xs font-bold text-slate-900 dark:text-slate-100">{comp.name}</h5>
-                        <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                          {comp.distanceMeters}m · {comp.stars}★ · {comp.roomCount} ch. · {comp.roomType}
-                        </p>
-                      </div>
+                {compset.competitors.map((comp) => {
+                  const enriched = centralSummary?.competitors.find(
+                    (c) => c.competitorName.toLowerCase() === comp.name.toLowerCase()
+                  );
+                  const ev1d = enriched?.evolutions['1d'];
+                  const ev3d = enriched?.evolutions['3d'];
+                  const ev7d = enriched?.evolutions['7d'];
 
-                      <div className="text-right shrink-0">
-                        {comp.isSoldOut ? (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70">
-                            COMPLET (Sold-out)
-                          </span>
-                        ) : (
-                          <div>
-                            <span className="text-sm font-bold text-slate-900 dark:text-slate-100">{comp.currentRate}€</span>
-                            <span
-                              className={`text-[10px] ml-1 font-semibold ${
-                                comp.deltaPercent >= 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500 dark:text-slate-400'
-                              }`}
-                            >
-                              {comp.deltaPercent >= 0 ? `+${comp.deltaPercent}%` : `${comp.deltaPercent}%`}
+                  const renderHorizonChip = (label: string, m?: RateEvolutionMetric) => {
+                    if (!m) return null;
+                    if (m.direction === 'indisponible') {
+                      const prevInfo = m.previousWasUnavailable
+                        ? `Préc. ${m.previousStatusLabel || 'Épuisé'}`
+                        : m.previousRateEur !== null
+                        ? `${m.previousRateEur}€ → Indisp.`
+                        : 'Indisp.';
+                      return (
+                        <span
+                          className="px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200/70 dark:border-rose-800/60"
+                          title={`${label} : ${prevInfo}`}
+                        >
+                          {label} : {prevInfo}
+                        </span>
+                      );
+                    }
+                    if (m.direction === 'donnee_manquante' || m.deltaEur === null) {
+                      const fallbackPrev =
+                        m.previousRateEur !== null && enriched
+                          ? `${m.previousRateEur}€ → ${enriched.statusLabel}`
+                          : 'N/D';
+                      return (
+                        <span
+                          className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
+                          title={`${label} : ${fallbackPrev}`}
+                        >
+                          {label} : {fallbackPrev}
+                        </span>
+                      );
+                    }
+                    const sign = m.deltaEur > 0 ? '+' : '';
+                    const pctStr = m.deltaPct !== null ? ` (${m.deltaPct > 0 ? '+' : ''}${m.deltaPct}%)` : '';
+                    const toneClass =
+                      m.direction === 'hausse'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/60'
+                        : m.direction === 'baisse'
+                        ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200/70 dark:border-rose-800/60'
+                        : 'bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200/70 dark:border-sky-800/60';
+                    return (
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-semibold ${toneClass}`}
+                        title={`${label} : ${m.previousRateEur ?? 'N/D'}€ → ${m.currentRateEur ?? 'N/D'}€${pctStr}`}
+                      >
+                        {label} : {m.deltaEur === 0 ? '0€ (stable)' : `${sign}${m.deltaEur}€${pctStr}`} ·{' '}
+                        {m.previousRateEur ?? '?'}→{m.currentRateEur ?? '?'}€
+                      </span>
+                    );
+                  };
+
+                  const primaryHeaderPct =
+                    ev1d && ev1d.deltaPct !== null && ev1d.direction !== 'donnee_manquante'
+                      ? ev1d.deltaPct
+                      : !enriched
+                      ? comp.deltaPercent
+                      : null;
+
+                  return (
+                    <div
+                      key={comp.id}
+                      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 space-y-2 shadow-2xs"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <h5 className="text-xs font-bold text-slate-900 dark:text-slate-100">{comp.name}</h5>
+                          <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                            {comp.distanceMeters}m · {comp.stars}★ · {enriched ? `${enriched.roomType} · ${enriched.ratePlan}` : comp.roomType}
+                          </p>
+                          {enriched && (
+                            <p className="text-[10px] text-slate-400 dark:text-slate-500">
+                              {enriched.bookingConditions}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          {comp.isSoldOut ? (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70">
+                              {enriched?.statusLabel || 'COMPLET (Sold-out)'}
                             </span>
-                          </div>
-                        )}
+                          ) : comp.currentRate > 0 ? (
+                            <div>
+                              <span className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                                {comp.currentRate}€
+                              </span>
+                              {primaryHeaderPct !== null && (
+                                <span
+                                  className={`text-[10px] ml-1 font-semibold tabular-nums ${
+                                    primaryHeaderPct > 0
+                                      ? 'text-emerald-600 dark:text-emerald-400'
+                                      : primaryHeaderPct < 0
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'text-slate-500 dark:text-slate-400'
+                                  }`}
+                                >
+                                  {primaryHeaderPct > 0 ? `+${primaryHeaderPct}%` : `${primaryHeaderPct}%`}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                              N/D
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {enriched && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px] tabular-nums">
+                          {renderHorizonChip('J-1', ev1d)}
+                          {renderHorizonChip('J-3', ev3d)}
+                          {renderHorizonChip('J-7', ev7d)}
+                        </div>
+                      )}
+
+                      <div className="pt-2 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
+                        <span className="truncate max-w-[60%]">Source : {comp.scrapedSource}</span>
+                        <span className="tabular-nums">Observé : {comp.lastObservedAt}</span>
                       </div>
                     </div>
-
-                    <div className="pt-2 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
-                      <span>Source : {comp.scrapedSource}</span>
-                      <span>Observé : {comp.lastObservedAt}</span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               {compset.soldOutCount >= 2 && (
                 <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
                   <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                   <div>
-                    <strong>Alerte de Compression :</strong> {compset.soldOutCount} hôtels concurrents sur 5 sont complets. La demande se reporte massivement sur les chambres encore ouvertes. Opportunité de relever le tarif sans risque d&apos;érosion du volume.
+                    <strong>Alerte de Compression :</strong> {compset.soldOutCount} hôtels concurrents sont complets. La demande se reporte massivement sur les chambres encore ouvertes. Opportunité de relever le tarif sans risque d&apos;érosion du volume.
                   </div>
                 </div>
               )}

@@ -4,12 +4,27 @@
  */
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { PanelLeftOpen, ChevronRight } from 'lucide-react';
+import { PanelLeftOpen, ChevronRight, Loader2 } from 'lucide-react';
 import { Navbar } from './components/layout/Navbar';
 import { Sidebar, NavTab, SidebarMode } from './components/layout/Sidebar';
 import { KPIHeader } from './components/kpi/KPIHeader';
+import { useAuth } from './contexts/AuthContext';
+import {
+  hydratePortfolioFromSupabase,
+  upsertSingleHotelToSupabase,
+  deleteHotelFromSupabase,
+  upsertSingleEventToSupabase,
+  upsertProposalToSupabase,
+  upsertSuggestionToSupabase,
+  fetchCompetitiveSnapshotsFromSupabase,
+  subscribeToSupabaseRealtime,
+} from './services/supabaseDataService';
+import { hydrateInventoryAvailabilityFromSupabase } from './services/inventoryAvailabilityService';
+import { hydrateRatePlanningState } from './services/ratePlanningSyncService';
+import { recalculateHotelRateIntelligence } from './services/rateIntelligenceService';
 
 const SIDEBAR_MODE_STORAGE_KEY = 'flowtym_sidebar_mode_v1';
+const HOTELS_STORAGE_KEY = 'flowtym_hotels_v1';
 
 const getInitialSidebarMode = (): SidebarMode => {
   try {
@@ -21,6 +36,37 @@ const getInitialSidebarMode = (): SidebarMode => {
     console.error('Failed to load sidebar mode', err);
   }
   return 'full';
+};
+
+const loadInitialHotels = (): Hotel[] => {
+  try {
+    const raw = localStorage.getItem(HOTELS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Hotel[];
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.map((h) => {
+          // Corrige automatiquement les anciennes coordonnées/adresses erronées d'hôtel Opéra en cache
+          if (h.id === 'hotel-opera' && (h.address?.includes('Saint-Augustin') || Math.abs(h.lat - 48.8718) < 0.0002)) {
+            const seed = INITIAL_HOTELS.find((s) => s.id === 'hotel-opera');
+            return seed ? { ...h, address: seed.address, lat: seed.lat, lng: seed.lng } : h;
+          }
+          return h;
+        });
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load cached hotels', err);
+  }
+  return INITIAL_HOTELS;
+};
+
+const computeUserInitials = (name?: string | null): string => {
+  if (!name) return 'RM';
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  }
+  return parts[0].slice(0, 2).toUpperCase();
 };
 import { CalendarControls } from './components/calendar/CalendarControls';
 import { CalendarView } from './components/calendar/CalendarView';
@@ -78,40 +124,21 @@ import {
 } from './utils/eventFilterUtils';
 import { getHotelRMSConfig } from './services/rmsSettingsService';
 
-interface UserSession {
-  name: string;
-  email: string;
-  role: string;
-}
-
 export default function App() {
-  // Authentication State
-  const [user, setUser] = useState<UserSession | null>(() => {
-    const saved = localStorage.getItem('flowtym_user');
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch {
-        return null;
-      }
-    }
-    // Default logged-in demo user for immediate testing if desired, but let's allow clean logout/login
-    return {
-      name: 'Wali Larabi',
-      email: 'wali.larabi@flowtym.com',
-      role: 'Head of Revenue Management',
-    };
-  });
+  // Authentication State via Supabase AuthContext
+  const { user, loading: authLoading, allowedHotelIds, signOut } = useAuth();
 
-  const handleLoginSuccess = (newUser: UserSession) => {
-    setUser(newUser);
-    localStorage.setItem('flowtym_user', JSON.stringify(newUser));
-    showToast(`Bienvenue, ${newUser.name}`);
-  };
+  // Google Maps Demo Key Quota Banner State (Case A)
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
 
-  const handleLogout = () => {
-    setUser(null);
-    localStorage.removeItem('flowtym_user');
+  useEffect(() => {
+    const onQuotaExceeded = () => setQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
+
+  const handleLogout = async () => {
+    await signOut();
     showToast('Vous avez été déconnecté avec succès');
   };
 
@@ -171,12 +198,69 @@ export default function App() {
   });
 
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
-  const [hotels, setHotels] = useState<Hotel[]>(INITIAL_HOTELS);
-  const [venues, setVenues] = useState(INITIAL_VENUES);
-  const [sources, setSources] = useState(INITIAL_SOURCES);
+  const [hotels, setHotels] = useState<Hotel[]>(loadInitialHotels);
+  const [venues] = useState(INITIAL_VENUES);
+  const [sources] = useState(INITIAL_SOURCES);
   const [suggestions, setSuggestions] = useState(INITIAL_SUGGESTIONS);
   const [events, setEvents] = useState<EventItem[]>(() => generateFullMockEvents());
   const [configVersion, setConfigVersion] = useState(0);
+
+  // Persistance locale des hôtels modifiés/géolocalisés
+  useEffect(() => {
+    try {
+      localStorage.setItem(HOTELS_STORAGE_KEY, JSON.stringify(hotels));
+    } catch (err) {
+      console.error('Failed to save hotels', err);
+    }
+  }, [hotels]);
+
+  // Hydratation du portefeuille depuis Supabase dès qu'un utilisateur est authentifié
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    hydratePortfolioFromSupabase().then((dataset) => {
+      if (!active || !dataset.available) return;
+      if (dataset.hotels.length > 0) {
+        setHotels((prev) => {
+          const byId = new Map<string, Hotel>(prev.map((h) => [h.id, h]));
+          for (const remote of dataset.hotels) {
+            byId.set(remote.id, remote);
+          }
+          return Array.from(byId.values());
+        });
+      }
+      if (dataset.events.length > 0) {
+        setEvents((prev) => {
+          const byId = new Map<string, EventItem>(prev.map((e) => [e.id, e]));
+          for (const remote of dataset.events) {
+            byId.set(remote.id, remote);
+          }
+          return Array.from(byId.values());
+        });
+      }
+      if (dataset.proposals.length > 0) {
+        setProposals((prev) => {
+          const byId = new Map(prev.map((p) => [p.id, p]));
+          for (const remote of dataset.proposals) {
+            byId.set(remote.id, remote);
+          }
+          return Array.from(byId.values());
+        });
+      }
+      if (dataset.suggestions.length > 0) {
+        setSuggestions((prev) => {
+          const byId = new Map(prev.map((s) => [s.id, s]));
+          for (const remote of dataset.suggestions) {
+            byId.set(remote.id, remote);
+          }
+          return Array.from(byId.values());
+        });
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
 
   // Proposals State (Score RM 30 à 59) — dates ancrées dynamiquement >= aujourd'hui
   const [proposals, setProposals] = useState<EventProposal[]>(() => {
@@ -286,15 +370,37 @@ export default function App() {
     showToast('Filtres réinitialisés à la date du jour');
   };
 
+  // Filtrage multi-hôtels selon les droits RBAC (user_hotel_access)
+  const visibleHotels = useMemo(() => {
+    if (Array.isArray(allowedHotelIds) && allowedHotelIds.length > 0) {
+      const allowed = new Set(allowedHotelIds);
+      const filtered = hotels.filter((h) => allowed.has(h.id));
+      return filtered.length > 0 ? filtered : hotels;
+    }
+    return hotels;
+  }, [hotels, allowedHotelIds]);
+
   // Current Hotel selection & persisted RMS configuration
   const currentHotel = useMemo(() => {
-    return hotels.find((h) => h.id === filterState.selectedHotelId) || hotels[0];
-  }, [hotels, filterState.selectedHotelId]);
+    return visibleHotels.find((h) => h.id === filterState.selectedHotelId) || visibleHotels[0];
+  }, [visibleHotels, filterState.selectedHotelId]);
+
+  useEffect(() => {
+    if (currentHotel && currentHotel.id !== filterState.selectedHotelId) {
+      setFilterState((prev) => ({ ...prev, selectedHotelId: currentHotel.id }));
+    }
+  }, [currentHotel, filterState.selectedHotelId]);
 
   const activeHotelConfig = useMemo(
     () => getHotelRMSConfig(currentHotel),
     [currentHotel, configVersion]
   );
+
+  // Hydratation de l'historique tarifaire concurrentiel centralisé depuis Supabase
+  useEffect(() => {
+    if (!user || !currentHotel?.id) return;
+    void fetchCompetitiveSnapshotsFromSupabase(currentHotel.id);
+  }, [user?.id, currentHotel?.id]);
 
   // School holidays converted into EventItem representations
   const schoolHolidayEvents = useMemo(() => {
@@ -331,6 +437,43 @@ export default function App() {
       return true;
     });
   }, [allEventsWithHolidays, currentHotel, activeHotelConfig.eventWatch]);
+
+  // Hydratation des disponibilités manuelles + Planning Tarifaire / suggestions validées + snapshots + Realtime
+  useEffect(() => {
+    if (!user || !currentHotel?.id) return;
+    let active = true;
+
+    Promise.all([
+      fetchCompetitiveSnapshotsFromSupabase(currentHotel.id),
+      hydrateInventoryAvailabilityFromSupabase(currentHotel.id),
+      hydrateRatePlanningState(currentHotel),
+    ]).then(() => {
+      if (!active) return;
+      recalculateHotelRateIntelligence(currentHotel, geoFilteredEvents);
+    });
+
+    const unsubscribe = subscribeToSupabaseRealtime(currentHotel.id, {
+      onInventoryChanged: () => {
+        void hydrateInventoryAvailabilityFromSupabase(currentHotel.id).then(() => {
+          if (active) {
+            recalculateHotelRateIntelligence(currentHotel, geoFilteredEvents);
+          }
+        });
+      },
+      onRateCellsChanged: () => {
+        void hydrateRatePlanningState(currentHotel).then(() => {
+          if (active) {
+            recalculateHotelRateIntelligence(currentHotel, geoFilteredEvents);
+          }
+        });
+      },
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [user?.id, currentHotel?.id]);
 
   // Filtered & Chronologically Sorted Events Calculation (Centralized via filterEventsByDate)
   const filteredEvents = useMemo(() => {
@@ -389,30 +532,60 @@ export default function App() {
 
   // Event interaction handlers
   const handleToggleFavorite = (eventId: string) => {
+    let updatedEvent: EventItem | undefined;
     setEvents((prev) =>
-      prev.map((e) => (e.id === eventId ? { ...e, isFavorite: !e.isFavorite } : e))
+      prev.map((e) => {
+        if (e.id === eventId) {
+          updatedEvent = { ...e, isFavorite: !e.isFavorite };
+          return updatedEvent;
+        }
+        return e;
+      })
     );
     if (selectedEvent && selectedEvent.id === eventId) {
       setSelectedEvent((prev) => (prev ? { ...prev, isFavorite: !prev.isFavorite } : null));
     }
+    if (updatedEvent) {
+      void upsertSingleEventToSupabase(updatedEvent);
+    }
   };
 
   const handleToggleWatchlist = (eventId: string) => {
+    let updatedEvent: EventItem | undefined;
     setEvents((prev) =>
-      prev.map((e) => (e.id === eventId ? { ...e, isWatchlist: !e.isWatchlist } : e))
+      prev.map((e) => {
+        if (e.id === eventId) {
+          updatedEvent = { ...e, isWatchlist: !e.isWatchlist };
+          return updatedEvent;
+        }
+        return e;
+      })
     );
     if (selectedEvent && selectedEvent.id === eventId) {
       setSelectedEvent((prev) => (prev ? { ...prev, isWatchlist: !prev.isWatchlist } : null));
+    }
+    if (updatedEvent) {
+      void upsertSingleEventToSupabase(updatedEvent);
     }
     showToast('Statut de surveillance RM mis à jour');
   };
 
   const handleToggleYieldActive = (eventId: string) => {
+    let updatedEvent: EventItem | undefined;
     setEvents((prev) =>
-      prev.map((e) => (e.id === eventId ? { ...e, isYieldActive: !e.isYieldActive } : e))
+      prev.map((e) => {
+        if (e.id === eventId) {
+          updatedEvent = { ...e, isYieldActive: !e.isYieldActive };
+          return updatedEvent;
+        }
+        return e;
+      })
     );
     if (selectedEvent && selectedEvent.id === eventId) {
       setSelectedEvent((prev) => (prev ? { ...prev, isYieldActive: !prev.isYieldActive } : null));
+    }
+    if (updatedEvent) {
+      void upsertSingleEventToSupabase(updatedEvent);
     }
     showToast('Politique Yield & Stop-Sell mise à jour pour cet événement');
   };
@@ -420,6 +593,7 @@ export default function App() {
   // Add event handler
   const handleAddEvent = (newEvent: EventItem) => {
     setEvents((prev) => [newEvent, ...prev]);
+    void upsertSingleEventToSupabase(newEvent);
     showToast(`Événement "${newEvent.title}" ajouté avec succès`);
   };
 
@@ -431,6 +605,9 @@ export default function App() {
   // Excel / CSV Import handler
   const handleImportEvents = (imported: EventItem[]) => {
     setEvents((prev) => [...imported, ...prev]);
+    imported.forEach((ev) => {
+      void upsertSingleEventToSupabase(ev);
+    });
     showToast(`${imported.length} événements importés dans le référentiel`);
   };
 
@@ -501,10 +678,12 @@ export default function App() {
     // Score >= 60 auto-integrated
     if (newHighImpact.length > 0) {
       setEvents((prev) => [...newHighImpact, ...prev]);
+      newHighImpact.forEach((ev) => void upsertSingleEventToSupabase(ev));
     }
     // Score 30-59 added to proposals
     if (newProps.length > 0) {
       setProposals((prev) => [...newProps, ...prev]);
+      newProps.forEach((p) => void upsertProposalToSupabase(p));
     }
     showToast(`Actualisation terminée : ${stats.newCount} nouveaux événements détectés`);
   };
@@ -515,9 +694,11 @@ export default function App() {
     if (!p) return;
 
     // 1. Mark as accepted in proposals list
+    const acceptedProp: EventProposal = { ...p, status: 'accepted' };
     setProposals((prev) =>
-      prev.map((x) => (x.id === propId ? { ...x, status: 'accepted' } : x))
+      prev.map((x) => (x.id === propId ? acceptedProp : x))
     );
+    void upsertProposalToSupabase(acceptedProp);
 
     // 2. Integrate into events calendar immediately
     const newEvent: EventItem = {
@@ -556,36 +737,44 @@ export default function App() {
     };
 
     setEvents((prev) => [newEvent, ...prev]);
+    void upsertSingleEventToSupabase(newEvent);
     showToast(`L'événement "${p.title}" a été validé et intégré au calendrier.`);
   };
 
   const handleRefuseProposal = (propId: string) => {
+    const target = proposals.find((x) => x.id === propId);
     setProposals((prev) =>
       prev.map((x) => (x.id === propId ? { ...x, status: 'refused' } : x))
     );
+    if (target) void upsertProposalToSupabase({ ...target, status: 'refused' });
     showToast('Événement refusé (conservé avec mention barrée)');
   };
 
   const handleRestoreProposal = (propId: string) => {
+    const target = proposals.find((x) => x.id === propId);
     setProposals((prev) =>
       prev.map((x) => (x.id === propId ? { ...x, status: 'pending' } : x))
     );
+    if (target) void upsertProposalToSupabase({ ...target, status: 'pending' });
     showToast('Proposition rétablie en attente');
   };
 
   // Hotel management
   const handleAddHotel = (newHotel: Hotel) => {
     setHotels((prev) => [...prev, newHotel]);
+    void upsertSingleHotelToSupabase(newHotel);
     showToast(`Hôtel "${newHotel.name}" ajouté au portefeuille`);
   };
 
   const handleUpdateHotel = (updatedHotel: Hotel) => {
     setHotels((prev) => prev.map((h) => (h.id === updatedHotel.id ? updatedHotel : h)));
+    void upsertSingleHotelToSupabase(updatedHotel);
   };
 
   const handleDeleteHotel = (hotelId: string) => {
     const remaining = hotels.filter((h) => h.id !== hotelId);
     setHotels(remaining);
+    void deleteHotelFromSupabase(hotelId);
     if (filterState.selectedHotelId === hotelId) {
       setFilterState((prev) => ({
         ...prev,
@@ -604,16 +793,53 @@ export default function App() {
     [allEventsWithHolidays]
   );
 
+  const quotaBanner = quotaExceeded ? (
+    <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+      <span>
+        Google Maps Platform quota reached. If you are the app owner, visit{' '}
+        <a
+          href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline font-semibold text-amber-950 hover:text-amber-800"
+        >
+          maps developer site
+        </a>{' '}
+        for instructions to update your account.
+      </span>
+    </div>
+  ) : null;
+
+  // Loading session verification
+  if (authLoading) {
+    return (
+      <div className="min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#141824]">
+        {quotaBanner}
+        <div className="flex-1 flex flex-col items-center justify-center gap-3 text-slate-600 dark:text-slate-300">
+          <Loader2 className="w-7 h-7 animate-spin text-violet-600" />
+          <p className="text-sm font-semibold">Vérification de votre session Supabase…</p>
+        </div>
+      </div>
+    );
+  }
+
   // If user is not authenticated, render Login Page!
   if (!user) {
-    return <LoginPage onLoginSuccess={handleLoginSuccess} />;
+    return (
+      <div className="min-h-screen flex flex-col">
+        {quotaBanner}
+        <LoginPage />
+      </div>
+    );
   }
 
   return (
     <div className="min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#141824] text-slate-900 dark:text-slate-100 antialiased font-sans">
+      {quotaBanner}
+
       {/* Top Navbar */}
       <Navbar
-        hotels={hotels}
+        hotels={visibleHotels}
         selectedHotelId={filterState.selectedHotelId}
         onSelectHotel={(id) => handleFilterChange({ selectedHotelId: id, city: 'all' })}
         pendingSuggestionsCount={pendingSuggestionsCount}
@@ -637,19 +863,6 @@ export default function App() {
         onOpenFavorites={() => setIsFavoritesModalOpen(true)}
       />
 
-      {/* Sub-header Banner Session Demo */}
-      <div className="bg-violet-50/70 dark:bg-violet-950/35 border-b border-violet-100/90 dark:border-violet-900/50 px-4 sm:px-6 py-2 text-[11px] text-violet-900 dark:text-violet-200 flex flex-wrap items-center justify-between gap-2 z-20">
-        <div>
-          <strong>Accès ouvert — authentification désactivée.</strong> L&apos;interface est accessible sans connexion pour le moment (AUTH_MODE=open). Session de travail : {user?.name || 'Nabil Amrani'} · {user?.email || 'revenue@flowtym.fr'}.
-        </div>
-        <button
-          onClick={handleLogout}
-          className="text-violet-700 dark:text-violet-300 hover:text-violet-900 dark:hover:text-violet-100 font-bold underline cursor-pointer"
-        >
-          Ouvrir l&apos;écran de connexion
-        </button>
-      </div>
-
       {/* Main Container: Fixed Sidebar + Content */}
       <div className="flex-1 flex relative">
         {/* Sidebar Navigation (Slim Icon-Rail) */}
@@ -663,8 +876,8 @@ export default function App() {
           isMobileOpen={isMobileMenuOpen}
           onCloseMobile={() => setIsMobileMenuOpen(false)}
           onLogout={handleLogout}
-          userInitials="NA"
-          userName={user?.name || 'Nabil Amrani'}
+          userInitials={computeUserInitials(user.name)}
+          userName={user.name}
         />
 
         {/* Dynamic Content Viewport */}
@@ -708,7 +921,7 @@ export default function App() {
               {calendarSubTab === 'explorer' && (
                 <ExplorerView
                   events={filteredEvents}
-                  hotels={hotels}
+                  hotels={visibleHotels}
                   selectedHotelId={filterState.selectedHotelId}
                   onSelectEvent={setSelectedEvent}
                   filterState={filterState}
@@ -722,7 +935,7 @@ export default function App() {
               {calendarSubTab === 'heatmap' && (
                 <MarketCalendarView
                   events={geoFilteredEvents}
-                  hotels={hotels}
+                  hotels={visibleHotels}
                   selectedHotelId={filterState.selectedHotelId}
                   onSelectHotel={(id) => setFilterState((prev) => ({ ...prev, selectedHotelId: id, city: 'all' }))}
                   onSelectEvent={setSelectedEvent}
@@ -817,7 +1030,7 @@ export default function App() {
           {activeTab === 'market' && (
             <MarketCalendarView
               events={geoFilteredEvents}
-              hotels={hotels}
+              hotels={visibleHotels}
               selectedHotelId={filterState.selectedHotelId}
               onSelectHotel={(id) => setFilterState((prev) => ({ ...prev, selectedHotelId: id, city: 'all' }))}
               onSelectEvent={setSelectedEvent}
@@ -830,18 +1043,22 @@ export default function App() {
             <FlowboardView
               events={geoFilteredEvents}
               suggestions={suggestions}
-              hotels={hotels}
+              hotels={visibleHotels}
               selectedHotelId={filterState.selectedHotelId}
               onSelectEvent={setSelectedEvent}
               onApproveSuggestion={(id) => {
                 const s = suggestions.find((x) => x.id === id);
                 if (s) {
+                  const approved = { ...s, status: 'approved' as const };
                   setSuggestions((prev) => prev.filter((x) => x.id !== id));
+                  void upsertSuggestionToSupabase(approved);
                   showToast(`Suggestion "${s.eventTitle}" validée`);
                 }
               }}
               onDismissSuggestion={(id) => {
+                const s = suggestions.find((x) => x.id === id);
                 setSuggestions((prev) => prev.filter((x) => x.id !== id));
+                if (s) void upsertSuggestionToSupabase({ ...s, status: 'dismissed' as const });
                 showToast('Suggestion ignorée');
               }}
               onGoToExplorer={() => {
@@ -861,7 +1078,7 @@ export default function App() {
           {activeTab === 'explorer' && (
             <ExplorerView
               events={filteredEvents}
-              hotels={hotels}
+              hotels={visibleHotels}
               selectedHotelId={filterState.selectedHotelId}
               onSelectEvent={setSelectedEvent}
               filterState={filterState}
@@ -898,7 +1115,7 @@ export default function App() {
           {activeTab === 'intelligence' && (
             <EventIntelligenceView
               events={geoFilteredEvents}
-              hotels={hotels}
+              hotels={visibleHotels}
               selectedHotelId={filterState.selectedHotelId}
               onSelectEvent={setSelectedEvent}
               defaultTab="recurrences"
@@ -920,10 +1137,11 @@ export default function App() {
           {/* TAB 5: VEILLE GÉOGRAPHIQUE (Périmètres 10/30 km, Découverte & Catégories) */}
           {activeTab === 'geo' && (
             <GeoIntelligenceView
-              hotels={hotels}
+              hotels={visibleHotels}
               selectedHotelId={filterState.selectedHotelId}
               events={geoFilteredEvents}
               onSelectHotel={(id) => setFilterState((prev) => ({ ...prev, selectedHotelId: id, city: 'all' }))}
+              onUpdateHotel={handleUpdateHotel}
               onSelectEvent={setSelectedEvent}
               onShowToast={showToast}
             />
@@ -966,6 +1184,7 @@ export default function App() {
           {activeTab === 'reports' && (
             <ReportsAndAutomationsHub
               hotel={currentHotel}
+              events={geoFilteredEvents}
               onShowToast={showToast}
               onNavigateToDecisionCenter={() => setActiveTab('opportunities')}
             />
@@ -974,7 +1193,7 @@ export default function App() {
           {/* TAB 7: PARAMÈTRES (Centre de Commande Flowtym RMS) */}
           {activeTab === 'settings' && (
             <SettingsView
-              hotels={hotels}
+              hotels={visibleHotels}
               events={allEventsWithHolidays}
               onAddHotel={handleAddHotel}
               onUpdateHotel={handleUpdateHotel}
@@ -992,7 +1211,7 @@ export default function App() {
       <EventDetailModal
         event={selectedEvent}
         onClose={() => setSelectedEvent(null)}
-        hotels={hotels}
+        hotels={visibleHotels}
         selectedHotelId={filterState.selectedHotelId}
         onToggleFavorite={handleToggleFavorite}
         onToggleWatchlist={handleToggleWatchlist}
@@ -1005,7 +1224,7 @@ export default function App() {
         onClose={() => setIsAddModalOpen(false)}
         onAddEvent={handleAddEvent}
         venues={venues}
-        hotels={hotels}
+        hotels={visibleHotels}
         defaultDate={addEventDefaultDate}
       />
 
@@ -1040,7 +1259,7 @@ export default function App() {
         isOpen={isFavoritesModalOpen}
         onClose={() => setIsFavoritesModalOpen(false)}
         favoriteEvents={favoriteEvents}
-        hotels={hotels}
+        hotels={visibleHotels}
         selectedHotelId={filterState.selectedHotelId}
         onSelectEvent={setSelectedEvent}
         onToggleFavorite={handleToggleFavorite}

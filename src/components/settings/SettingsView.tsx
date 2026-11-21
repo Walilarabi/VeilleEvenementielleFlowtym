@@ -49,6 +49,8 @@ import {
   Moon,
   Monitor,
   Palette,
+  Compass,
+  Loader2,
 } from 'lucide-react';
 import {
   Hotel,
@@ -58,6 +60,11 @@ import {
   ConflictPriorityStrategy,
   HotelConnectivityConfig,
 } from '../../types';
+import {
+  geocodeHotelAddress,
+  reverseGeocodeCoordinates,
+  validateCoordinates,
+} from '../../services/googleGeocodingService';
 import { useTheme, ThemeMode } from '../../contexts/ThemeContext';
 import { GeoIntelligenceView } from '../geo/GeoIntelligenceView';
 import { UniversalConnectorCenter } from '../connectivity/UniversalConnectorCenter';
@@ -217,10 +224,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [newHotelGroup, setNewHotelGroup] = useState('Flowtym Hospitality Group');
   const [newHotelCity, setNewHotelCity] = useState('Paris');
   const [newHotelAddress, setNewHotelAddress] = useState('');
+  const [newHotelLat, setNewHotelLat] = useState<number>(CITY_GEO_PRESETS.Paris.lat);
+  const [newHotelLng, setNewHotelLng] = useState<number>(CITY_GEO_PRESETS.Paris.lng);
   const [newHotelRooms, setNewHotelRooms] = useState(50);
   const [newHotelStars, setNewHotelStars] = useState(4);
   const [newHotelSegment, setNewHotelSegment] = useState<'Luxe' | 'Boutique' | 'Affaires' | 'Économique' | 'Resort'>('Affaires');
   const [newHotelADR, setNewHotelADR] = useState(220);
+  const [isGeocodingDraft, setIsGeocodingDraft] = useState(false);
+  const [isGeocodingNew, setIsGeocodingNew] = useState(false);
+  const [geoFeedbackDraft, setGeoFeedbackDraft] = useState<string | null>(null);
+  const [geoFeedbackNew, setGeoFeedbackNew] = useState<string | null>(null);
 
   // Ajout concurrent dans CompSet (Catégorie C)
   const [isAddingComp, setIsAddingComp] = useState(false);
@@ -302,11 +315,87 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onConfigUpdated?.();
   };
 
+  const handleGeocodeDraftHotel = async () => {
+    if (!hotelDraft.address?.trim() && !hotelDraft.city?.trim()) {
+      onShowToast?.('Renseignez une adresse ou une ville avant de géocoder.');
+      return;
+    }
+    setIsGeocodingDraft(true);
+    setGeoFeedbackDraft(null);
+    try {
+      const res = await geocodeHotelAddress(hotelDraft.address || hotelDraft.city, hotelDraft.city, hotelDraft.country || 'France');
+      setHotelDraft((prev) => ({
+        ...prev,
+        address: res.formattedAddress || prev.address,
+        city: res.city || prev.city,
+        country: res.country || prev.country,
+        lat: res.lat,
+        lng: res.lng,
+      }));
+      setGeoFeedbackDraft(`✓ Coordonnées calculées (${res.lat.toFixed(5)}, ${res.lng.toFixed(5)}) via ${res.provider === 'google_maps_geocoder' ? 'Google Maps' : 'Nominatim'}`);
+    } catch (err: any) {
+      setGeoFeedbackDraft(err?.message || 'Géocodage impossible pour cette adresse.');
+    } finally {
+      setIsGeocodingDraft(false);
+    }
+  };
+
+  const handleReverseGeocodeDraftHotel = async () => {
+    const check = validateCoordinates(Number(hotelDraft.lat), Number(hotelDraft.lng));
+    if (!check.valid) {
+      setGeoFeedbackDraft(check.reason || 'Coordonnées GPS invalides.');
+      return;
+    }
+    setIsGeocodingDraft(true);
+    setGeoFeedbackDraft(null);
+    try {
+      const res = await reverseGeocodeCoordinates(Number(hotelDraft.lat), Number(hotelDraft.lng));
+      if (res) {
+        setHotelDraft((prev) => ({
+          ...prev,
+          address: res.formattedAddress,
+          city: res.city || prev.city,
+          country: res.country || prev.country,
+        }));
+        setGeoFeedbackDraft(`✓ Adresse résolue : ${res.formattedAddress}`);
+      } else {
+        setGeoFeedbackDraft('Aucune adresse exacte trouvée pour ces coordonnées.');
+      }
+    } finally {
+      setIsGeocodingDraft(false);
+    }
+  };
+
+  const handleGeocodeNewHotel = async () => {
+    if (!newHotelAddress.trim() && !newHotelCity.trim()) return;
+    setIsGeocodingNew(true);
+    setGeoFeedbackNew(null);
+    try {
+      const res = await geocodeHotelAddress(newHotelAddress || newHotelCity, newHotelCity, 'France');
+      setNewHotelLat(res.lat);
+      setNewHotelLng(res.lng);
+      setNewHotelAddress(res.formattedAddress);
+      if (res.city) setNewHotelCity(res.city);
+      setGeoFeedbackNew(`✓ GPS : ${res.lat.toFixed(5)}, ${res.lng.toFixed(5)}`);
+    } catch (err: any) {
+      setGeoFeedbackNew(err?.message || 'Adresse introuvable.');
+    } finally {
+      setIsGeocodingNew(false);
+    }
+  };
+
   // Sauvegarde Catégorie A : Hôtel & typologies
   const handleSaveHotelProfile = () => {
+    const coordCheck = validateCoordinates(Number(hotelDraft.lat), Number(hotelDraft.lng));
+    if (!coordCheck.valid) {
+      onShowToast?.(coordCheck.reason || 'Coordonnées GPS invalides.');
+      return;
+    }
     const updatedRoomsTotal = hotelConfig.roomTypologies.reduce((s, t) => s + (Number(t.totalRooms) || 0), 0);
     const syncedHotel: Hotel = {
       ...hotelDraft,
+      lat: Number(Number(hotelDraft.lat).toFixed(6)),
+      lng: Number(Number(hotelDraft.lng).toFixed(6)),
       roomCount: updatedRoomsTotal > 0 ? updatedRoomsTotal : hotelDraft.roomCount,
     };
     setHotelDraft(syncedHotel);
@@ -317,27 +406,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       'Wali Larabi',
       'A_HOTEL',
       `Mise à jour fiche hôtel : ${syncedHotel.name}`,
-      `${syncedHotel.city} • ${syncedHotel.roomCount} ch. • ADR base ${syncedHotel.baseADR}€`
+      `${syncedHotel.city} (${syncedHotel.lat.toFixed(4)}, ${syncedHotel.lng.toFixed(4)}) • ${syncedHotel.roomCount} ch. • ADR base ${syncedHotel.baseADR}€`
     );
     recalculateHotelRateIntelligence(syncedHotel);
     setOpLogs(getSystemOperationLogs());
     onConfigUpdated?.();
-    onShowToast?.(`Configuration de "${syncedHotel.name}" enregistrée et synchronisée.`);
+    onShowToast?.(`Configuration & géolocalisation de "${syncedHotel.name}" enregistrées.`);
   };
 
-  const handleCreateHotel = (e: React.FormEvent) => {
+  const handleCreateHotel = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newHotelName.trim()) return;
-    const coords = CITY_GEO_PRESETS[newHotelCity] || CITY_GEO_PRESETS.Paris;
+    let lat = Number(newHotelLat);
+    let lng = Number(newHotelLng);
+    let resolvedAddress = newHotelAddress.trim();
+
+    const preset = CITY_GEO_PRESETS[newHotelCity] || CITY_GEO_PRESETS.Paris;
+    // Si l'utilisateur a saisi une adresse précise mais n'a pas encore cliqué sur Géocoder, on géocode automatiquement
+    if (resolvedAddress && Math.abs(lat - preset.lat) < 0.0001 && Math.abs(lng - preset.lng) < 0.0001) {
+      try {
+        const res = await geocodeHotelAddress(resolvedAddress, newHotelCity, 'France');
+        lat = res.lat;
+        lng = res.lng;
+        resolvedAddress = res.formattedAddress || resolvedAddress;
+      } catch {
+        // fallback aux coordonnées saisies / preset ville
+      }
+    }
+    const coordCheck = validateCoordinates(lat, lng);
+    if (!coordCheck.valid) {
+      lat = preset.lat;
+      lng = preset.lng;
+    }
+
     const created: Hotel = {
       id: `hotel-${Date.now()}`,
       name: newHotelName.trim(),
       group: newHotelGroup.trim() || 'Flowtym Hospitality Group',
       city: newHotelCity,
       country: 'France',
-      address: newHotelAddress.trim() || `${newHotelCity} Centre`,
-      lat: coords.lat,
-      lng: coords.lng,
+      address: resolvedAddress || `${newHotelCity} Centre`,
+      lat: Number(lat.toFixed(6)),
+      lng: Number(lng.toFixed(6)),
       stars: newHotelStars,
       roomCount: newHotelRooms,
       segment: newHotelSegment,
@@ -352,13 +462,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       hotelId: created.id,
       category: 'A_HOTEL',
       action: `Création établissement : ${created.name}`,
-      details: `${created.city} • ${created.roomCount} chambres • ${created.stars}★`,
+      details: `${created.city} (${created.lat.toFixed(4)}, ${created.lng.toFixed(4)}) • ${created.roomCount} ch. • ${created.stars}★`,
       status: 'success',
     });
     setOpLogs(getSystemOperationLogs());
     setIsAddingHotel(false);
     setNewHotelName('');
     setNewHotelAddress('');
+    setGeoFeedbackNew(null);
     onConfigUpdated?.();
   };
 
@@ -951,7 +1062,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Ville</label>
                       <select
                         value={newHotelCity}
-                        onChange={(e) => setNewHotelCity(e.target.value)}
+                        onChange={(e) => {
+                          const city = e.target.value;
+                          setNewHotelCity(city);
+                          const p = CITY_GEO_PRESETS[city];
+                          if (p) {
+                            setNewHotelLat(p.lat);
+                            setNewHotelLng(p.lng);
+                          }
+                        }}
                         className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-xs"
                       >
                         {Object.keys(CITY_GEO_PRESETS).map((city) => (
@@ -968,6 +1087,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         value={newHotelRooms}
                         onChange={(e) => setNewHotelRooms(Number(e.target.value))}
                         className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-xs tabular-nums"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Adresse postale complète (pour géocodage Google Maps)</label>
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="text"
+                          value={newHotelAddress}
+                          onChange={(e) => setNewHotelAddress(e.target.value)}
+                          placeholder="Ex : 9 Rue de Castellane, 75008 Paris"
+                          className="flex-1 min-w-[220px] px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleGeocodeNewHotel}
+                          disabled={isGeocodingNew}
+                          className="px-3 py-2 rounded-lg border border-violet-300 dark:border-violet-700 bg-white dark:bg-slate-900 hover:bg-violet-50 dark:hover:bg-violet-950/40 text-violet-700 dark:text-violet-300 font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                        >
+                          {isGeocodingNew ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Compass className="w-3.5 h-3.5" />}
+                          <span>Géocoder l’adresse</span>
+                        </button>
+                      </div>
+                      {geoFeedbackNew && (
+                        <p className="mt-1 text-[11px] text-violet-700 dark:text-violet-300 font-medium">{geoFeedbackNew}</p>
+                      )}
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Latitude GPS (WGS84)</label>
+                      <input
+                        type="number"
+                        step="0.000001"
+                        value={newHotelLat}
+                        onChange={(e) => setNewHotelLat(Number(e.target.value))}
+                        className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-xs font-mono tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Longitude GPS (WGS84)</label>
+                      <input
+                        type="number"
+                        step="0.000001"
+                        value={newHotelLng}
+                        onChange={(e) => setNewHotelLng(Number(e.target.value))}
+                        className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-xs font-mono tabular-nums"
                       />
                     </div>
                     <div>
@@ -1070,12 +1233,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Adresse</label>
-                  <input
-                    type="text"
-                    value={hotelDraft.address}
-                    onChange={(e) => setHotelDraft({ ...hotelDraft, address: e.target.value })}
-                    className="w-full px-3 py-2 border border-slate-200 dark:border-slate-800 rounded-xl text-slate-800 dark:text-slate-200"
-                  />
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={hotelDraft.address}
+                      onChange={(e) => setHotelDraft({ ...hotelDraft, address: e.target.value })}
+                      className="flex-1 px-3 py-2 border border-slate-200 dark:border-slate-800 rounded-xl text-slate-800 dark:text-slate-200"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleGeocodeDraftHotel}
+                      disabled={isGeocodingDraft}
+                      title="Calculer Latitude/Longitude exactes depuis l'adresse"
+                      className="px-3 py-2 rounded-xl border border-violet-200 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/40 hover:bg-violet-100 dark:hover:bg-violet-900/60 text-violet-700 dark:text-violet-300 font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-60"
+                    >
+                      {isGeocodingDraft ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Compass className="w-3.5 h-3.5" />}
+                      <span>Géocoder</span>
+                    </button>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Segment</label>
@@ -1093,24 +1268,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Latitude GPS</label>
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Latitude GPS (WGS84)</label>
                   <input
                     type="number"
-                    step="0.0001"
+                    step="0.000001"
                     value={hotelDraft.lat}
                     onChange={(e) => setHotelDraft({ ...hotelDraft, lat: Number(e.target.value) })}
                     className="w-full px-3 py-2 border border-slate-200 dark:border-slate-800 rounded-xl tabular-nums font-mono text-slate-800 dark:text-slate-200"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Longitude GPS</label>
-                  <input
-                    type="number"
-                    step="0.0001"
-                    value={hotelDraft.lng}
-                    onChange={(e) => setHotelDraft({ ...hotelDraft, lng: Number(e.target.value) })}
-                    className="w-full px-3 py-2 border border-slate-200 dark:border-slate-800 rounded-xl tabular-nums font-mono text-slate-800 dark:text-slate-200"
-                  />
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Longitude GPS (WGS84)</label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="number"
+                      step="0.000001"
+                      value={hotelDraft.lng}
+                      onChange={(e) => setHotelDraft({ ...hotelDraft, lng: Number(e.target.value) })}
+                      className="flex-1 min-w-0 px-3 py-2 border border-slate-200 dark:border-slate-800 rounded-xl tabular-nums font-mono text-slate-800 dark:text-slate-200"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleReverseGeocodeDraftHotel}
+                      disabled={isGeocodingDraft}
+                      title="Retrouver l'adresse exacte depuis Latitude/Longitude"
+                      className="px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer shrink-0"
+                    >
+                      <MapPin className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Capacité totale (ch.)</label>
@@ -1133,6 +1319,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   />
                 </div>
               </div>
+
+              {geoFeedbackDraft && (
+                <div className="px-3.5 py-2 rounded-xl bg-violet-50/80 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800/70 text-[11px] font-medium text-violet-900 dark:text-violet-200">
+                  {geoFeedbackDraft}
+                </div>
+              )}
 
               {/* Table Typologies de chambres */}
               <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80">

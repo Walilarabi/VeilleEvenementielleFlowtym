@@ -64,13 +64,25 @@ import {
   LighthouseExtractionDataset,
   MarketDemandThresholds,
   DEFAULT_DEMAND_THRESHOLDS,
-  createDefaultLighthouseDataset,
   exportLighthouseWorkbookToXLSX,
   parseLighthouseExcelFile,
   getDemandColor,
   getDemandLevelFromIndex,
   LighthouseAIRecoveryAlert,
+  resolveActiveLighthouseDatasets,
+  saveImportedLighthouseDataset,
+  clearImportedLighthouseDatasets,
 } from '../../services/lighthouseAnalysisEngine';
+import { recalculateHotelRateIntelligence } from '../../services/rateIntelligenceService';
+import { upsertLighthouseBatchToSupabase } from '../../services/supabaseDataService';
+import {
+  getAllCentralizedCompetitiveSummaries,
+  getCompetitiveBatches,
+  CentralizedDayMarketSummary,
+  EvolutionHorizon,
+  RateEvolutionMetric,
+} from '../../services/competitiveRateRepository';
+import { refreshPlanningRecommendationsFromRM } from '../../services/ratePlanningSyncService';
 import { Hotel } from '../../types';
 import { useTheme } from '../../contexts/ThemeContext';
 import { getTodayIsoDate } from '../../utils/eventFilterUtils';
@@ -99,40 +111,92 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
   onApplyRecommendationToRMS,
 }) => {
   const { chartTokens, isDark } = useTheme();
-  // Extraction Dataset State (synchronized dynamically with selected hotel & up to 10 competitors)
-  const [dataset, setDataset] = useState<LighthouseExtractionDataset>(() => createDefaultLighthouseDataset(hotel));
-  const [extractionsHistory, setExtractionsHistory] = useState<LighthouseExtractionDataset[]>(() => [dataset]);
-  const [selectedExtractionId, setSelectedExtractionId] = useState<string>(dataset.metadata.id);
+  const targetHotelId = hotel?.id || 'hotel-opera';
+  const todayStr = useMemo(() => getTodayIsoDate(), []);
 
-  useEffect(() => {
-    setDataset((prev) => {
-      if (prev.metadata.isCustomUpload) return prev;
-      const refreshed = createDefaultLighthouseDataset(hotel);
-      setExtractionsHistory((hist) => [refreshed, ...hist.filter((x) => x.metadata.isCustomUpload)]);
-      setSelectedExtractionId(refreshed.metadata.id);
-      return refreshed;
-    });
-  }, [hotel, configVersion]);
+  // Extraction Dataset State (100 % données réelles : import local ou base centralisée/Supabase, zéro démo)
+  const initialResolved = useMemo(
+    () => resolveActiveLighthouseDatasets(hotel, DEFAULT_DEMAND_THRESHOLDS),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [targetHotelId]
+  );
+  const [extractionsHistory, setExtractionsHistory] = useState<LighthouseExtractionDataset[]>(
+    () => initialResolved.history
+  );
+  const [dataset, setDataset] = useState<LighthouseExtractionDataset | null>(() => initialResolved.active);
+  const [selectedExtractionId, setSelectedExtractionId] = useState<string>(
+    () => initialResolved.active?.metadata.id || ''
+  );
 
   // Flowtym Configurable Demand Thresholds
   const [thresholds, setThresholds] = useState<MarketDemandThresholds>(DEFAULT_DEMAND_THRESHOLDS);
   const [isThresholdModalOpen, setIsThresholdModalOpen] = useState(false);
 
-  // Active View Mode: 'all' | 'table_compset' | 'positioning' | 'dashboard' | 'ai_recommendations'
+  // Active View Mode: 'table_compset' | 'positioning' | 'dashboard' | 'ai_recommendations'
   const [activeSubTab, setActiveSubTab] = useState<'dashboard' | 'table_compset' | 'positioning' | 'ai_recommendations'>('table_compset');
 
   // Chart view selection
   const [activeChartType, setActiveChartType] = useState<'demand' | 'medians_compare' | 'all_competitors' | 'evolutions'>('medians_compare');
 
-  const todayStr = useMemo(() => getTodayIsoDate(), []);
-
-  // Filters & Sorting (start date defaults to today dynamically)
-  const [startDateFilter, setStartDateFilter] = useState<string>(() => getTodayIsoDate());
-  const [includePastDates, setIncludePastDates] = useState<boolean>(false);
+  // Filters & Sorting (start date auto-aligns to imported date range if uploaded data starts before today)
+  const [startDateFilter, setStartDateFilter] = useState<string>(() => {
+    const active = initialResolved.active;
+    if (active && active.records.length > 0) {
+      return active.records[0].dateStr;
+    }
+    return todayStr;
+  });
+  const [includePastDates, setIncludePastDates] = useState<boolean>(() => {
+    const active = initialResolved.active;
+    return Boolean(active && active.records.length > 0 && active.records[0].dateStr < todayStr);
+  });
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<LighthouseSortOption>('date_asc');
   const [demandFilter, setDemandFilter] = useState<string>('all');
-  const [selectedDateFilter, setSelectedDateFilter] = useState<string>('all');
+  const [selectedHorizon, setSelectedHorizon] = useState<'all_5' | EvolutionHorizon>('all_5');
+  const [centralSummariesMap, setCentralSummariesMap] = useState<Map<string, CentralizedDayMarketSummary>>(() => {
+    const list = getAllCentralizedCompetitiveSummaries(targetHotelId);
+    return new Map(list.map((s) => [s.dateStr, s]));
+  });
+  const [centralBatchesCount, setCentralBatchesCount] = useState<number>(() => getCompetitiveBatches(targetHotelId).length);
+
+  const syncFromStore = (focusImported: boolean = false, activeThresholds: MarketDemandThresholds = thresholds) => {
+    const resolved = resolveActiveLighthouseDatasets(hotel, activeThresholds);
+    setExtractionsHistory(resolved.history);
+    setDataset(resolved.active);
+    setSelectedExtractionId(resolved.active?.metadata.id || '');
+    const list = getAllCentralizedCompetitiveSummaries(targetHotelId);
+    setCentralSummariesMap(new Map(list.map((s) => [s.dateStr, s])));
+    setCentralBatchesCount(getCompetitiveBatches(targetHotelId).length);
+    if (resolved.active && resolved.active.records.length > 0) {
+      const firstDate = resolved.active.records[0].dateStr;
+      if (focusImported || !dataset) {
+        setStartDateFilter(firstDate);
+        setIncludePastDates(firstDate < todayStr);
+      }
+    }
+  };
+
+  useEffect(() => {
+    syncFromStore(true, thresholds);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetHotelId, configVersion]);
+
+  useEffect(() => {
+    const handleExternalUpdate = (e: Event) => {
+      const detail = (e as CustomEvent)?.detail;
+      if (
+        !detail ||
+        (detail.hotelId === targetHotelId &&
+          (detail.domain === 'lighthouse' || detail.domain === 'compset' || detail.domain === 'supabase_sync'))
+      ) {
+        syncFromStore(true);
+      }
+    };
+    window.addEventListener('flowtym:rms-data-updated', handleExternalUpdate);
+    return () => window.removeEventListener('flowtym:rms-data-updated', handleExternalUpdate);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetHotelId]);
 
   // Drag & drop upload state
   const [isUploading, setIsUploading] = useState(false);
@@ -143,6 +207,10 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
 
   // Export current dataset to real 5-sheets XLSX
   const handleDownloadXLSX = () => {
+    if (!dataset) {
+      onShowToast('Aucune donnée importée à exporter.');
+      return;
+    }
     try {
       const u8array = exportLighthouseWorkbookToXLSX(dataset);
       const blob = new Blob([u8array.buffer as ArrayBuffer], {
@@ -151,7 +219,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = dataset.metadata.fileName || 'folkestone-opéra_bookingdotcom_lowest_los1_2guests.xlsx';
+      link.download = dataset.metadata.fileName || 'lighthouse_export.xlsx';
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
@@ -163,7 +231,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
     }
   };
 
-  // Upload handler for real Lighthouse Excel file
+  // Upload handler for real Lighthouse Excel/CSV file
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -173,17 +241,40 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
     reader.onload = (event) => {
       try {
         const buffer = event.target?.result as ArrayBuffer;
-        const parsed = parseLighthouseExcelFile(buffer, file.name);
+        const parsed = parseLighthouseExcelFile(buffer, file.name, hotel);
 
-        setDataset(parsed);
-        setExtractionsHistory((prev) => [parsed, ...prev]);
-        setSelectedExtractionId(parsed.metadata.id);
+        saveImportedLighthouseDataset(targetHotelId, parsed);
+        if (hotel) {
+          recalculateHotelRateIntelligence(hotel);
+          refreshPlanningRecommendationsFromRM(hotel);
+        }
+        void upsertLighthouseBatchToSupabase(targetHotelId, parsed);
+
+        const resolved = resolveActiveLighthouseDatasets(hotel, thresholds);
+        setExtractionsHistory(resolved.history);
+        const activeDs = resolved.active || parsed;
+        setDataset(activeDs);
+        setSelectedExtractionId(activeDs.metadata.id);
+        const list = getAllCentralizedCompetitiveSummaries(targetHotelId);
+        setCentralSummariesMap(new Map(list.map((s) => [s.dateStr, s])));
+        setCentralBatchesCount(getCompetitiveBatches(targetHotelId).length);
+
+        if (activeDs.records.length > 0) {
+          const firstDate = activeDs.records[0].dateStr;
+          setStartDateFilter(firstDate);
+          setIncludePastDates(firstDate < todayStr);
+        }
+
         setIsUploading(false);
-        onShowToast(`✓ Fichier "${file.name}" importé avec succès (${parsed.records.length} dates extraites des 5 onglets)`);
+        onShowToast(
+          `✓ Fichier "${file.name}" historisé dans la base centrale (${parsed.records.length} dates propagées dans Pricing Intelligent & Planning)`
+        );
       } catch (err: any) {
         setIsUploading(false);
         console.error(err);
         onShowToast(`Erreur d'import : ${err.message || 'Structure de fichier non reconnue'}`);
+      } finally {
+        if (fileInputRef.current) fileInputRef.current.value = '';
       }
     };
     reader.onerror = () => {
@@ -193,12 +284,33 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
     reader.readAsArrayBuffer(file);
   };
 
+  const handleClearImportedData = () => {
+    clearImportedLighthouseDatasets(targetHotelId);
+    if (hotel) {
+      recalculateHotelRateIntelligence(hotel);
+      refreshPlanningRecommendationsFromRM(hotel);
+    }
+    setExtractionsHistory([]);
+    setDataset(null);
+    setSelectedExtractionId('');
+    setCentralSummariesMap(new Map());
+    setCentralBatchesCount(0);
+    setIncludePastDates(false);
+    setStartDateFilter(todayStr);
+    onShowToast('Données concurrentielles supprimées : importez un fichier Lighthouse pour relancer l’analyse');
+  };
+
   // Switch between historical extractions
   const handleSelectExtraction = (id: string) => {
     const found = extractionsHistory.find((x) => x.metadata.id === id);
     if (found) {
       setDataset(found);
       setSelectedExtractionId(id);
+      if (found.records.length > 0) {
+        const firstDate = found.records[0].dateStr;
+        setStartDateFilter(firstDate);
+        setIncludePastDates(firstDate < todayStr);
+      }
       onShowToast(`Extraction active : ${found.metadata.fileName} (${found.metadata.extractedAt})`);
     }
   };
@@ -208,10 +320,26 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
     return startDateFilter && startDateFilter > todayStr ? startDateFilter : todayStr;
   }, [includePastDates, startDateFilter, todayStr]);
 
-  // Scope records to >= todayStr by default unless user picks an earlier date or toggles includePastDates
+  // Liste complète et stable des concurrents présents dans le jeu de données réel actif
+  const competitorColumns = useMemo(() => {
+    if (!dataset) return [] as Array<{ id: string; name: string }>;
+    const seen = new Map<string, { id: string; name: string }>();
+    for (const rec of dataset.records) {
+      for (const comp of rec.competitors) {
+        const k = comp.name.toLowerCase();
+        if (!seen.has(k)) {
+          seen.set(k, { id: comp.id, name: comp.name });
+        }
+      }
+    }
+    return Array.from(seen.values());
+  }, [dataset]);
+
+  // Scope records to effectiveMinDate
   const scopedRecords = useMemo(() => {
+    if (!dataset) return [];
     return dataset.records.filter((rec) => !effectiveMinDate || rec.dateStr >= effectiveMinDate);
-  }, [dataset.records, effectiveMinDate]);
+  }, [dataset, effectiveMinDate]);
 
   // Filtered & Sorted Records
   const filteredRecords = useMemo(() => {
@@ -260,30 +388,47 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
     return list;
   }, [scopedRecords, searchQuery, demandFilter, sortBy]);
 
-  // Overall Market Summary (Section 6)
+  // Overall Market Summary (Section 6 — 100 % données réelles, zéro valeur fictive par défaut)
   const marketSummary = useMemo(() => {
     if (scopedRecords.length === 0) return null;
 
-    const avgDemand = Math.round(
-      scopedRecords.reduce((acc, r) => acc + r.demandIndex, 0) / scopedRecords.length
+    const demandRows = scopedRecords.filter(
+      (r) => r.demandIndexFromFile !== null && r.demandIndexFromFile !== undefined
     );
+    const demandSourceRows = demandRows.length > 0 ? demandRows : scopedRecords.filter((r) => r.demandIndex > 0);
+    const avgDemand =
+      demandSourceRows.length > 0
+        ? Math.round(
+            (demandSourceRows.reduce((acc, r) => acc + (r.demandIndexFromFile ?? r.demandIndex), 0) /
+              demandSourceRows.length) *
+              10
+          ) / 10
+        : null;
+    const ev1dList = scopedRecords.map((r) => r.demandEvolution1d).filter((v): v is number => v !== null);
+    const ev7dList = scopedRecords.map((r) => r.demandEvolution7d).filter((v): v is number => v !== null);
+    const avgDemandEvo1d = ev1dList.length > 0 ? Math.round((ev1dList.reduce((a, b) => a + b, 0) / ev1dList.length) * 10) / 10 : null;
+    const avgDemandEvo7d = ev7dList.length > 0 ? Math.round((ev7dList.reduce((a, b) => a + b, 0) / ev7dList.length) * 10) / 10 : null;
 
-    const availableFolkestone = scopedRecords.filter((r) => r.folkestone.rate !== null);
+    const availableFolkestone = scopedRecords.filter((r) => r.folkestone.rate !== null && r.folkestone.rate > 0);
     const avgFolkestone =
       availableFolkestone.length > 0
         ? Math.round(
             availableFolkestone.reduce((acc, r) => acc + (r.folkestone.rate as number), 0) /
               availableFolkestone.length
           )
-        : 240;
+        : null;
 
-    const avgLhMedian = Math.round(
-      scopedRecords.reduce((acc, r) => acc + r.lighthouseMedianEur, 0) / scopedRecords.length
-    );
+    const lhMedians = scopedRecords.filter((r) => r.lighthouseMedianEur > 0);
+    const avgLhMedian =
+      lhMedians.length > 0
+        ? Math.round(lhMedians.reduce((acc, r) => acc + r.lighthouseMedianEur, 0) / lhMedians.length)
+        : null;
 
-    const avgFtMedian = Math.round(
-      scopedRecords.reduce((acc, r) => acc + r.flowtymMedianEur, 0) / scopedRecords.length
-    );
+    const ftMedians = scopedRecords.filter((r) => r.flowtymMedianEur > 0);
+    const avgFtMedian =
+      ftMedians.length > 0
+        ? Math.round(ftMedians.reduce((acc, r) => acc + r.flowtymMedianEur, 0) / ftMedians.length)
+        : null;
 
     const totalSoldOutEvents = scopedRecords.reduce((acc, r) => acc + r.totalSoldOutHotels, 0);
 
@@ -321,11 +466,13 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
 
     return {
       avgDemand,
+      avgDemandEvo1d,
+      avgDemandEvo7d,
       avgFolkestone,
       avgLhMedian,
       avgFtMedian,
-      gapBetweenMedians: avgFtMedian - avgLhMedian,
-      gapFolkestoneVsMedian: avgFolkestone - avgFtMedian,
+      gapBetweenMedians: avgFtMedian !== null && avgLhMedian !== null ? avgFtMedian - avgLhMedian : null,
+      gapFolkestoneVsMedian: avgFolkestone !== null && avgFtMedian !== null ? avgFolkestone - avgFtMedian : null,
       totalSoldOutEvents,
       allAiAlerts,
       totalHikes1d,
@@ -339,30 +486,64 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
     };
   }, [scopedRecords]);
 
-  // Chart preparation data
+  // Chart preparation data (exclusivement données réelles)
   const chartData = useMemo(() => {
     return scopedRecords.slice(0, 30).map((r) => {
       const entry: any = {
         dateStr: r.dateStr.slice(5),
         fullDate: r.dateStr,
         dayOfWeek: r.dayOfWeek,
-        demandIndex: r.demandIndex,
+        demandIndex: r.demandIndexFromFile ?? r.demandIndex,
         folkestoneRate: r.folkestone.rate,
-        lighthouseMedian: r.lighthouseMedianEur,
-        flowtymMedian: r.flowtymMedianEur,
+        lighthouseMedian: r.lighthouseMedianEur > 0 ? r.lighthouseMedianEur : null,
+        flowtymMedian: r.flowtymMedianEur > 0 ? r.flowtymMedianEur : null,
         minCompRate: r.minCompRate,
         maxCompRate: r.maxCompRate,
-        evo1d: r.folkestone.evolution1d ?? 0,
-        evo7d: r.folkestone.evolution7d ?? 0,
+        evo1d: r.folkestone.evolution1d,
+        evo7d: r.folkestone.evolution7d,
       };
 
       r.competitors.forEach((c) => {
-        entry[c.name] = c.rate;
+        entry[c.name] = c.status === 'disponible' ? c.rate : null;
       });
 
       return entry;
     });
   }, [scopedRecords]);
+
+  if (!dataset) {
+    return (
+      <div className="space-y-6 animate-in fade-in duration-200">
+        <div className="bg-white dark:bg-slate-900 rounded-3xl border border-slate-200/90 dark:border-slate-800 p-8 shadow-2xs text-center space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-violet-100 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 flex items-center justify-center mx-auto">
+            <FileSpreadsheet className="w-6 h-6" />
+          </div>
+          <div className="space-y-1 max-w-xl mx-auto">
+            <h2 className="text-lg font-black tracking-tight text-slate-900 dark:text-slate-100">
+              Aucune donnée concurrentielle Lighthouse importée
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              Les données de démonstration sont désactivées afin de garantir une analyse 100 % réelle. Importez votre export Excel ou CSV Lighthouse pour alimenter le tableau de veille concurrentielle, le positionnement face aux médianes, le tableau de bord synthétique et les courbes.
+            </p>
+          </div>
+          <div className="flex items-center justify-center gap-3 pt-1">
+            <label className="px-4 py-2.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 transition-all shadow-xs cursor-pointer">
+              <Upload className="w-4 h-4" />
+              <span>{isUploading ? 'Analyse en cours...' : 'Importer un fichier Excel / CSV Lighthouse'}</span>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                onChange={handleFileUpload}
+                disabled={isUploading}
+                className="hidden"
+              />
+            </label>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 animate-in fade-in duration-200">
@@ -375,16 +556,17 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                 <TrendingUp className="w-5 h-5" />
               </span>
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h2 className="text-lg font-black tracking-tight text-slate-900 dark:text-slate-100">
                     Lighthouse Rate Insight — Veille Concurrentielle & Demande Marché
                   </h2>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-violet-100 dark:bg-violet-900/40 text-violet-800 dark:text-violet-300 border border-violet-200 dark:border-violet-800/70">
-                    5 Onglets Intégrés
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70">
+                    Import Réel Actif ({dataset.records.length} dates)
                   </span>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Exploitation analytique de l’export <strong>folkestone-opéra_bookingdotcom_lowest_los1_2guests.xlsx</strong> · Tarifs BAR, évolutions J-1/J-3/J-7 & médianes compset
+                  Source active : <strong>{dataset.metadata.fileName}</strong> · Évolutions J-1 / J-3 / J-7 / J-14 / J-30 &amp; médianes compset
+                  {centralBatchesCount > 0 ? ` · ${centralBatchesCount} relevé(s) historisé(s)` : ''}
                 </p>
               </div>
             </div>
@@ -393,20 +575,32 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
           {/* Action buttons */}
           <div className="flex flex-wrap items-center gap-2">
             {/* Version / Extractions Selector */}
-            <div className="relative">
-              <select
-                value={selectedExtractionId}
-                onChange={(e) => handleSelectExtraction(e.target.value)}
-                className="bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 pr-7 focus:outline-hidden cursor-pointer"
-                title="Basculer entre les extractions Lighthouse importées"
-              >
-                {extractionsHistory.map((ext) => (
-                  <option key={ext.metadata.id} value={ext.metadata.id}>
-                    {ext.metadata.fileName} ({ext.metadata.extractedAt})
-                  </option>
-                ))}
-              </select>
-            </div>
+            {extractionsHistory.length > 0 && (
+              <div className="relative">
+                <select
+                  value={selectedExtractionId}
+                  onChange={(e) => handleSelectExtraction(e.target.value)}
+                  className="bg-slate-50 dark:bg-slate-800/60 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 pr-7 focus:outline-hidden cursor-pointer"
+                  title="Basculer entre les extractions Lighthouse importées"
+                >
+                  {extractionsHistory.map((ext) => (
+                    <option key={ext.metadata.id} value={ext.metadata.id}>
+                      ✓ {ext.metadata.fileName} ({ext.metadata.extractedAt})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleClearImportedData}
+              className="px-3 py-2 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-slate-700 dark:text-slate-300 hover:text-rose-700 dark:hover:text-rose-300 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+              title="Supprimer les relevés importés de cet établissement"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Vider les imports</span>
+            </button>
 
             {/* Threshold Settings Modal Trigger */}
             <button
@@ -437,7 +631,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".xlsx,.xls"
+                accept=".xlsx,.xls,.csv"
                 onChange={handleFileUpload}
                 disabled={isUploading}
                 className="hidden"
@@ -467,7 +661,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
           <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-800/70 p-2.5 rounded-xl">
             <span className="text-[10px] uppercase font-bold text-slate-400 block">Compset de Référence</span>
             <strong className="text-slate-800 dark:text-slate-200 font-bold block tabular-nums">
-              {dataset.metadata.compsetName} ({dataset.records[0]?.competitors.length ?? 0} hôtels)
+              {dataset.metadata.compsetName} ({competitorColumns.length} hôtels)
             </strong>
           </div>
           <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-800/70 p-2.5 rounded-xl">
@@ -599,8 +793,24 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
               </select>
             </div>
 
-            {/* Sorting */}
-            <div className="flex items-center gap-2">
+            {/* Horizon & Sorting */}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-0.5 rounded-xl text-[11px] font-semibold">
+                {(['all_5', '1d', '3d', '7d', '14d', '30d'] as const).map((h) => (
+                  <button
+                    key={h}
+                    type="button"
+                    onClick={() => setSelectedHorizon(h)}
+                    className={`px-2 py-1 rounded-lg transition-colors cursor-pointer ${
+                      selectedHorizon === h
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs font-bold'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {h === 'all_5' ? '5 horizons' : `vs J-${h.replace('d', '')}`}
+                  </button>
+                ))}
+              </div>
               <span className="text-xs text-slate-500 dark:text-slate-400">Trier par :</span>
               <select
                 value={sortBy}
@@ -655,8 +865,8 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                   <th className="py-3 px-3.5 bg-violet-50/90 dark:bg-violet-950/45 text-violet-900 dark:text-violet-200 border-x border-violet-200 dark:border-violet-800/70 text-center w-48">
                     {dataset.metadata.referenceHotel} (Réf)
                   </th>
-                  {dataset.records[0]?.competitors.map((comp) => (
-                    <th key={comp.id} className="py-3 px-3 text-center min-w-[165px]">
+                  {competitorColumns.map((comp) => (
+                    <th key={comp.name} className="py-3 px-3 text-center min-w-[165px]">
                       {comp.name}
                     </th>
                   ))}
@@ -679,7 +889,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                         <div className={`inline-flex flex-col items-center px-2.5 py-1 rounded-xl border ${demColor.bg} ${demColor.border}`}>
                           <div className="flex items-center gap-1.5">
                             <span className={`w-2 h-2 rounded-full ${demColor.dot}`} />
-                            <span className={`font-black text-xs ${demColor.text}`}>{record.demandIndex}</span>
+                            <span className={`font-black text-xs ${demColor.text}`}>{record.demandIndex}%</span>
                           </div>
                           <span className={`text-[9px] font-bold uppercase tracking-wide ${demColor.text}`}>
                             {record.demandLevel.replace('_', ' ')}
@@ -695,59 +905,123 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                       {/* Folkestone Opéra (Hôtel de référence avec surbrillance) */}
                       <td className="py-3 px-3.5 bg-violet-50/40 dark:bg-violet-950/30 border-x border-violet-200 dark:border-violet-800/70 text-center whitespace-nowrap">
                         <div className="space-y-1">
-                          <div className="font-black text-sm text-violet-950 dark:text-violet-100">
+                          <div className="font-black text-sm text-violet-950 dark:text-violet-100 tabular-nums">
                             {record.folkestone.rate !== null ? `${record.folkestone.rate} €` : record.folkestone.statusLabel}
                           </div>
-                          {/* Évolutions 1d / 3d / 7d */}
-                          <div className="flex items-center justify-center gap-1 text-[10px]">
-                            {/* vs Hier */}
-                            <EvolutionBadge val={record.folkestone.evolution1d} label="1j" />
-                            {/* vs 3j */}
-                            <EvolutionBadge val={record.folkestone.evolution3d} label="3j" />
-                            {/* vs 7j */}
-                            <EvolutionBadge val={record.folkestone.evolution7d} label="7j" />
-                          </div>
+                          {(() => {
+                            const centralDay = centralSummariesMap.get(record.dateStr);
+                            const refEvos = centralDay?.referenceEvolutions;
+                            const e1 = refEvos?.['1d']?.deltaEur ?? record.folkestone.evolution1d;
+                            const e3 = refEvos?.['3d']?.deltaEur ?? record.folkestone.evolution3d;
+                            const e7 = refEvos?.['7d']?.deltaEur ?? record.folkestone.evolution7d;
+                            const e14 = refEvos?.['14d']?.deltaEur ?? record.folkestone.evolution14d ?? null;
+                            const e30 = refEvos?.['30d']?.deltaEur ?? record.folkestone.evolution30d ?? null;
+                            if (selectedHorizon !== 'all_5') {
+                              const metric = refEvos?.[selectedHorizon];
+                              const val = selectedHorizon === '1d' ? e1 : selectedHorizon === '3d' ? e3 : selectedHorizon === '7d' ? e7 : selectedHorizon === '14d' ? e14 : e30;
+                              return (
+                                <div className="flex items-center justify-center gap-1 text-[10px]">
+                                  <EvolutionBadge val={val} label={`J-${selectedHorizon.replace('d', '')}`} metric={metric} />
+                                </div>
+                              );
+                            }
+                            return (
+                              <div className="flex flex-wrap items-center justify-center gap-1 text-[10px]">
+                                <EvolutionBadge val={e1} label="J-1" metric={refEvos?.['1d']} />
+                                <EvolutionBadge val={e3} label="J-3" metric={refEvos?.['3d']} />
+                                <EvolutionBadge val={e7} label="J-7" metric={refEvos?.['7d']} />
+                                <EvolutionBadge val={e14} label="J-14" metric={refEvos?.['14d']} />
+                                <EvolutionBadge val={e30} label="J-30" metric={refEvos?.['30d']} />
+                              </div>
+                            );
+                          })()}
                         </div>
                       </td>
 
                       {/* Colonnes Concurrents */}
-                      {record.competitors.map((comp) => (
-                        <td key={comp.id} className="py-3 px-3 text-center whitespace-nowrap">
-                          <div className="space-y-1">
-                            {comp.status === 'disponible' && comp.rate !== null ? (
-                              <div className="font-bold text-xs text-slate-900 dark:text-slate-100">
-                                {comp.rate} €
-                                {comp.gapVsFolkestoneEur !== null && comp.gapVsFolkestoneEur !== 0 && (
-                                  <span
-                                    className={`ml-1 text-[10px] font-medium ${
-                                      comp.gapVsFolkestoneEur > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
-                                    }`}
-                                  >
-                                    ({comp.gapVsFolkestoneEur > 0 ? `+${comp.gapVsFolkestoneEur}` : comp.gapVsFolkestoneEur}€)
-                                  </span>
-                                )}
-                              </div>
-                            ) : (
-                              <span
-                                className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
-                                  comp.status === 'epuise'
-                                    ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70'
-                                    : 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70'
-                                }`}
-                              >
-                                {comp.statusLabel}
-                              </span>
-                            )}
+                      {competitorColumns.map((colMeta) => {
+                        const comp = record.competitors.find(
+                          (item) => item.name.toLowerCase() === colMeta.name.toLowerCase()
+                        );
+                        const centralComp = centralSummariesMap
+                          .get(record.dateStr)
+                          ?.competitors.find((c) => c.competitorName.toLowerCase() === colMeta.name.toLowerCase());
+                        if (!comp && !centralComp) {
+                          return (
+                            <td key={colMeta.name} className="py-3 px-3 text-center whitespace-nowrap text-slate-400">
+                              N/D
+                            </td>
+                          );
+                        }
+                        const effectiveRate = comp?.rate ?? centralComp?.rateEur ?? null;
+                        const effectiveStatus = comp?.status ?? centralComp?.status ?? 'non_disponible';
+                        const effectiveStatusLabel = comp?.statusLabel ?? centralComp?.statusLabel ?? 'N/D';
+                        const gapVsRef = comp?.gapVsFolkestoneEur ?? null;
+                        const e1 = centralComp?.evolutions['1d']?.deltaEur ?? comp?.evolution1d ?? null;
+                        const e3 = centralComp?.evolutions['3d']?.deltaEur ?? comp?.evolution3d ?? null;
+                        const e7 = centralComp?.evolutions['7d']?.deltaEur ?? comp?.evolution7d ?? null;
+                        const e14 = centralComp?.evolutions['14d']?.deltaEur ?? comp?.evolution14d ?? null;
+                        const e30 = centralComp?.evolutions['30d']?.deltaEur ?? comp?.evolution30d ?? null;
 
-                            {/* Évolutions 1d / 3d / 7d pour ce concurrent */}
-                            <div className="flex items-center justify-center gap-1 text-[10px]">
-                              <EvolutionBadge val={comp.evolution1d} label="1j" />
-                              <EvolutionBadge val={comp.evolution3d} label="3j" />
-                              <EvolutionBadge val={comp.evolution7d} label="7j" />
+                        return (
+                          <td key={colMeta.name} className="py-3 px-3 text-center whitespace-nowrap">
+                            <div className="space-y-1">
+                              {effectiveStatus === 'disponible' && effectiveRate !== null ? (
+                                <div className="font-bold text-xs text-slate-900 dark:text-slate-100 tabular-nums">
+                                  {effectiveRate} €
+                                  {gapVsRef !== null && gapVsRef !== 0 && (
+                                    <span
+                                      className={`ml-1 text-[10px] font-medium ${
+                                        gapVsRef > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                                      }`}
+                                    >
+                                      ({gapVsRef > 0 ? `+${gapVsRef}` : gapVsRef}€)
+                                    </span>
+                                  )}
+                                </div>
+                              ) : (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                                    effectiveStatus === 'epuise'
+                                      ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70'
+                                      : 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70'
+                                  }`}
+                                >
+                                  {effectiveStatusLabel}
+                                </span>
+                              )}
+
+                              {selectedHorizon !== 'all_5' ? (
+                                <div className="flex items-center justify-center gap-1 text-[10px]">
+                                  <EvolutionBadge
+                                    val={
+                                      selectedHorizon === '1d'
+                                        ? e1
+                                        : selectedHorizon === '3d'
+                                        ? e3
+                                        : selectedHorizon === '7d'
+                                        ? e7
+                                        : selectedHorizon === '14d'
+                                        ? e14
+                                        : e30
+                                    }
+                                    label={`J-${selectedHorizon.replace('d', '')}`}
+                                    metric={centralComp?.evolutions[selectedHorizon]}
+                                  />
+                                </div>
+                              ) : (
+                                <div className="flex flex-wrap items-center justify-center gap-1 text-[10px]">
+                                  <EvolutionBadge val={e1} label="J-1" metric={centralComp?.evolutions['1d']} />
+                                  <EvolutionBadge val={e3} label="J-3" metric={centralComp?.evolutions['3d']} />
+                                  <EvolutionBadge val={e7} label="J-7" metric={centralComp?.evolutions['7d']} />
+                                  <EvolutionBadge val={e14} label="J-14" metric={centralComp?.evolutions['14d']} />
+                                  <EvolutionBadge val={e30} label="J-30" metric={centralComp?.evolutions['30d']} />
+                                </div>
+                              )}
                             </div>
-                          </div>
-                        </td>
-                      ))}
+                          </td>
+                        );
+                      })}
 
                       {/* Action Détail */}
                       <td className="py-3 px-3 text-center whitespace-nowrap">
@@ -815,7 +1089,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                       {/* Demande */}
                       <td className="py-3 px-3 text-center whitespace-nowrap">
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${demColor.bg} ${demColor.text}`}>
-                          {record.demandIndex} ({record.demandLevel.replace('_', ' ')})
+                          {record.demandIndex}% ({record.demandLevel.replace('_', ' ')})
                         </span>
                       </td>
 
@@ -928,20 +1202,37 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                 <Flame className="w-4 h-4 text-orange-500" />
               </div>
               <div>
-                <div className="text-2xl font-black text-slate-900 dark:text-slate-100">{marketSummary.avgDemand} / 100</div>
-                <div className="text-xs text-orange-700 dark:text-orange-300 font-bold mt-0.5">Niveau Moyen : Forte Pression</div>
+                <div className="text-2xl font-black text-slate-900 dark:text-slate-100">
+                  {marketSummary.avgDemand !== null ? `${marketSummary.avgDemand}%` : 'N/D'}
+                </div>
+                <div className="text-xs text-orange-700 dark:text-orange-300 font-bold mt-0.5">
+                  Niveau Moyen :{' '}
+                  {marketSummary.avgDemand === null
+                    ? 'Non disponible'
+                    : marketSummary.avgDemand >= 80
+                    ? 'Très Forte Pression'
+                    : marketSummary.avgDemand >= 60
+                    ? 'Forte Pression'
+                    : marketSummary.avgDemand >= 40
+                    ? 'Demande Modérée'
+                    : 'Demande Calme'}
+                </div>
               </div>
               <div className="pt-2 border-t border-slate-100 dark:border-slate-800/80 text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
                 <div className="flex justify-between">
                   <span>Évolution J-1 :</span>
-                  <strong className="text-emerald-600 dark:text-emerald-400 font-bold">+2.4 pts</strong>
+                  <strong className={`font-bold ${marketSummary.avgDemandEvo1d === null ? 'text-slate-400' : marketSummary.avgDemandEvo1d >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                    {marketSummary.avgDemandEvo1d === null ? 'N/D' : `${marketSummary.avgDemandEvo1d > 0 ? '+' : ''}${marketSummary.avgDemandEvo1d} pts`}
+                  </strong>
                 </div>
                 <div className="flex justify-between">
                   <span>Évolution J-7 :</span>
-                  <strong className="text-emerald-600 dark:text-emerald-400 font-bold">+6.8 pts</strong>
+                  <strong className={`font-bold ${marketSummary.avgDemandEvo7d === null ? 'text-slate-400' : marketSummary.avgDemandEvo7d >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                    {marketSummary.avgDemandEvo7d === null ? 'N/D' : `${marketSummary.avgDemandEvo7d > 0 ? '+' : ''}${marketSummary.avgDemandEvo7d} pts`}
+                  </strong>
                 </div>
                 <p className="text-[9px] text-slate-400 pt-1 leading-tight">
-                  Indice de tension Lighthouse (non assimilable à un taux d&apos;occupation).
+                  Demande marché (%) issue du fichier Lighthouse (non assimilable à un taux d&apos;occupation).
                 </p>
               </div>
             </div>
@@ -953,18 +1244,24 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                 <DollarSign className="w-4 h-4 text-indigo-500" />
               </div>
               <div>
-                <div className="text-2xl font-black text-indigo-950 dark:text-indigo-100">{marketSummary.avgFtMedian} €</div>
+                <div className="text-2xl font-black text-indigo-950 dark:text-indigo-100">
+                  {marketSummary.avgFtMedian !== null ? `${marketSummary.avgFtMedian} €` : 'N/D'}
+                </div>
                 <div className="text-xs text-indigo-700 dark:text-indigo-300 font-bold mt-0.5">Médiane Recalculée Flowtym</div>
               </div>
               <div className="pt-2 border-t border-slate-100 dark:border-slate-800/80 text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
                 <div className="flex justify-between">
                   <span>Médiane Lighthouse (Off.) :</span>
-                  <strong className="text-slate-800 dark:text-slate-200">{marketSummary.avgLhMedian} €</strong>
+                  <strong className="text-slate-800 dark:text-slate-200">
+                    {marketSummary.avgLhMedian !== null ? `${marketSummary.avgLhMedian} €` : 'N/D'}
+                  </strong>
                 </div>
                 <div className="flex justify-between">
                   <span>Écart entre médianes :</span>
                   <strong className="text-indigo-600 dark:text-indigo-400">
-                    {marketSummary.gapBetweenMedians >= 0 ? `+${marketSummary.gapBetweenMedians}` : marketSummary.gapBetweenMedians} €
+                    {marketSummary.gapBetweenMedians !== null
+                      ? `${marketSummary.gapBetweenMedians >= 0 ? `+${marketSummary.gapBetweenMedians}` : marketSummary.gapBetweenMedians} €`
+                      : 'N/D'}
                   </strong>
                 </div>
                 <div className="flex justify-between">
@@ -987,27 +1284,43 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                 <Building2 className="w-4 h-4 text-violet-600 dark:text-violet-400 shrink-0" />
               </div>
               <div>
-                <div className="text-2xl font-black text-violet-950 dark:text-violet-100 tabular-nums">{marketSummary.avgFolkestone} €</div>
+                <div className="text-2xl font-black text-violet-950 dark:text-violet-100 tabular-nums">
+                  {marketSummary.avgFolkestone !== null ? `${marketSummary.avgFolkestone} €` : 'N/D'}
+                </div>
                 <div className="text-xs text-emerald-700 dark:text-emerald-300 font-bold mt-0.5">
-                  Positionnement : {marketSummary.gapFolkestoneVsMedian < -10 ? 'Compétitif / Attractif' : marketSummary.gapFolkestoneVsMedian > 15 ? 'Premium / Supérieur' : 'Aligné sur le marché'}
+                  Positionnement :{' '}
+                  {marketSummary.gapFolkestoneVsMedian === null
+                    ? 'Non calculable'
+                    : marketSummary.gapFolkestoneVsMedian < -10
+                    ? 'Compétitif / Attractif'
+                    : marketSummary.gapFolkestoneVsMedian > 15
+                    ? 'Premium / Supérieur'
+                    : 'Aligné sur le marché'}
                 </div>
               </div>
               <div className="pt-2 border-t border-violet-100 dark:border-violet-900/60 text-[11px] text-slate-600 dark:text-slate-400 space-y-1 tabular-nums">
                 <div className="flex justify-between">
                   <span>Écart vs. Médiane Compset :</span>
                   <strong className="text-emerald-700 dark:text-emerald-300 font-bold">
-                    {marketSummary.gapFolkestoneVsMedian > 0 ? `+${marketSummary.gapFolkestoneVsMedian}` : marketSummary.gapFolkestoneVsMedian} € (
-                    {marketSummary.avgFtMedian > 0 ? Math.round((marketSummary.gapFolkestoneVsMedian / marketSummary.avgFtMedian) * 100) : 0}%)
+                    {marketSummary.gapFolkestoneVsMedian !== null && marketSummary.avgFtMedian !== null
+                      ? `${marketSummary.gapFolkestoneVsMedian > 0 ? `+${marketSummary.gapFolkestoneVsMedian}` : marketSummary.gapFolkestoneVsMedian} € (${marketSummary.avgFtMedian > 0 ? Math.round((marketSummary.gapFolkestoneVsMedian / marketSummary.avgFtMedian) * 100) : 0}%)`
+                      : 'N/D'}
                   </strong>
                 </div>
                 <div className="flex justify-between">
                   <span>Rang moyen de prix :</span>
-                  <strong className="text-slate-800 dark:text-slate-200">{marketSummary.avgRank} sur {marketSummary.avgTotalAvail}</strong>
+                  <strong className="text-slate-800 dark:text-slate-200">
+                    {marketSummary.avgRank !== '—' ? `${marketSummary.avgRank} sur ${marketSummary.avgTotalAvail}` : 'N/D'}
+                  </strong>
                 </div>
                 <div className="flex justify-between">
                   <span>Opportunité de rehausse :</span>
                   <span className="text-violet-700 dark:text-violet-300 font-bold">
-                    {marketSummary.gapFolkestoneVsMedian < 0 ? `+10€ à +${Math.max(15, Math.abs(marketSummary.gapFolkestoneVsMedian))}€` : 'Surveillance compression'}
+                    {marketSummary.gapFolkestoneVsMedian === null
+                      ? 'N/D'
+                      : marketSummary.gapFolkestoneVsMedian < 0
+                      ? `+10€ à +${Math.max(15, Math.abs(marketSummary.gapFolkestoneVsMedian))}€`
+                      : 'Surveillance compression'}
                   </span>
                 </div>
               </div>
@@ -1059,7 +1372,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                   <span>Visualisation Graphique du Marché & Positionnement Tarifaire</span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Évolution temporelle sur les 30 prochaines dates de séjour ({dataset.records[0]?.competitors.length ?? 0} concurrents suivis)
+                  Évolution temporelle sur les 30 prochaines dates de séjour ({competitorColumns.length} concurrents suivis)
                 </p>
               </div>
 
@@ -1185,11 +1498,11 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                       stroke="#7c3aed"
                       strokeWidth={3}
                     />
-                    {(dataset.records[0]?.competitors || []).map((comp, idx) => {
+                    {competitorColumns.map((comp, idx) => {
                       const lineColors = ['#3b82f6', '#10b981', '#f59e0b', '#ec4899', '#06b6d4', '#8b5cf6', '#ef4444', '#14b8a6', '#f97316', '#6366f1'];
                       return (
                         <Line
-                          key={comp.id}
+                          key={comp.name}
                           type="monotone"
                           dataKey={comp.name}
                           stroke={lineColors[idx % lineColors.length]}
@@ -1238,8 +1551,13 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
           </div>
 
           {/* List of AI Alerts */}
+          {(!marketSummary || marketSummary.allAiAlerts.length === 0) ? (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+              Aucune alerte critique CAS 1 à 5 détectée sur la période filtrée pour cet import réel.
+            </div>
+          ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {marketSummary?.allAiAlerts.map((alert) => (
+            {marketSummary.allAiAlerts.map((alert) => (
               <div
                 key={alert.id}
                 className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 p-5 shadow-2xs space-y-3 hover:border-violet-300 dark:hover:border-violet-600/70 transition-all"
@@ -1305,6 +1623,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
               </div>
             ))}
           </div>
+          )}
         </div>
       )}
 
@@ -1339,7 +1658,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
               <div className="grid grid-cols-3 gap-3 text-center">
                 <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-2xl border border-slate-200 dark:border-slate-800">
                   <span className="text-[10px] text-slate-400 font-bold block uppercase">Demande Marché</span>
-                  <strong className="text-lg font-black text-slate-900 dark:text-slate-100 tabular-nums">{inspectedRecord.demandIndex}/100</strong>
+                  <strong className="text-lg font-black text-slate-900 dark:text-slate-100 tabular-nums">{inspectedRecord.demandIndex}%</strong>
                   <span className="text-[10px] text-orange-600 dark:text-orange-400 font-bold block uppercase">
                     {inspectedRecord.demandLevel.replace('_', ' ')}
                   </span>
@@ -1362,24 +1681,43 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                 </div>
               </div>
 
-              {/* Évolutions temporelles Hôtel de référence */}
+              {/* Évolutions temporelles 5 horizons Hôtel de référence */}
               <div className="bg-slate-50 dark:bg-slate-800/60 p-3 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2">
-                <h4 className="font-bold text-slate-800 dark:text-slate-200 text-xs">
-                  Évolutions Tarifaires — {dataset.metadata.referenceHotel}
-                </h4>
-                <div className="grid grid-cols-3 gap-2 text-center text-xs">
-                  <div className="p-2 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800">
-                    <span className="text-[10px] text-slate-400 block">vs. Hier</span>
-                    <strong className="font-bold">{inspectedRecord.folkestone.evolution1d !== null ? `${inspectedRecord.folkestone.evolution1d > 0 ? `+${inspectedRecord.folkestone.evolution1d}` : inspectedRecord.folkestone.evolution1d} €` : 'N/D'}</strong>
-                  </div>
-                  <div className="p-2 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800">
-                    <span className="text-[10px] text-slate-400 block">vs. 3 jours</span>
-                    <strong className="font-bold">{inspectedRecord.folkestone.evolution3d !== null ? `${inspectedRecord.folkestone.evolution3d > 0 ? `+${inspectedRecord.folkestone.evolution3d}` : inspectedRecord.folkestone.evolution3d} €` : 'N/D'}</strong>
-                  </div>
-                  <div className="p-2 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800">
-                    <span className="text-[10px] text-slate-400 block">vs. 7 jours</span>
-                    <strong className="font-bold">{inspectedRecord.folkestone.evolution7d !== null ? `${inspectedRecord.folkestone.evolution7d > 0 ? `+${inspectedRecord.folkestone.evolution7d}` : inspectedRecord.folkestone.evolution7d} €` : 'N/D'}</strong>
-                  </div>
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="font-bold text-slate-800 dark:text-slate-200 text-xs">
+                    Évolutions Tarifaires (5 horizons) — {dataset.metadata.referenceHotel}
+                  </h4>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    {centralSummariesMap.get(inspectedRecord.dateStr)?.roomType || 'Chambre Standard'} ·{' '}
+                    {centralSummariesMap.get(inspectedRecord.dateStr)?.ratePlan || 'BAR'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center text-xs tabular-nums">
+                  {(
+                    [
+                      { key: '1d', label: 'vs. Veille (J-1)', fallback: inspectedRecord.folkestone.evolution1d },
+                      { key: '3d', label: 'vs. 3 jours', fallback: inspectedRecord.folkestone.evolution3d },
+                      { key: '7d', label: 'vs. 7 jours', fallback: inspectedRecord.folkestone.evolution7d },
+                      { key: '14d', label: 'vs. 14 jours', fallback: inspectedRecord.folkestone.evolution14d ?? null },
+                      { key: '30d', label: 'vs. 30 jours', fallback: inspectedRecord.folkestone.evolution30d ?? null },
+                    ] as const
+                  ).map((h) => {
+                    const m = centralSummariesMap.get(inspectedRecord.dateStr)?.referenceEvolutions?.[h.key];
+                    const delta = m?.deltaEur ?? h.fallback;
+                    return (
+                      <div key={h.key} className="p-2 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800">
+                        <span className="text-[10px] text-slate-400 block">{h.label}</span>
+                        <strong className="font-bold">
+                          {delta !== null ? `${delta > 0 ? `+${delta}` : delta} €` : 'N/D'}
+                        </strong>
+                        {m?.deltaPct !== null && m?.deltaPct !== undefined && (
+                          <span className="block text-[10px] text-slate-500">
+                            ({m.deltaPct > 0 ? `+${m.deltaPct}` : m.deltaPct}%)
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1387,30 +1725,46 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
               <div className="space-y-2">
                 <h4 className="font-bold text-slate-800 dark:text-slate-200 text-xs">Tarifs de chaque hôtel concurrent ({inspectedRecord.competitors.length})</h4>
                 <div className="divide-y divide-slate-100 dark:divide-slate-800/80 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden bg-white dark:bg-slate-900">
-                  {inspectedRecord.competitors.map((c) => (
-                    <div key={c.id} className="p-2.5 flex items-center justify-between text-xs hover:bg-slate-50 dark:hover:bg-slate-800/80">
-                      <div>
-                        <div className="font-semibold text-slate-900 dark:text-slate-100">{c.name}</div>
-                        <div className="text-[10px] text-slate-400">
-                          {c.evolution1d !== null ? `vs J-1: ${c.evolution1d > 0 ? `+${c.evolution1d}` : c.evolution1d}€` : 'Évolution inconnue'}
+                  {inspectedRecord.competitors.map((c) => {
+                    const centralComp = centralSummariesMap
+                      .get(inspectedRecord.dateStr)
+                      ?.competitors.find((cc) => cc.competitorName.toLowerCase() === c.name.toLowerCase());
+                    return (
+                      <div key={c.id} className="p-2.5 flex items-center justify-between gap-3 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/80">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900 dark:text-slate-100">{c.name}</div>
+                          <div className="text-[10px] text-slate-400 tabular-nums">
+                            {centralComp ? `${centralComp.roomType} · ${centralComp.ratePlan} · ${centralComp.bookingConditions}` : 'Conditions standard'}
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums mt-0.5 flex flex-wrap gap-x-2">
+                            {(['1d', '3d', '7d', '14d', '30d'] as EvolutionHorizon[]).map((h) => {
+                              const m = centralComp?.evolutions[h];
+                              const d = m?.deltaEur ?? (h === '1d' ? c.evolution1d : h === '3d' ? c.evolution3d : h === '7d' ? c.evolution7d : null);
+                              return (
+                                <span key={h}>
+                                  J-{h.replace('d', '')}: {d !== null ? `${d > 0 ? `+${d}` : d}€` : 'N/D'}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0 tabular-nums">
+                          {c.status === 'disponible' ? (
+                            <div className="font-bold text-slate-900 dark:text-slate-100">{c.rate} €</div>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300">
+                              {c.statusLabel}
+                            </span>
+                          )}
+                          {c.gapVsFolkestoneEur !== null && (
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                              Écart : {c.gapVsFolkestoneEur > 0 ? `+${c.gapVsFolkestoneEur}` : c.gapVsFolkestoneEur} €
+                            </div>
+                          )}
                         </div>
                       </div>
-                      <div className="text-right">
-                        {c.status === 'disponible' ? (
-                          <div className="font-bold text-slate-900 dark:text-slate-100">{c.rate} €</div>
-                        ) : (
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300">
-                            {c.statusLabel}
-                          </span>
-                        )}
-                        {c.gapVsFolkestoneEur !== null && (
-                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                            Écart : {c.gapVsFolkestoneEur > 0 ? `+${c.gapVsFolkestoneEur}` : c.gapVsFolkestoneEur} €
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -1481,6 +1835,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
               <button
                 type="button"
                 onClick={() => {
+                  syncFromStore(false, thresholds);
                   setIsThresholdModalOpen(false);
                   onShowToast("Seuils Flowtym enregistrés");
                 }}
@@ -1496,13 +1851,33 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
   );
 };
 
-function EvolutionBadge({ val, label }: { val: number | null; label: string }) {
-  if (val === null) {
-    return <span className="text-slate-300 font-mono">—</span>;
+function EvolutionBadge({
+  val,
+  label,
+  metric,
+}: {
+  val: number | null;
+  label: string;
+  metric?: RateEvolutionMetric;
+}) {
+  if (val === null || metric?.direction === 'donnee_manquante' || metric?.direction === 'indisponible') {
+    return (
+      <span
+        className="text-slate-400 font-mono px-1 rounded bg-slate-100/60 dark:bg-slate-800/50"
+        title={metric?.direction === 'indisponible' ? `Indisponible vs ${label}` : `Donnée manquante vs ${label} (non assimilée à une baisse)`}
+      >
+        N/D
+      </span>
+    );
   }
+  const pctStr = metric?.deltaPct !== null && metric?.deltaPct !== undefined ? ` (${metric.deltaPct > 0 ? '+' : ''}${metric.deltaPct}%)` : '';
+  const prevStr = metric?.previousRateEur !== null && metric?.previousRateEur !== undefined ? `${metric.previousRateEur}€ → ${metric.currentRateEur ?? ''}€ · ` : '';
   if (val === 0) {
     return (
-      <span className="text-slate-400 font-mono px-1 py-0.2 rounded bg-slate-100 dark:bg-slate-800" title={`Stable vs ${label}`}>
+      <span
+        className="text-slate-500 dark:text-slate-400 font-mono px-1 rounded bg-slate-100 dark:bg-slate-800 tabular-nums"
+        title={`${prevStr}Stabilité vs ${label}`}
+      >
         0€
       </span>
     );
@@ -1510,8 +1885,8 @@ function EvolutionBadge({ val, label }: { val: number | null; label: string }) {
   if (val > 0) {
     return (
       <span
-        className="text-emerald-700 dark:text-emerald-300 font-mono font-bold px-1 py-0.2 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70"
-        title={`Hausse de +${val}€ vs ${label}`}
+        className="text-emerald-700 dark:text-emerald-300 font-mono font-bold px-1 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 tabular-nums"
+        title={`${prevStr}Hausse +${val}€${pctStr} vs ${label}`}
       >
         +{val}€
       </span>
@@ -1519,8 +1894,8 @@ function EvolutionBadge({ val, label }: { val: number | null; label: string }) {
   }
   return (
     <span
-      className="text-rose-700 dark:text-rose-300 font-mono font-bold px-1 py-0.2 rounded bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70"
-      title={`Baisse de ${val}€ vs ${label}`}
+      className="text-rose-700 dark:text-rose-300 font-mono font-bold px-1 rounded bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 tabular-nums"
+      title={`${prevStr}Baisse ${val}€${pctStr} vs ${label}`}
     >
       {val}€
     </span>

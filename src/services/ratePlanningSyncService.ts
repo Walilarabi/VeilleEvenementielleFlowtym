@@ -30,6 +30,10 @@ import {
   DailyRateIntelligence,
   getRateIntelligenceRecords,
   saveRateIntelligenceRecords,
+  acceptRateSuggestion,
+  modifyRateSuggestion,
+  rejectRateSuggestion,
+  RMModificationReasonCode,
 } from './rateIntelligenceService';
 import {
   computeDerivedRateForPlan,
@@ -39,16 +43,26 @@ import {
   resolveReferencePlanCode,
 } from './tariffConfigurationService';
 import {
+  SupabaseMutationResult,
   syncConnectivityConfigToSupabase,
+  syncRateAuditHistoryBatchToSupabase,
   syncRateAuditHistoryToSupabase,
   syncRateConflictToSupabase,
   syncRatePlanningCellsToSupabase,
   syncRateSyncOperationToSupabase,
+  upsertRateRecommendationsLedgerToSupabase,
 } from './supabaseSyncService';
+import {
+  fetchRateAuditHistoryFromSupabase,
+  fetchRatePlanningCellsFromSupabase,
+  fetchRateRecommendationsLedgerFromSupabase,
+} from './supabaseDataService';
+import { isSupabaseConfigured } from './supabaseClient';
 import {
   appendLocalSyncLog,
   getCachedConnectorsForHotel,
 } from './connectors/connectorRegistry';
+import { getCompetitiveBatches } from './competitiveRateRepository';
 
 const CELLS_KEY_PREFIX = 'flowtym_rate_planning_cells_v1_';
 const OPS_KEY_PREFIX = 'flowtym_rate_sync_ops_v1_';
@@ -523,19 +537,104 @@ export function syncCellsWithTariffConfig(hotel: Hotel): RateCalendarCell[] {
     });
   });
 
-  if (changed) {
-    safeWrite(`${CELLS_KEY_PREFIX}${hotel.id}`, updatedExisting);
+  const latestBatch = getCompetitiveBatches(hotel.id)[0] || null;
+  const syncMarkerKey = `flowtym_planning_rm_sync_v1_${hotel.id}`;
+  let lastSyncedBatchStamp = '';
+  try {
+    lastSyncedBatchStamp = localStorage.getItem(syncMarkerKey) || '';
+  } catch {
+    // ignore
   }
-  return updatedExisting;
+  const latestBatchStamp = latestBatch ? `${latestBatch.batchId}:${latestBatch.importedAt}` : '';
+
+  let finalCells = updatedExisting;
+  if (latestBatchStamp && latestBatchStamp !== lastSyncedBatchStamp) {
+    const recByDate = new Map(dailyRecords.map((d) => [d.dateStr, d]));
+    finalCells = updatedExisting.map((cell) => {
+      if (
+        cell.isManualOverride ||
+        cell.recommendation?.status === 'accepted' ||
+        cell.recommendation?.status === 'modified' ||
+        cell.recommendation?.status === 'rejected'
+      ) {
+        return cell;
+      }
+      const dayRec = recByDate.get(cell.stayDate);
+      const cat = catByCode.get(cell.roomTypeCode);
+      const plan = planByCode.get(cell.ratePlanCode);
+      if (!dayRec || !cat || !plan) return cell;
+      const role = getCellRoleForPlan(hotel, cat.code, plan.code, dayRec.dateStr);
+      if (role === 'independent') return cell;
+
+      const baseSuggested = Math.max(80, Math.round(dayRec.suggestedBarEur + cat.baseOffsetEur));
+      const planSuggested = computeInitialPlanRate(plan, baseSuggested, cfg, cat.code, dayRec.dateStr, dayRec.rmScore);
+      const deltaEur = planSuggested - cell.currentRateEur;
+      const deltaPct = cell.currentRateEur > 0 ? Math.round((deltaEur / cell.currentRateEur) * 1000) / 10 : 0;
+
+      if (deltaEur === 0) {
+        return cell.recommendation ? { ...cell, recommendation: null } : cell;
+      }
+      changed = true;
+      return {
+        ...cell,
+        recommendation: {
+          recommendationId: `REC-${hotel.id.toUpperCase()}-${dayRec.dateStr}-${cat.code.toUpperCase()}-${plan.code}`,
+          hotelId: hotel.id,
+          stayDate: dayRec.dateStr,
+          roomTypeCode: cat.code,
+          ratePlanCode: plan.code,
+          currentRateEur: cell.currentRateEur,
+          recommendedRateEur: planSuggested,
+          deltaEur,
+          deltaPct,
+          confidenceScore: dayRec.confidenceScore,
+          justification: dayRec.justification,
+          createdAt: now,
+          algorithmVersion: 'FLOWTYM-RM-v4.5',
+          suggestedMinStay: dayRec.suggestedMinStay,
+          suggestedStopSell: dayRec.suggestedStopSellPromos,
+          status: 'pending',
+          targetRole: role,
+        },
+      };
+    });
+    try {
+      localStorage.setItem(syncMarkerKey, latestBatchStamp);
+    } catch {
+      // ignore
+    }
+  }
+
+  if (changed) {
+    safeWrite(`${CELLS_KEY_PREFIX}${hotel.id}`, finalCells);
+  }
+  return finalCells;
+}
+
+export function refreshPlanningRecommendationsFromRM(hotel: Hotel): RateCalendarCell[] {
+  try {
+    localStorage.removeItem(`flowtym_planning_rm_sync_v1_${hotel.id}`);
+  } catch {
+    // ignore
+  }
+  const refreshed = syncCellsWithTariffConfig(hotel);
+  emitPlanningUpdate(hotel.id);
+  return refreshed;
 }
 
 export function getRatePlanningCells(hotel: Hotel): RateCalendarCell[] {
   return syncCellsWithTariffConfig(hotel);
 }
 
-export function saveRatePlanningCells(hotelId: string, cells: RateCalendarCell[]): void {
+export function saveRatePlanningCells(
+  hotelId: string,
+  cells: RateCalendarCell[],
+  notify: boolean = true
+): void {
   safeWrite(`${CELLS_KEY_PREFIX}${hotelId}`, cells);
-  emitPlanningUpdate(hotelId);
+  if (notify) {
+    emitPlanningUpdate(hotelId);
+  }
 }
 
 export function getRateSyncOperations(hotelId: string): RateSyncOperation[] {
@@ -555,7 +654,6 @@ function appendSyncOperations(hotelId: string, newOps: RateSyncOperation[]): Rat
   const map = new Map(existing.map((o) => [o.id, o]));
   newOps.forEach((op) => {
     map.set(op.id, op);
-    void syncRateSyncOperationToSupabase(op);
   });
   const merged = Array.from(map.values())
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
@@ -566,7 +664,6 @@ function appendSyncOperations(hotelId: string, newOps: RateSyncOperation[]): Rat
 
 function appendAuditHistory(hotelId: string, entries: RateAuditHistoryEntry[]): RateAuditHistoryEntry[] {
   const existing = getRateAuditHistory(hotelId);
-  entries.forEach((e) => void syncRateAuditHistoryToSupabase(e));
   const merged = [...entries, ...existing].slice(0, 400);
   safeWrite(`${HISTORY_KEY_PREFIX}${hotelId}`, merged);
   return merged;
@@ -580,6 +677,95 @@ function upsertConflict(hotelId: string, conflict: RateSyncConflict): RateSyncCo
   return next;
 }
 
+async function persistPlanningArtifactsToDatabase(params: {
+  hotelId: string;
+  cells: RateCalendarCell[];
+  recommendations?: Array<{
+    recommendation: RateRecommendationMetadata;
+    cellKey?: string;
+    appliedRateEur?: number;
+    decidedBy?: string;
+    decidedAt?: string;
+  }>;
+  auditEntries?: RateAuditHistoryEntry[];
+  operations?: RateSyncOperation[];
+}): Promise<{ ok: boolean; dbPersisted: boolean; error?: string; tableMissing?: boolean }> {
+  const { hotelId, cells, recommendations = [], auditEntries = [], operations = [] } = params;
+
+  // 1. Persistance serveur Express (.flowtym-data/rate-planning.json) — best effort non-bloquant si hors serveur dev
+  try {
+    if (typeof fetch !== 'undefined') {
+      await fetch(resolveApiUrl('/api/rate-planning/cells/upsert'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hotelId,
+          cells,
+          decisions: recommendations.map((r) => ({
+            ...r.recommendation,
+            cellKey: r.cellKey,
+            appliedRateEur: r.appliedRateEur,
+            decidedBy: r.decidedBy,
+            decidedAt: r.decidedAt,
+          })),
+          historyEntries: auditEntries,
+        }),
+      }).catch(() => undefined);
+    }
+  } catch {
+    // Non bloquant en test unitaire isolé sans serveur Express
+  }
+
+  // 2. Persistance Supabase réelle et vérifiée lorsque Supabase est configuré
+  if (!isSupabaseConfigured()) {
+    return { ok: true, dbPersisted: false };
+  }
+
+  const cellsRes: SupabaseMutationResult = await syncRatePlanningCellsToSupabase(cells);
+  if (!cellsRes.ok) {
+    return {
+      ok: false,
+      dbPersisted: false,
+      error: cellsRes.error || 'Échec de sauvegarde rate_calendar_cells dans Supabase.',
+      tableMissing: cellsRes.tableMissing,
+    };
+  }
+
+  if (recommendations.length > 0) {
+    const ledgerRes = await upsertRateRecommendationsLedgerToSupabase(recommendations);
+    if (!ledgerRes.ok) {
+      return {
+        ok: false,
+        dbPersisted: false,
+        error: ledgerRes.error || 'Échec de sauvegarde rate_recommendations_ledger dans Supabase.',
+        tableMissing: ledgerRes.tableMissing,
+      };
+    }
+  }
+
+  if (auditEntries.length > 0) {
+    const auditRes = await syncRateAuditHistoryBatchToSupabase(auditEntries);
+    if (!auditRes.ok && auditRes.error) {
+      // L'audit history peut échouer si sync_status = saved_local avant Migration 10 -> vérifier erreur critique uniquement
+      const lower = auditRes.error.toLowerCase();
+      if (!lower.includes('rate_cell_audit_history_sync_status_check')) {
+        return {
+          ok: false,
+          dbPersisted: false,
+          error: auditRes.error,
+          tableMissing: auditRes.tableMissing,
+        };
+      }
+    }
+  }
+
+  for (const op of operations) {
+    await syncRateSyncOperationToSupabase(op);
+  }
+
+  return { ok: true, dbPersisted: true };
+}
+
 function mirrorPlanningBarToIntelligenceGrid(
   hotelId: string,
   stayDate: string,
@@ -587,7 +773,8 @@ function mirrorPlanningBarToIntelligenceGrid(
   minStay: number,
   status: 'applied' | 'modified' | 'rejected',
   note: string,
-  actor: string
+  actor: string,
+  notify: boolean = true
 ): void {
   const records = getRateIntelligenceRecords(hotelId);
   if (!records.length) return;
@@ -596,17 +783,20 @@ function mirrorPlanningBarToIntelligenceGrid(
     return {
       ...rec,
       status,
+      hasRealBarRate: status === 'rejected' ? rec.hasRealBarRate : newBarRate > 0,
       appliedRateEur: status === 'rejected' ? rec.appliedRateEur : newBarRate,
       appliedMinStay: status === 'rejected' ? rec.appliedMinStay : minStay,
       currentBarEur: status === 'rejected' ? rec.currentBarEur : newBarRate,
       currentMinStay: status === 'rejected' ? rec.currentMinStay : minStay,
-      deltaVsCurrentEur: status === 'rejected' ? rec.deltaVsCurrentEur : rec.suggestedBarEur - newBarRate,
+      deltaVsCurrentEur: status === 'rejected' ? rec.deltaVsCurrentEur : 0,
+      deltaVsCurrentPercent: status === 'rejected' ? rec.deltaVsCurrentPercent : 0,
+      underpricedAlert: status === 'rejected' ? rec.underpricedAlert : false,
       decisionNote: note,
       decidedBy: actor,
       lastDecisionAt: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
     };
   });
-  saveRateIntelligenceRecords(hotelId, updated);
+  saveRateIntelligenceRecords(hotelId, updated, notify);
 }
 
 export interface RateChangeImpactPreview {
@@ -730,6 +920,9 @@ export interface PushSyncOutcome {
   failedCount: number;
   conflictCount: number;
   lastError?: string;
+  dbPersisted?: boolean;
+  dbError?: string;
+  rolledBack?: boolean;
 }
 
 /**
@@ -1028,10 +1221,41 @@ export async function dispatchOutboundPush(
     };
   });
 
+  const touchedCells = currentCells.filter((c) => targetCells.some((t) => t.cellKey === c.cellKey));
+  const recoPayload = touchedCells
+    .filter((c) => Boolean(c.recommendation))
+    .map((c) => ({
+      recommendation: c.recommendation!,
+      cellKey: c.cellKey,
+      appliedRateEur: c.currentRateEur,
+      decidedBy: actor,
+      decidedAt: now,
+    }));
+
+  const dbRes = await persistPlanningArtifactsToDatabase({
+    hotelId: hotel.id,
+    cells: touchedCells,
+    recommendations: recoPayload,
+    auditEntries,
+    operations: completedOps,
+  });
+
+  if (!dbRes.ok) {
+    return {
+      cells: getRatePlanningCells(hotel),
+      operations: getRateSyncOperations(hotel.id),
+      conflicts: updatedConflicts,
+      history: getRateAuditHistory(hotel.id),
+      syncedCount: 0,
+      failedCount: targetCells.length,
+      conflictCount: 0,
+      lastError: dbRes.error || 'Échec de persistance Supabase',
+      dbPersisted: false,
+      dbError: dbRes.error,
+    };
+  }
+
   saveRatePlanningCells(hotel.id, currentCells);
-  void syncRatePlanningCellsToSupabase(
-    currentCells.filter((c) => targetCells.some((t) => t.cellKey === c.cellKey))
-  );
   const operations = appendSyncOperations(hotel.id, completedOps);
   const history = appendAuditHistory(hotel.id, auditEntries);
 
@@ -1086,6 +1310,7 @@ export async function dispatchOutboundPush(
     failedCount,
     conflictCount,
     lastError,
+    dbPersisted: dbRes.dbPersisted,
   };
 }
 
@@ -1254,23 +1479,11 @@ export async function acceptRecommendationInPlanning(
     return cell;
   });
 
+  const preAcceptCellsSnapshot = [...allCells];
+  const preAcceptRiSnapshot = getRateIntelligenceRecords(hotel);
   saveRatePlanningCells(hotel.id, updatedCellsList);
 
-  const activeRefCode = resolveReferencePlanCode(cfg, targetCell.roomTypeCode, targetCell.stayDate);
-  const firstCatCode = cfg.roomCategories[0]?.code || 'classique';
-  if (targetCell.ratePlanCode === activeRefCode && targetCell.roomTypeCode === firstCatCode) {
-    mirrorPlanningBarToIntelligenceGrid(
-      hotel.id,
-      targetCell.stayDate,
-      newRate,
-      rec.suggestedMinStay || 1,
-      'applied',
-      `Recommandation ${rec.recommendationId} (${role.toUpperCase()}) acceptée dans le Planning Tarifaire`,
-      actor
-    );
-  }
-
-  return dispatchOutboundPush(
+  const pushOutcome = await dispatchOutboundPush(
     hotel,
     cellsToPush,
     'flowtym_auto',
@@ -1283,21 +1496,54 @@ export async function acceptRecommendationInPlanning(
       recommendationId: rec.recommendationId,
     }
   );
+
+  // Rollback complet si la sauvegarde DB Supabase a échoué
+  if (pushOutcome.dbError) {
+    saveRatePlanningCells(hotel.id, preAcceptCellsSnapshot);
+    saveRateIntelligenceRecords(hotel.id, preAcceptRiSnapshot, false);
+    return {
+      ...pushOutcome,
+      cells: preAcceptCellsSnapshot,
+      rolledBack: true,
+    };
+  }
+
+  const activeRefCode = resolveReferencePlanCode(cfg, targetCell.roomTypeCode, targetCell.stayDate);
+  const firstCatCode = cfg.roomCategories.find((rc) => rc.isActive && !rc.isArchived)?.code || cfg.roomCategories[0]?.code || 'classique';
+  if (targetCell.ratePlanCode === activeRefCode && targetCell.roomTypeCode === firstCatCode && pushOutcome.conflictCount === 0) {
+    mirrorPlanningBarToIntelligenceGrid(
+      hotel.id,
+      targetCell.stayDate,
+      newRate,
+      rec.suggestedMinStay || 1,
+      'applied',
+      `Recommandation ${rec.recommendationId} (${role.toUpperCase()}) acceptée dans le Planning Tarifaire`,
+      actor
+    );
+  }
+
+  return pushOutcome;
 }
 
 /**
- * ACTION : REFUSER UNE RECOMMANDATION RM
+ * ACTION : REFUSER UNE RECOMMANDATION RM (avec persistance DB vérifiée)
  */
-export function rejectRecommendationInPlanning(
+export async function rejectRecommendationInPlanning(
   hotel: Hotel,
   cellKey: string,
   reason: string,
   actor: string = 'Wali Larabi (Head of RM)'
-): { cells: RateCalendarCell[]; history: RateAuditHistoryEntry[] } {
+): Promise<{
+  ok: boolean;
+  cells: RateCalendarCell[];
+  history: RateAuditHistoryEntry[];
+  dbPersisted?: boolean;
+  dbError?: string;
+}> {
   const allCells = getRatePlanningCells(hotel);
   const target = allCells.find((c) => c.cellKey === cellKey);
   if (!target || !target.recommendation) {
-    return { cells: allCells, history: getRateAuditHistory(hotel.id) };
+    return { ok: false, cells: allCells, history: getRateAuditHistory(hotel.id), dbError: 'Recommandation introuvable pour cette cellule.' };
   }
 
   const now = new Date().toISOString();
@@ -1305,6 +1551,7 @@ export function rejectRecommendationInPlanning(
     if (c.cellKey !== cellKey || !c.recommendation) return c;
     return {
       ...c,
+      version: c.version + 1,
       recommendation: {
         ...c.recommendation,
         status: 'rejected' as const,
@@ -1314,32 +1561,56 @@ export function rejectRecommendationInPlanning(
     };
   });
 
-  saveRatePlanningCells(hotel.id, updated);
-  void syncRatePlanningCellsToSupabase(updated.filter((c) => c.cellKey === cellKey));
+  const touched = updated.filter((c) => c.cellKey === cellKey);
+  const auditEntry: RateAuditHistoryEntry = {
+    id: `hist-rej-${Date.now()}`,
+    hotelId: hotel.id,
+    cellKey,
+    stayDate: target.stayDate,
+    roomTypeCode: target.roomTypeCode,
+    ratePlanCode: target.ratePlanCode,
+    actionType: 'recommendation_rejected',
+    previousRateEur: target.currentRateEur,
+    newRateEur: target.currentRateEur,
+    origin: 'flowtym_manual',
+    syncStatus: target.syncStatus,
+    recommendationId: target.recommendation.recommendationId,
+    actor,
+    reason: `Recommandation refusée (${target.recommendation.recommendedRateEur}€ ignoré) : ${reason}`,
+    createdAt: now,
+  };
 
-  const history = appendAuditHistory(hotel.id, [
-    {
-      id: `hist-rej-${Date.now()}`,
-      hotelId: hotel.id,
-      cellKey,
-      stayDate: target.stayDate,
-      roomTypeCode: target.roomTypeCode,
-      ratePlanCode: target.ratePlanCode,
-      actionType: 'recommendation_rejected',
-      previousRateEur: target.currentRateEur,
-      newRateEur: target.currentRateEur,
-      origin: 'flowtym_manual',
-      syncStatus: target.syncStatus,
-      recommendationId: target.recommendation.recommendationId,
-      actor,
-      reason: `Recommandation refusée (${target.recommendation.recommendedRateEur}€ ignoré) : ${reason}`,
-      createdAt: now,
-    },
-  ]);
+  const dbRes = await persistPlanningArtifactsToDatabase({
+    hotelId: hotel.id,
+    cells: touched,
+    recommendations: touched
+      .filter((c) => Boolean(c.recommendation))
+      .map((c) => ({
+        recommendation: c.recommendation!,
+        cellKey: c.cellKey,
+        appliedRateEur: c.currentRateEur,
+        decidedBy: actor,
+        decidedAt: now,
+      })),
+    auditEntries: [auditEntry],
+  });
+
+  if (!dbRes.ok) {
+    return {
+      ok: false,
+      cells: allCells,
+      history: getRateAuditHistory(hotel.id),
+      dbPersisted: false,
+      dbError: dbRes.error || 'Échec de sauvegarde du refus en base.',
+    };
+  }
+
+  saveRatePlanningCells(hotel.id, updated);
+  const history = appendAuditHistory(hotel.id, [auditEntry]);
 
   const cfg = getHotelTariffConfig(hotel);
   const activeRefCode = resolveReferencePlanCode(cfg, target.roomTypeCode, target.stayDate);
-  const firstCatCode = cfg.roomCategories[0]?.code || 'classique';
+  const firstCatCode = cfg.roomCategories.find((rc) => rc.isActive && !rc.isArchived)?.code || cfg.roomCategories[0]?.code || 'classique';
   if (target.ratePlanCode === activeRefCode && target.roomTypeCode === firstCatCode) {
     mirrorPlanningBarToIntelligenceGrid(
       hotel.id,
@@ -1352,7 +1623,7 @@ export function rejectRecommendationInPlanning(
     );
   }
 
-  return { cells: updated, history };
+  return { ok: true, cells: updated, history, dbPersisted: dbRes.dbPersisted };
 }
 
 /**
@@ -1488,10 +1759,109 @@ export async function updateCellManuallyInPlanning(
     return cell;
   });
 
+  const preUpdateCellsSnapshot = [...allCells];
+  const preUpdateRiSnapshot = getRateIntelligenceRecords(hotel);
   saveRatePlanningCells(hotel.id, updatedCells);
 
   const activeRefCode = resolveReferencePlanCode(cfg, target.roomTypeCode, target.stayDate);
-  const firstCatCode = cfg.roomCategories[0]?.code || 'classique';
+  const firstCatCode = cfg.roomCategories.find((rc) => rc.isActive && !rc.isArchived)?.code || cfg.roomCategories[0]?.code || 'classique';
+
+  if (patch.saveOnly) {
+    const auditEntry: RateAuditHistoryEntry = {
+      id: `hist-loc-${Date.now()}`,
+      hotelId: hotel.id,
+      cellKey: target.cellKey,
+      stayDate: target.stayDate,
+      roomTypeCode: target.roomTypeCode,
+      ratePlanCode: target.ratePlanCode,
+      actionType: 'manual_edit',
+      previousRateEur: target.currentRateEur,
+      newRateEur: nextRate,
+      origin: 'flowtym_manual',
+      syncStatus: 'saved_local',
+      actor,
+      reason: patch.reason || `Enregistré dans FLOWTYM sans envoi immédiat (${nextRate}€, stock ${nextInv})`,
+      createdAt: now,
+    };
+    const dbRes = await persistPlanningArtifactsToDatabase({
+      hotelId: hotel.id,
+      cells: cellsToPush,
+      recommendations: cellsToPush
+        .filter((c) => Boolean(c.recommendation))
+        .map((c) => ({
+          recommendation: c.recommendation!,
+          cellKey: c.cellKey,
+          appliedRateEur: c.currentRateEur,
+          decidedBy: actor,
+          decidedAt: now,
+        })),
+      auditEntries: [auditEntry],
+    });
+    if (!dbRes.ok) {
+      saveRatePlanningCells(hotel.id, preUpdateCellsSnapshot);
+      saveRateIntelligenceRecords(hotel.id, preUpdateRiSnapshot, false);
+      return {
+        cells: preUpdateCellsSnapshot,
+        operations: getRateSyncOperations(hotel.id),
+        conflicts: getRateSyncConflicts(hotel.id),
+        history: getRateAuditHistory(hotel.id),
+        syncedCount: 0,
+        failedCount: cellsToPush.length,
+        conflictCount: 0,
+        lastError: dbRes.error,
+        dbPersisted: false,
+        dbError: dbRes.error,
+        rolledBack: true,
+      };
+    }
+
+    const history = appendAuditHistory(hotel.id, [auditEntry]);
+    if (target.ratePlanCode === activeRefCode && target.roomTypeCode === firstCatCode) {
+      mirrorPlanningBarToIntelligenceGrid(
+        hotel.id,
+        target.stayDate,
+        nextRate,
+        patch.minStay ?? target.minStay,
+        'modified',
+        patch.reason || `Modification manuelle dans le Planning Tarifaire (${nextRate}€)`,
+        actor
+      );
+    }
+    return {
+      cells: updatedCells,
+      operations: getRateSyncOperations(hotel.id),
+      conflicts: getRateSyncConflicts(hotel.id),
+      history,
+      syncedCount: 0,
+      failedCount: 0,
+      conflictCount: 0,
+      dbPersisted: dbRes.dbPersisted,
+    };
+  }
+
+  const pushOutcome = await dispatchOutboundPush(
+    hotel,
+    cellsToPush,
+    'flowtym_manual',
+    'manual_edit',
+    actor,
+    patch.reason || `Modification manuelle : ${target.currentRateEur}€ → ${nextRate}€`,
+    {
+      forceOverwrite: patch.forceOverwrite,
+      simulateOutcome: patch.simulateOutcome,
+    }
+  );
+
+  if (pushOutcome.dbError) {
+    saveRatePlanningCells(hotel.id, preUpdateCellsSnapshot);
+    saveRateIntelligenceRecords(hotel.id, preUpdateRiSnapshot, false);
+    return {
+      ...pushOutcome,
+      cells: preUpdateCellsSnapshot,
+      rolledBack: true,
+    };
+  }
+
   if (target.ratePlanCode === activeRefCode && target.roomTypeCode === firstCatCode) {
     mirrorPlanningBarToIntelligenceGrid(
       hotel.id,
@@ -1504,48 +1874,7 @@ export async function updateCellManuallyInPlanning(
     );
   }
 
-  if (patch.saveOnly) {
-    const history = appendAuditHistory(hotel.id, [
-      {
-        id: `hist-loc-${Date.now()}`,
-        hotelId: hotel.id,
-        cellKey: target.cellKey,
-        stayDate: target.stayDate,
-        roomTypeCode: target.roomTypeCode,
-        ratePlanCode: target.ratePlanCode,
-        actionType: 'manual_edit',
-        previousRateEur: target.currentRateEur,
-        newRateEur: nextRate,
-        origin: 'flowtym_manual',
-        syncStatus: 'saved_local',
-        actor,
-        reason: patch.reason || `Enregistré dans FLOWTYM sans envoi immédiat (${nextRate}€, stock ${nextInv})`,
-        createdAt: now,
-      },
-    ]);
-    return {
-      cells: updatedCells,
-      operations: getRateSyncOperations(hotel.id),
-      conflicts: getRateSyncConflicts(hotel.id),
-      history,
-      syncedCount: 0,
-      failedCount: 0,
-      conflictCount: 0,
-    };
-  }
-
-  return dispatchOutboundPush(
-    hotel,
-    cellsToPush,
-    'flowtym_manual',
-    'manual_edit',
-    actor,
-    patch.reason || `Modification manuelle : ${target.currentRateEur}€ → ${nextRate}€`,
-    {
-      forceOverwrite: patch.forceOverwrite,
-      simulateOutcome: patch.simulateOutcome,
-    }
-  );
+  return pushOutcome;
 }
 
 /**
@@ -2619,6 +2948,718 @@ export async function simulateExternalSystemChange(params: {
   return resp.json();
 }
 
+export interface UnifiedRateValidationResult {
+  ok: boolean;
+  action: 'accepted' | 'modified' | 'rejected';
+  hotelId: string;
+  stayDate: string;
+  roomTypeCode: string;
+  ratePlanCode: string;
+  appliedRateEur: number;
+  previousRateEur: number;
+  minStay: number;
+  status: 'applied' | 'modified' | 'rejected' | 'pending';
+  dbPersisted: boolean;
+  dbError?: string;
+  syncedCount: number;
+  failedCount: number;
+  conflictCount: number;
+  affectedCellKeys: string[];
+  cells: RateCalendarCell[];
+  records: DailyRateIntelligence[];
+  message: string;
+}
+
+/**
+ * WORKFLOW UNIFIÉ DE VALIDATION / MODIFICATION / REFUS DES SUGGESTIONS TARIFAIRES
+ * Utilisé par Pricing Intelligent, Planning Tarifaire et le Centre de Décision.
+ * Garantit :
+ *  - Création paresseuse de la cellule si date > 90j
+ *  - Persistance vérifiée en base (Supabase + serveur Express) AVANT confirmation UI
+ *  - Rollback complet en cas d'échec DB (zéro fausse confirmation)
+ *  - Synchronisation bidirectionnelle immédiate Pricing Intelligent <-> Planning Tarifaire
+ */
+export async function validateRateSuggestionUnified(params: {
+  hotel: Hotel;
+  stayDate: string;
+  action: 'accept' | 'modify' | 'reject';
+  recordId?: string;
+  cellKey?: string;
+  roomTypeCode?: string;
+  ratePlanCode?: RatePlanCode;
+  customRateEur?: number;
+  minStay?: number;
+  reasonCode?: RMModificationReasonCode;
+  reasonNote?: string;
+  actor?: string;
+  cascadeDerivedPlans?: boolean;
+  forceOverwrite?: boolean;
+  simulateOutcome?: 'failed' | 'rejected';
+}): Promise<UnifiedRateValidationResult> {
+  const { hotel, stayDate, action } = params;
+  const actor = params.actor || 'Wali Larabi (Head of RM)';
+  const cfg = getHotelTariffConfig(hotel);
+
+  let resolvedRoomTypeCode = params.roomTypeCode;
+  let resolvedRatePlanCode = params.ratePlanCode;
+  if (params.cellKey && (!resolvedRoomTypeCode || !resolvedRatePlanCode)) {
+    const parts = params.cellKey.split('::');
+    if (parts.length >= 4) {
+      resolvedRoomTypeCode = resolvedRoomTypeCode || parts[1];
+      resolvedRatePlanCode = resolvedRatePlanCode || (parts[2] as RatePlanCode);
+    }
+  }
+
+  const firstCatCode =
+    cfg.roomCategories.find((rc) => rc.isActive && !rc.isArchived)?.code ||
+    cfg.roomCategories[0]?.code ||
+    'classique';
+  const roomTypeCode = resolvedRoomTypeCode || firstCatCode;
+  const activeRefPlanForRoom = resolveReferencePlanCode(cfg, roomTypeCode, stayDate);
+  const ratePlanCode = resolvedRatePlanCode || activeRefPlanForRoom;
+
+  // Garantir l'existence des cellules même au-delà des 90 jours initiaux
+  const cellsWithDate = ensurePlanningCellsForDateRange(hotel, stayDate, stayDate);
+  const targetKey = params.cellKey || buildCellKey(hotel.id, roomTypeCode, ratePlanCode, stayDate);
+  let targetCell = cellsWithDate.find((c) => c.cellKey === targetKey);
+  if (!targetCell) {
+    const resynced = syncCellsWithTariffConfig(hotel);
+    targetCell = resynced.find((c) => c.cellKey === targetKey);
+  }
+
+  const preCellsSnapshot = getRatePlanningCells(hotel);
+  const preRiSnapshot = getRateIntelligenceRecords(hotel);
+  const matchedRi =
+    preRiSnapshot.find((r) => (params.recordId ? r.id === params.recordId : r.dateStr === stayDate)) ||
+    null;
+
+  if (!targetCell) {
+    return {
+      ok: false,
+      action: action === 'accept' ? 'accepted' : action === 'modify' ? 'modified' : 'rejected',
+      hotelId: hotel.id,
+      stayDate,
+      roomTypeCode,
+      ratePlanCode,
+      appliedRateEur: matchedRi?.currentBarEur ?? 0,
+      previousRateEur: matchedRi?.currentBarEur ?? 0,
+      minStay: matchedRi?.currentMinStay ?? 1,
+      status: 'pending',
+      dbPersisted: false,
+      dbError: `Cellule tarifaire introuvable pour ${hotel.name} · ${stayDate} · ${roomTypeCode} · ${ratePlanCode}.`,
+      syncedCount: 0,
+      failedCount: 1,
+      conflictCount: 0,
+      affectedCellKeys: [],
+      cells: preCellsSnapshot,
+      records: preRiSnapshot,
+      message: `Cellule tarifaire introuvable pour ${stayDate} (${roomTypeCode} / ${ratePlanCode}).`,
+    };
+  }
+
+  const isReferenceTarget =
+    roomTypeCode === firstCatCode && ratePlanCode === resolveReferencePlanCode(cfg, firstCatCode, stayDate);
+
+  // Cas 1 : REFUS
+  if (action === 'reject') {
+    const rejectNote = params.reasonNote?.trim() || 'Maintien tarifaire décidé par le Revenue Manager';
+    let rejCells = preCellsSnapshot;
+    let dbError: string | undefined;
+    let dbPersisted = false;
+
+    if (targetCell.recommendation) {
+      const rejRes = await rejectRecommendationInPlanning(hotel, targetKey, rejectNote, actor);
+      rejCells = rejRes.cells;
+      dbPersisted = Boolean(rejRes.dbPersisted);
+      dbError = rejRes.dbError;
+      if (!rejRes.ok) {
+        saveRatePlanningCells(hotel.id, preCellsSnapshot);
+        saveRateIntelligenceRecords(hotel.id, preRiSnapshot, false);
+        return {
+          ok: false,
+          action: 'rejected',
+          hotelId: hotel.id,
+          stayDate,
+          roomTypeCode,
+          ratePlanCode,
+          appliedRateEur: targetCell.currentRateEur,
+          previousRateEur: targetCell.currentRateEur,
+          minStay: targetCell.minStay,
+          status: 'pending',
+          dbPersisted: false,
+          dbError,
+          syncedCount: 0,
+          failedCount: 1,
+          conflictCount: 0,
+          affectedCellKeys: [],
+          cells: preCellsSnapshot,
+          records: preRiSnapshot,
+          message: `Échec enregistrement du refus en base : ${dbError}`,
+        };
+      }
+    } else if (isSupabaseConfigured()) {
+      // Pas de reco cellulaire (ex: recommandation RM négative/maintien côté Pricing) -> persister dans ledger
+      const synthRec: RateRecommendationMetadata = {
+        recommendationId: `REC-${hotel.id.toUpperCase()}-${stayDate}-${roomTypeCode.toUpperCase()}-${ratePlanCode}`,
+        hotelId: hotel.id,
+        stayDate,
+        roomTypeCode,
+        ratePlanCode,
+        currentRateEur: targetCell.currentRateEur,
+        recommendedRateEur: matchedRi?.suggestedBarEur ?? targetCell.currentRateEur,
+        deltaEur: 0,
+        deltaPct: 0,
+        confidenceScore: matchedRi?.confidenceScore ?? 80,
+        justification: rejectNote,
+        createdAt: new Date().toISOString(),
+        algorithmVersion: 'FLOWTYM-RM-v4.5',
+        suggestedMinStay: matchedRi?.suggestedMinStay ?? targetCell.minStay,
+        suggestedStopSell: false,
+        status: 'rejected',
+        rejectionReason: rejectNote,
+      };
+      const dbRes = await persistPlanningArtifactsToDatabase({
+        hotelId: hotel.id,
+        cells: [targetCell],
+        recommendations: [
+          {
+            recommendation: synthRec,
+            cellKey: targetCell.cellKey,
+            appliedRateEur: targetCell.currentRateEur,
+            decidedBy: actor,
+            decidedAt: new Date().toISOString(),
+          },
+        ],
+      });
+      if (!dbRes.ok) {
+        return {
+          ok: false,
+          action: 'rejected',
+          hotelId: hotel.id,
+          stayDate,
+          roomTypeCode,
+          ratePlanCode,
+          appliedRateEur: targetCell.currentRateEur,
+          previousRateEur: targetCell.currentRateEur,
+          minStay: targetCell.minStay,
+          status: 'pending',
+          dbPersisted: false,
+          dbError: dbRes.error,
+          syncedCount: 0,
+          failedCount: 1,
+          conflictCount: 0,
+          affectedCellKeys: [],
+          cells: preCellsSnapshot,
+          records: preRiSnapshot,
+          message: `Échec enregistrement en base : ${dbRes.error}`,
+        };
+      }
+      dbPersisted = dbRes.dbPersisted;
+    }
+
+    let updatedRi = preRiSnapshot;
+    if (isReferenceTarget && matchedRi) {
+      updatedRi = rejectRateSuggestion(hotel.id, matchedRi.id, rejectNote, actor);
+    }
+
+    return {
+      ok: true,
+      action: 'rejected',
+      hotelId: hotel.id,
+      stayDate,
+      roomTypeCode,
+      ratePlanCode,
+      appliedRateEur: targetCell.currentRateEur,
+      previousRateEur: targetCell.currentRateEur,
+      minStay: targetCell.minStay,
+      status: 'rejected',
+      dbPersisted,
+      syncedCount: 0,
+      failedCount: 0,
+      conflictCount: 0,
+      affectedCellKeys: [targetKey],
+      cells: rejCells,
+      records: updatedRi,
+      message: `Recommandation refusée pour le ${stayDate}. Tarif maintenu à ${targetCell.currentRateEur}€`,
+    };
+  }
+
+  // Cas 2 : ACCEPTATION OU MODIFICATION
+  const targetRateEur =
+    action === 'modify' && typeof params.customRateEur === 'number' && Number.isFinite(params.customRateEur)
+      ? Math.round(params.customRateEur)
+      : params.cellKey && targetCell.recommendation?.recommendedRateEur
+      ? Math.round(targetCell.recommendation.recommendedRateEur)
+      : matchedRi?.suggestedBarEur && isReferenceTarget
+      ? Math.round(matchedRi.suggestedBarEur)
+      : targetCell.recommendation?.recommendedRateEur
+      ? Math.round(targetCell.recommendation.recommendedRateEur)
+      : Math.round(params.customRateEur ?? targetCell.currentRateEur);
+
+  if (!Number.isFinite(targetRateEur) || targetRateEur <= 0) {
+    return {
+      ok: false,
+      action: action === 'accept' ? 'accepted' : 'modified',
+      hotelId: hotel.id,
+      stayDate,
+      roomTypeCode,
+      ratePlanCode,
+      appliedRateEur: targetCell.currentRateEur,
+      previousRateEur: targetCell.currentRateEur,
+      minStay: targetCell.minStay,
+      status: 'pending',
+      dbPersisted: false,
+      dbError: 'Tarif cible invalide (<= 0€).',
+      syncedCount: 0,
+      failedCount: 1,
+      conflictCount: 0,
+      affectedCellKeys: [],
+      cells: preCellsSnapshot,
+      records: preRiSnapshot,
+      message: 'Tarif cible invalide (doit être supérieur à 0 €).',
+    };
+  }
+
+  const targetMinStay = Math.max(
+    1,
+    Math.round(params.minStay ?? (isReferenceTarget ? matchedRi?.suggestedMinStay : undefined) ?? targetCell.minStay ?? 1)
+  );
+  const previousRateEur = targetCell.currentRateEur;
+  const role = getCellRoleForPlan(hotel, roomTypeCode, ratePlanCode, stayDate);
+  const cascadeDerivedPlans =
+    params.cascadeDerivedPlans !== undefined ? params.cascadeDerivedPlans : role !== 'independent';
+
+  let outcome: PushSyncOutcome & { blockedByStaleCheck?: boolean };
+
+  // Si on accepte une recommandation pending dont le tarif correspond exactement, utiliser acceptRecommendationInPlanning
+  if (
+    action === 'accept' &&
+    targetCell.recommendation &&
+    targetCell.recommendation.status === 'pending' &&
+    Math.round(targetCell.recommendation.recommendedRateEur) === targetRateEur
+  ) {
+    outcome = await acceptRecommendationInPlanning(hotel, targetKey, {
+      actor,
+      cascadeDerivedPlans,
+      forceOverwrite: params.forceOverwrite ?? true,
+      simulateOutcome: params.simulateOutcome,
+    });
+  } else {
+    // Assurer qu'un objet recommendation existe avec le statut 'accepted' ou 'modified' sur la cellule
+    const now = new Date().toISOString();
+    const nextRecMeta: RateRecommendationMetadata = targetCell.recommendation
+      ? {
+          ...targetCell.recommendation,
+          recommendedRateEur: action === 'accept' ? targetRateEur : targetCell.recommendation.recommendedRateEur,
+          status: action === 'accept' ? 'accepted' : 'modified',
+        }
+      : {
+          recommendationId: `REC-${hotel.id.toUpperCase()}-${stayDate}-${roomTypeCode.toUpperCase()}-${ratePlanCode}`,
+          hotelId: hotel.id,
+          stayDate,
+          roomTypeCode,
+          ratePlanCode,
+          currentRateEur: previousRateEur,
+          recommendedRateEur: matchedRi?.suggestedBarEur ?? targetRateEur,
+          deltaEur: targetRateEur - previousRateEur,
+          deltaPct: previousRateEur > 0 ? Math.round(((targetRateEur - previousRateEur) / previousRateEur) * 1000) / 10 : 0,
+          confidenceScore: matchedRi?.confidenceScore ?? 85,
+          justification:
+            params.reasonNote ||
+            matchedRi?.justification ||
+            `Décision RM (${action === 'accept' ? 'Validation' : 'Modification'} ${targetRateEur}€)`,
+          createdAt: now,
+          algorithmVersion: 'FLOWTYM-RM-v4.5',
+          suggestedMinStay: targetMinStay,
+          suggestedStopSell: false,
+          status: action === 'accept' ? 'accepted' : 'modified',
+          targetRole: role,
+        };
+
+    // Pré-attacher la reco sur la cellule avant updateCellManuallyInPlanning
+    const patchedCells = getRatePlanningCells(hotel).map((c) =>
+      c.cellKey === targetKey ? { ...c, recommendation: nextRecMeta } : c
+    );
+    saveRatePlanningCells(hotel.id, patchedCells, false);
+
+    outcome = await updateCellManuallyInPlanning(
+      hotel,
+      targetKey,
+      {
+        newRateEur: targetRateEur,
+        minStay: targetMinStay,
+        reason:
+          params.reasonNote ||
+          (action === 'accept'
+            ? `Suggestion RM validée à ${targetRateEur}€`
+            : `Tarif personnalisé validé à ${targetRateEur}€`),
+        cascadeDerivedPlans,
+        forceOverwrite: params.forceOverwrite ?? true,
+        simulateOutcome: params.simulateOutcome,
+      },
+      actor
+    );
+
+    if (!outcome.dbError && action === 'accept') {
+      const fixedCells = outcome.cells.map((c) =>
+        c.cellKey === targetKey && c.recommendation
+          ? { ...c, recommendation: { ...c.recommendation, status: 'accepted' as const } }
+          : c
+      );
+      saveRatePlanningCells(hotel.id, fixedCells);
+      outcome = { ...outcome, cells: fixedCells };
+      if (isSupabaseConfigured()) {
+        const updatedTarget = fixedCells.find((c) => c.cellKey === targetKey);
+        if (updatedTarget) {
+          await persistPlanningArtifactsToDatabase({
+            hotelId: hotel.id,
+            cells: [updatedTarget],
+            recommendations: updatedTarget.recommendation
+              ? [
+                  {
+                    recommendation: updatedTarget.recommendation,
+                    cellKey: updatedTarget.cellKey,
+                    appliedRateEur: updatedTarget.currentRateEur,
+                    decidedBy: actor,
+                    decidedAt: new Date().toISOString(),
+                  },
+                ]
+              : [],
+          });
+        }
+      }
+    }
+  }
+
+  // Si échec DB ou rollback effectué -> RI ne passe JAMAIS en validé !
+  if (outcome.dbError || outcome.rolledBack) {
+    saveRatePlanningCells(hotel.id, preCellsSnapshot);
+    saveRateIntelligenceRecords(hotel.id, preRiSnapshot, false);
+    return {
+      ok: false,
+      action: action === 'accept' ? 'accepted' : 'modified',
+      hotelId: hotel.id,
+      stayDate,
+      roomTypeCode,
+      ratePlanCode,
+      appliedRateEur: previousRateEur,
+      previousRateEur,
+      minStay: targetCell.minStay,
+      status: 'pending',
+      dbPersisted: false,
+      dbError: outcome.dbError || outcome.lastError || 'Échec de sauvegarde en base de données.',
+      syncedCount: 0,
+      failedCount: outcome.failedCount || 1,
+      conflictCount: outcome.conflictCount,
+      affectedCellKeys: [],
+      cells: preCellsSnapshot,
+      records: preRiSnapshot,
+      message: `Échec de l'enregistrement en base de données (${stayDate}) : ${outcome.dbError || outcome.lastError}`,
+    };
+  }
+
+  if (outcome.blockedByStaleCheck || outcome.conflictCount > 0) {
+    return {
+      ok: false,
+      action: action === 'accept' ? 'accepted' : 'modified',
+      hotelId: hotel.id,
+      stayDate,
+      roomTypeCode,
+      ratePlanCode,
+      appliedRateEur: previousRateEur,
+      previousRateEur,
+      minStay: targetCell.minStay,
+      status: 'pending',
+      dbPersisted: Boolean(outcome.dbPersisted),
+      syncedCount: outcome.syncedCount,
+      failedCount: outcome.failedCount,
+      conflictCount: outcome.conflictCount,
+      affectedCellKeys: [],
+      cells: outcome.cells,
+      records: preRiSnapshot,
+      message: outcome.lastError || 'Conflit détecté avec le système externe — résolution requise.',
+    };
+  }
+
+  // Succès vérifié -> synchroniser Pricing Intelligent (uniquement si catégorie/plan de référence)
+  let updatedRi = preRiSnapshot;
+  if (isReferenceTarget) {
+    if (matchedRi) {
+      updatedRi =
+        action === 'accept'
+          ? acceptRateSuggestion(hotel.id, matchedRi.id, actor)
+          : modifyRateSuggestion(
+              hotel.id,
+              matchedRi.id,
+              targetRateEur,
+              targetMinStay,
+              params.reasonCode || 'increase_higher',
+              params.reasonNote || '',
+              actor
+            );
+    } else {
+      mirrorPlanningBarToIntelligenceGrid(
+        hotel.id,
+        stayDate,
+        targetRateEur,
+        targetMinStay,
+        action === 'accept' ? 'applied' : 'modified',
+        params.reasonNote || `Tarif ${targetRateEur}€ validé et persisté`,
+        actor
+      );
+      updatedRi = getRateIntelligenceRecords(hotel);
+    }
+  }
+
+  const affectedCellKeys = outcome.cells
+    .filter((c) => c.stayDate === stayDate && c.roomTypeCode === roomTypeCode && (c.cellKey === targetKey || c.updatedAt === outcome.cells.find((x) => x.cellKey === targetKey)?.updatedAt))
+    .map((c) => c.cellKey);
+
+  return {
+    ok: true,
+    action: action === 'accept' ? 'accepted' : 'modified',
+    hotelId: hotel.id,
+    stayDate,
+    roomTypeCode,
+    ratePlanCode,
+    appliedRateEur: targetRateEur,
+    previousRateEur,
+    minStay: targetMinStay,
+    status: action === 'accept' ? 'applied' : 'modified',
+    dbPersisted: Boolean(outcome.dbPersisted),
+    syncedCount: outcome.syncedCount,
+    failedCount: outcome.failedCount,
+    conflictCount: outcome.conflictCount,
+    affectedCellKeys,
+    cells: outcome.cells,
+    records: updatedRi,
+    message:
+      outcome.failedCount > 0 && isSupabaseConfigured()
+        ? `Tarif ${targetRateEur}€ enregistré en base (${stayDate}) · Push connecteur en attente (${outcome.lastError || 'offline'}).`
+        : `Tarif ${targetRateEur}€ validé, enregistré et synchronisé (${stayDate} · ${roomTypeCode}/${ratePlanCode}).`,
+  };
+}
+
+/**
+ * VALIDATION GROUPÉE SÉCURISÉE (Pricing Intelligent)
+ * Valide séquentiellement chaque suggestion pending sur un hôtel et stoppe si erreur DB explicite.
+ */
+export async function applyAllRateSuggestionsUnified(
+  hotel: Hotel,
+  candidateRecords: DailyRateIntelligence[],
+  actor: string = 'Wali Larabi (Head of RM)'
+): Promise<{
+  ok: boolean;
+  appliedCount: number;
+  failedCount: number;
+  dbPersisted: boolean;
+  firstError?: string;
+  records: DailyRateIntelligence[];
+}> {
+  const pending = candidateRecords.filter((r) => r.status !== 'applied' && r.hasRealBarRate && r.suggestedBarEur > 0);
+  let appliedCount = 0;
+  let failedCount = 0;
+  let dbPersisted = false;
+  let firstError: string | undefined;
+
+  for (const rec of pending.slice(0, 60)) {
+    const res = await validateRateSuggestionUnified({
+      hotel,
+      stayDate: rec.dateStr,
+      action: 'accept',
+      recordId: rec.id,
+      actor,
+    });
+    if (res.ok) {
+      appliedCount++;
+      if (res.dbPersisted) dbPersisted = true;
+    } else {
+      failedCount++;
+      if (!firstError) firstError = res.dbError || res.message;
+      // En cas d'erreur DB critique (table manquante / RLS), interrompre la boucle pour éviter de spammer
+      if (res.dbError) break;
+    }
+  }
+
+  return {
+    ok: failedCount === 0 && appliedCount > 0,
+    appliedCount,
+    failedCount,
+    dbPersisted,
+    firstError,
+    records: getRateIntelligenceRecords(hotel),
+  };
+}
+
+/**
+ * HYDRATATION AU RECHARGEMENT / RECONNEXION (Supabase + Fallback Serveur Express)
+ * Restaure les cellules, tarifs appliqués et statuts de recommandation pour le Planning Tarifaire & Pricing Intelligent.
+ */
+export async function hydrateRatePlanningState(hotel: Hotel): Promise<RateCalendarCell[]> {
+  const localCells = getRatePlanningCells(hotel);
+  let remoteCells: RateCalendarCell[] = [];
+  let ledgerItems: Awaited<ReturnType<typeof fetchRateRecommendationsLedgerFromSupabase>> = [];
+
+  if (isSupabaseConfigured()) {
+    const [sbCells, sbLedger, sbHistory] = await Promise.all([
+      fetchRatePlanningCellsFromSupabase(hotel.id),
+      fetchRateRecommendationsLedgerFromSupabase(hotel.id),
+      fetchRateAuditHistoryFromSupabase(hotel.id),
+    ]);
+    if (sbCells && sbCells.length > 0) {
+      remoteCells = sbCells;
+    }
+    ledgerItems = sbLedger;
+    if (sbHistory.length > 0) {
+      const existingHist = getRateAuditHistory(hotel.id);
+      const seen = new Set(existingHist.map((h) => h.id));
+      const mergedHist = [...existingHist];
+      for (const h of sbHistory) {
+        if (!seen.has(h.id)) {
+          mergedHist.push(h);
+          seen.add(h.id);
+        }
+      }
+      mergedHist.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      safeWrite(`${HISTORY_KEY_PREFIX}${hotel.id}`, mergedHist.slice(0, 400));
+    }
+  }
+
+  // Repli / complément depuis le serveur Express (.flowtym-data/rate-planning.json) si aucun retour Supabase ou pour dates hors Supabase
+  if (remoteCells.length === 0 && typeof fetch !== 'undefined') {
+    try {
+      const resp = await fetch(resolveApiUrl(`/api/rate-planning/cells/${encodeURIComponent(hotel.id)}`));
+      if (resp.ok) {
+        const json = await resp.json();
+        if (Array.isArray(json.cells) && json.cells.length > 0) {
+          remoteCells = json.cells;
+        }
+        if (Array.isArray(json.decisions) && ledgerItems.length === 0) {
+          ledgerItems = json.decisions;
+        }
+      }
+    } catch {
+      // ignore offline
+    }
+  }
+
+  if (remoteCells.length === 0 && ledgerItems.length === 0) {
+    return localCells;
+  }
+
+  const remoteByKey = new Map(remoteCells.map((c) => [c.cellKey, c]));
+  const ledgerByCellKey = new Map(
+    ledgerItems.map((l) => [
+      l.cellKey || buildCellKey(hotel.id, l.roomTypeCode, l.ratePlanCode as RatePlanCode, l.stayDate),
+      l,
+    ])
+  );
+
+  const mergedByKey = new Map<string, RateCalendarCell>();
+  for (const lc of localCells) {
+    const rc = remoteByKey.get(lc.cellKey);
+    const lr = ledgerByCellKey.get(lc.cellKey);
+
+    let chosen = lc;
+    if (rc) {
+      const lcDecisionDone = lc.recommendation?.status && lc.recommendation.status !== 'pending';
+      const rcDecisionDone = rc.recommendation?.status && rc.recommendation.status !== 'pending';
+      const rcNewer =
+        rc.version > lc.version ||
+        (rc.updatedAt || '') > (lc.updatedAt || '') ||
+        (rcDecisionDone && !lcDecisionDone);
+      chosen = rcNewer ? rc : lc;
+    }
+
+    if (lr && lr.status !== 'pending') {
+      const appliedRate =
+        typeof lr.appliedRateEur === 'number' && lr.appliedRateEur > 0
+          ? lr.appliedRateEur
+          : lr.status === 'accepted'
+          ? lr.recommendedRateEur
+          : chosen.currentRateEur;
+      chosen = {
+        ...chosen,
+        currentRateEur: lr.status === 'rejected' ? chosen.currentRateEur : appliedRate,
+        flowtymSavedRateEur: lr.status === 'rejected' ? chosen.flowtymSavedRateEur : appliedRate,
+        recommendation: chosen.recommendation
+          ? { ...chosen.recommendation, status: lr.status, rejectionReason: lr.rejectionReason }
+          : {
+              recommendationId: lr.recommendationId,
+              hotelId: hotel.id,
+              stayDate: lr.stayDate,
+              roomTypeCode: lr.roomTypeCode,
+              ratePlanCode: lr.ratePlanCode as RatePlanCode,
+              currentRateEur: lr.currentRateEur,
+              recommendedRateEur: lr.recommendedRateEur,
+              deltaEur: lr.deltaEur,
+              deltaPct: lr.deltaPct,
+              confidenceScore: lr.confidenceScore,
+              justification: lr.justification,
+              createdAt: lr.createdAt,
+              algorithmVersion: lr.algorithmVersion,
+              suggestedMinStay: lr.suggestedMinStay,
+              suggestedStopSell: lr.suggestedStopSell,
+              status: lr.status,
+              rejectionReason: lr.rejectionReason,
+            },
+      };
+    }
+
+    mergedByKey.set(chosen.cellKey, chosen);
+  }
+
+  for (const rc of remoteCells) {
+    if (!mergedByKey.has(rc.cellKey)) {
+      mergedByKey.set(rc.cellKey, rc);
+    }
+  }
+
+  const mergedCells = Array.from(mergedByKey.values()).sort((a, b) =>
+    a.stayDate.localeCompare(b.stayDate)
+  );
+  saveRatePlanningCells(hotel.id, mergedCells);
+
+  // Aligner immédiatement Pricing Intelligent sur les cellules de référence hydratées depuis la base
+  const cfg = getHotelTariffConfig(hotel);
+  const firstCatCode =
+    cfg.roomCategories.find((rc) => rc.isActive && !rc.isArchived)?.code ||
+    cfg.roomCategories[0]?.code ||
+    'classique';
+
+  for (const cell of mergedCells) {
+    if (cell.roomTypeCode !== firstCatCode) continue;
+    const activeRefCode = resolveReferencePlanCode(cfg, firstCatCode, cell.stayDate);
+    if (cell.ratePlanCode !== activeRefCode) continue;
+    const recStatus = cell.recommendation?.status;
+    if (recStatus === 'accepted' || recStatus === 'modified' || recStatus === 'rejected') {
+      mirrorPlanningBarToIntelligenceGrid(
+        hotel.id,
+        cell.stayDate,
+        cell.currentRateEur,
+        cell.minStay,
+        recStatus === 'accepted' ? 'applied' : recStatus,
+        `Synchronisé depuis la base (${cell.updatedBy})`,
+        cell.updatedBy,
+        false
+      );
+    } else if (cell.isManualOverride) {
+      mirrorPlanningBarToIntelligenceGrid(
+        hotel.id,
+        cell.stayDate,
+        cell.currentRateEur,
+        cell.minStay,
+        'modified',
+        `Tarif manuel restauré depuis la base (${cell.updatedBy})`,
+        cell.updatedBy,
+        false
+      );
+    }
+  }
+
+  return mergedCells;
+}
+
 /**
  * SYNCHRONISATION AUTOMATIQUE LORSQU'UNE DÉCISION EST PRISE DEPUIS LE MOTEUR RM
  */
@@ -2628,38 +3669,109 @@ export async function syncEngineDecisionToPlanning(
   appliedBarEur: number,
   action: 'accepted' | 'modified' | 'rejected',
   minStay: number = 1,
-  actor: string = 'Wali Larabi (Head of RM)'
+  actor: string = 'Wali Larabi (Head of RM)',
+  roomTypeCode?: string,
+  ratePlanCode?: RatePlanCode
+): Promise<UnifiedRateValidationResult> {
+  const mappedAction = action === 'accepted' ? 'accept' : action === 'modified' ? 'modify' : 'reject';
+  return validateRateSuggestionUnified({
+    hotel,
+    stayDate,
+    action: mappedAction,
+    roomTypeCode,
+    ratePlanCode,
+    customRateEur: appliedBarEur,
+    minStay,
+    actor,
+    cascadeDerivedPlans: true,
+    forceOverwrite: true,
+  });
+}
+
+/**
+ * PROPAGATION DES DISPONIBILITÉS MANUELLES VERS LE PLANNING TARIFAIRE & SUPABASE
+ * Répartit proportionnellement `newTotalAvailable` sur les catégories actives pour `stayDate`
+ * afin que la somme par date corresponde exactement au stock saisi dans Pricing Intelligent.
+ */
+export async function syncInventoryAvailabilityToPlanning(
+  hotel: Hotel,
+  stayDate: string,
+  newTotalAvailable: number,
+  totalHotelRooms?: number
 ): Promise<void> {
   const cfg = getHotelTariffConfig(hotel);
-  const firstCatCode = cfg.roomCategories.find((rc) => rc.isActive && !rc.isArchived)?.code || 'classique';
-  const activeRefPlanCode = resolveReferencePlanCode(cfg, firstCatCode, stayDate);
+  const activeCategories = cfg.roomCategories.filter((rc) => rc.isActive && !rc.isArchived);
+  if (activeCategories.length === 0) return;
+
   const cells = getRatePlanningCells(hotel);
-  const targetKey = buildCellKey(hotel.id, firstCatCode, activeRefPlanCode, stayDate);
-  const targetCell = cells.find((c) => c.cellKey === targetKey);
-  if (!targetCell) return;
+  if (cells.length === 0) return;
 
-  if (action === 'rejected') {
-    rejectRecommendationInPlanning(hotel, targetKey, 'Refusé depuis le Moteur de Recommandations RM', actor);
-    return;
-  }
-
-  if (action === 'accepted' && targetCell.recommendation?.status === 'pending') {
-    await acceptRecommendationInPlanning(hotel, targetKey, {
-      actor,
-      cascadeDerivedPlans: true,
-    });
-    return;
-  }
-
-  await updateCellManuallyInPlanning(
-    hotel,
-    targetKey,
-    {
-      newRateEur: appliedBarEur,
-      minStay,
-      reason: 'Décision validée depuis le Moteur de Recommandations RM',
-      cascadeDerivedPlans: true,
-    },
-    actor
+  const hotelCapacity = Math.max(
+    1,
+    totalHotelRooms ||
+      activeCategories.reduce((s, c) => s + (c.physicalRooms || 0), 0) ||
+      hotel.roomCount ||
+      45
   );
+  const clampedTotal = Math.min(hotelCapacity, Math.max(0, Math.round(newTotalAvailable)));
+
+  // Calculer une répartition entière exacte par catégorie de chambre
+  const catAllocations = new Map<string, number>();
+  let remainingToAssign = clampedTotal;
+  const weightSum = activeCategories.reduce((s, c) => s + Math.max(1, c.weightPercent || c.physicalRooms || 1), 0);
+
+  activeCategories.forEach((cat, idx) => {
+    const cap = Math.max(0, cat.physicalRooms || 0);
+    if (idx === activeCategories.length - 1) {
+      catAllocations.set(cat.code, Math.min(cap, Math.max(0, remainingToAssign)));
+    } else {
+      const share = Math.max(1, cat.weightPercent || cat.physicalRooms || 1) / weightSum;
+      const alloc = Math.min(cap, Math.max(0, Math.round(clampedTotal * share)));
+      catAllocations.set(cat.code, alloc);
+      remainingToAssign = Math.max(0, remainingToAssign - alloc);
+    }
+  });
+
+  // Vérifier si un reliquat reste à distribuer (si la dernière catégorie a atteint son plafond)
+  const assignedSum = Array.from(catAllocations.values()).reduce((a, b) => a + b, 0);
+  let leftover = clampedTotal - assignedSum;
+  if (leftover > 0) {
+    for (const cat of activeCategories) {
+      if (leftover <= 0) break;
+      const cur = catAllocations.get(cat.code) ?? 0;
+      const room = Math.max(0, (cat.physicalRooms || 0) - cur);
+      if (room > 0) {
+        const add = Math.min(room, leftover);
+        catAllocations.set(cat.code, cur + add);
+        leftover -= add;
+      }
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const changedCells: RateCalendarCell[] = [];
+
+  const updatedCells = cells.map((cell) => {
+    if (cell.stayDate !== stayDate) return cell;
+    const nextAvail = catAllocations.get(cell.roomTypeCode);
+    if (typeof nextAvail !== 'number' || cell.inventoryAvailable === nextAvail) return cell;
+    const nextCell: RateCalendarCell = {
+      ...cell,
+      inventoryAvailable: nextAvail,
+      isClosed: nextAvail === 0 ? true : cell.isClosed,
+      updatedAt: nowIso,
+    };
+    changedCells.push(nextCell);
+    return nextCell;
+  });
+
+  if (changedCells.length > 0) {
+    saveRatePlanningCells(hotel.id, updatedCells);
+    try {
+      await syncRatePlanningCellsToSupabase(changedCells);
+    } catch {
+      // non-bloquant pour le flux UI
+    }
+  }
 }
+

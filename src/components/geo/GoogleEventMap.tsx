@@ -3,222 +3,100 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import {
-  MapPin,
-  Building,
-  Calendar,
-  Clock,
-  Car,
-  Train,
-  Sparkles,
-  Info,
-  CheckCircle2,
-  AlertTriangle,
-  Layers,
-  Eye,
-  EyeOff,
-  Maximize2,
-  RotateCcw,
-  Compass,
-  Navigation,
+  APIProvider,
+  Map as GoogleMap,
+  AdvancedMarker,
+  Pin,
+  InfoWindow,
+  useMap,
+} from '@vis.gl/react-google-maps';
+import {
   Crosshair,
-  ShieldAlert,
+  Navigation,
+  AlertTriangle,
+  Building2,
+  MapPin,
 } from 'lucide-react';
-import { Hotel, EventItem, VenueGeoDetail, GeographicTerritory } from '../../types';
-import { loadGoogleMaps } from '../../services/googleMapsLoader';
+import {
+  Hotel,
+  EventItem,
+  VenueGeoDetail,
+  GeographicTerritory,
+  CompetitorHotel,
+} from '../../types';
+import { getGoogleMapsApiKey } from '../../services/googleMapsLoader';
 import { getTerritoryBoundsForScope, isLocationInTerritory } from '../../data/geoData';
-
-declare global {
-  interface Window {
-    google?: any;
-  }
-}
 
 interface GoogleEventMapProps {
   hotel: Hotel;
   otherHotels?: Hotel[];
   venues: VenueGeoDetail[];
   events: EventItem[];
+  competitors?: CompetitorHotel[];
+  myCurrentRate?: number;
+  showCompetitors?: boolean;
+  hoveredCompetitorId?: string | null;
   territory: GeographicTerritory;
   territoryScope: 'metropole_standard' | 'intra_muros_10km' | 'bassin_elargi_50km';
-  selectedMonthIndex: number; // -1 for all, 0-11 for Jan-Dec
+  selectedMonthIndex: number;
   selectedYear: number;
   showImpactCircles: boolean;
   impactFilter: 'all' | 'high' | 'medium' | 'low';
   hideVenuesWithoutEvents: boolean;
   onSelectEvent: (event: EventItem) => void;
   onSelectVenue: (venue: VenueGeoDetail, venueEvents: EventItem[]) => void;
+  onRelocateHotel?: (lat: number, lng: number) => void;
   hoveredEventId?: string | null;
 }
 
-export const GoogleEventMap: React.FC<GoogleEventMapProps> = ({
+type SelectedMapTarget =
+  | { kind: 'hotel'; hotel: Hotel }
+  | { kind: 'other_hotel'; hotel: Hotel }
+  | { kind: 'competitor'; competitor: CompetitorHotel }
+  | { kind: 'venue'; venue: VenueGeoDetail; venueEvents: EventItem[] };
+
+interface ImpactCircleSpec {
+  id: string;
+  lat: number;
+  lng: number;
+  radiusMeters: number;
+  color: string;
+}
+
+/**
+ * Contrôleur interne monté à l'intérieur de <GoogleMap> pour gérer le recadrage
+ * de la caméra sur le territoire et le dessin des cercles d'influence RM.
+ */
+const MapTerritoryAndCirclesController: React.FC<{
+  hotel: Hotel;
+  territory: GeographicTerritory;
+  territoryScope: 'metropole_standard' | 'intra_muros_10km' | 'bassin_elargi_50km';
+  showImpactCircles: boolean;
+  circleSpecs: ImpactCircleSpec[];
+  recenterSignal: number;
+  onZoomChanged: (z: number) => void;
+}> = ({
   hotel,
-  otherHotels = [],
-  venues,
-  events,
   territory,
   territoryScope,
-  selectedMonthIndex,
-  selectedYear,
   showImpactCircles,
-  impactFilter,
-  hideVenuesWithoutEvents,
-  onSelectEvent,
-  onSelectVenue,
-  hoveredEventId,
+  circleSpecs,
+  recenterSignal,
+  onZoomChanged,
 }) => {
-  const mapContainerRef = useRef<HTMLDivElement>(null);
-  const mapInstanceRef = useRef<any>(null);
-  const markersRef = useRef<any[]>([]);
-  const circlesRef = useRef<any[]>([]);
-  const infoWindowRef = useRef<any>(null);
-  const venueMarkerMapRef = useRef<Map<string, any>>(new Map());
+  const map = useMap();
 
-  const [mapLoaded, setMapLoaded] = useState(false);
-  const [mapError, setMapError] = useState<string | null>(null);
-  const [currentZoom, setCurrentZoom] = useState<number>(11);
-
-  // Group events by venueId
-  const eventsByVenue = useMemo(() => {
-    const map = new Map<string, EventItem[]>();
-    events.forEach((ev) => {
-      const existing = map.get(ev.venueId) || [];
-      existing.push(ev);
-      map.set(ev.venueId, existing);
-    });
-    return map;
-  }, [events]);
-
-  // Filter venues to only those belonging to the hotel's economic territory
-  const territorialVenues = useMemo(() => {
-    return venues.filter((v) => isLocationInTerritory(v.lat, v.lng, v.region, territory));
-  }, [venues, territory]);
-
-  // Filter hotels belonging to this territory
-  const territorialOtherHotels = useMemo(() => {
-    return otherHotels.filter((oth) => isLocationInTerritory(oth.lat, oth.lng, territory.territoryName, territory));
-  }, [otherHotels, territory]);
-
-  // Determine highest impact level for a list of events
-  const getHighestImpact = (venueEvents: EventItem[]) => {
-    if (!venueEvents || venueEvents.length === 0) return null;
-    if (venueEvents.some((e) => e.impactLevel === 'hyper' || e.impactLevel === 'critique' || e.scoreBreakdown.finalRMScore >= 60)) {
-      return 'high';
-    }
-    if (venueEvents.some((e) => e.impactLevel === 'modere' || e.scoreBreakdown.finalRMScore >= 30)) {
-      return 'medium';
-    }
-    return 'low';
-  };
-
-  // Helper to recenter and bound to territory
-  const fitToTerritoryBounds = useCallback(() => {
-    const map = mapInstanceRef.current;
-    const google = window.google;
-    if (!map || !google || !google.maps) return;
+  const applyTerritoryBounds = useCallback(() => {
+    const g = (window as any).google;
+    if (!map || !g?.maps) return;
 
     const b = getTerritoryBoundsForScope(territory, territoryScope, hotel.lat, hotel.lng);
-    const googleBounds = new google.maps.LatLngBounds(
-      new google.maps.LatLng(b.south, b.west),
-      new google.maps.LatLng(b.north, b.east)
+    const restrictionBounds = new g.maps.LatLngBounds(
+      new g.maps.LatLng(b.south - 0.12, b.west - 0.16),
+      new g.maps.LatLng(b.north + 0.12, b.east + 0.16)
     );
-
-    // Also include active hotel position
-    googleBounds.extend(new google.maps.LatLng(hotel.lat, hotel.lng));
-
-    map.fitBounds(googleBounds, {
-      top: 50,
-      right: 50,
-      bottom: 50,
-      left: 50,
-    });
-  }, [hotel.lat, hotel.lng, territory, territoryScope]);
-
-  // Initialize Map instance once
-  useEffect(() => {
-    let isCancelled = false;
-
-    loadGoogleMaps()
-      .then((g) => {
-        if (isCancelled || !mapContainerRef.current) return;
-        const google = g || window.google;
-        if (!google || !google.maps) {
-          throw new Error('Google Maps API introuvable après chargement.');
-        }
-
-        // Custom clean map styling suited for SaaS Revenue Management
-        const mapStyles = [
-          { featureType: 'poi.business', stylers: [{ visibility: 'off' }] },
-          { featureType: 'poi.attraction', stylers: [{ visibility: 'on' }, { lightness: 10 }] },
-          { featureType: 'transit', elementType: 'labels.icon', stylers: [{ visibility: 'on' }, { lightness: 15 }] },
-          { featureType: 'road', elementType: 'geometry', stylers: [{ lightness: 10 }] },
-          { featureType: 'road.highway', elementType: 'geometry.fill', stylers: [{ color: '#f8fafc' }] },
-          { featureType: 'road.highway', elementType: 'geometry.stroke', stylers: [{ color: '#cbd5e1' }] },
-          { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#c7d2fe' }] },
-          { featureType: 'administrative.locality', elementType: 'labels.text.fill', stylers: [{ color: '#1e293b' }] },
-          { featureType: 'administrative.locality', elementType: 'labels.text.stroke', stylers: [{ color: '#ffffff' }, { weight: 3 }] },
-        ];
-
-        const initialBounds = getTerritoryBoundsForScope(territory, territoryScope, hotel.lat, hotel.lng);
-        const restrictionBounds = new google.maps.LatLngBounds(
-          new google.maps.LatLng(initialBounds.south - 0.1, initialBounds.west - 0.15),
-          new google.maps.LatLng(initialBounds.north + 0.1, initialBounds.east + 0.15)
-        );
-
-        const mapOptions: any = {
-          center: { lat: hotel.lat, lng: hotel.lng },
-          zoom: territory.defaultZoom || 11,
-          minZoom: territory.minZoom || 9.5, // EMPRISE GÉOGRAPHIQUE : empêche le dézoom au niveau national
-          maxZoom: 18,
-          mapTypeId: google.maps.MapTypeId.ROADMAP,
-          styles: mapStyles,
-          fullscreenControl: true,
-          mapTypeControl: false,
-          streetViewControl: false,
-          zoomControl: true,
-          restriction: {
-            latLngBounds: restrictionBounds,
-            strictBounds: false,
-          },
-          internalUsageAttributionIds: ['gmp_git_agentskills_v1'],
-        };
-
-        const map = new google.maps.Map(mapContainerRef.current, mapOptions);
-        mapInstanceRef.current = map;
-        infoWindowRef.current = new google.maps.InfoWindow();
-
-        map.addListener('zoom_changed', () => {
-          const z = map.getZoom();
-          if (z !== undefined) setCurrentZoom(z);
-        });
-
-        setMapLoaded(true);
-      })
-      .catch((err) => {
-        console.error('Google Maps load error:', err);
-        if (!isCancelled) {
-          setMapError(err?.message || 'Impossible d’initialiser Google Maps Platform.');
-        }
-      });
-
-    return () => {
-      isCancelled = true;
-    };
-  }, []);
-
-  // Update camera and restriction when territory or scope changes
-  useEffect(() => {
-    const map = mapInstanceRef.current;
-    const google = window.google;
-    if (!map || !mapLoaded || !google || !google.maps) return;
-
-    const b = getTerritoryBoundsForScope(territory, territoryScope, hotel.lat, hotel.lng);
-    const restrictionBounds = new google.maps.LatLngBounds(
-      new google.maps.LatLng(b.south - 0.15, b.west - 0.2),
-      new google.maps.LatLng(b.north + 0.15, b.east + 0.2)
-    );
-
     map.setOptions({
       minZoom: territory.minZoom || 9.5,
       restriction: {
@@ -227,401 +105,574 @@ export const GoogleEventMap: React.FC<GoogleEventMapProps> = ({
       },
     });
 
-    fitToTerritoryBounds();
-  }, [territory, territoryScope, hotel.lat, hotel.lng, mapLoaded, fitToTerritoryBounds]);
+    const fitBounds = new g.maps.LatLngBounds(
+      new g.maps.LatLng(b.south, b.west),
+      new g.maps.LatLng(b.north, b.east)
+    );
+    fitBounds.extend(new g.maps.LatLng(hotel.lat, hotel.lng));
+    map.fitBounds(fitBounds, { top: 56, right: 48, bottom: 56, left: 48 });
+  }, [map, hotel.lat, hotel.lng, territory, territoryScope]);
 
-  // Highlight marker when an event is hovered in the side list
+  // Fit bounds when territory, scope, hotel coordinates, or recenterSignal changes
   useEffect(() => {
-    if (!hoveredEventId || !mapInstanceRef.current) return;
-    const targetEvent = events.find((e) => e.id === hoveredEventId);
-    if (!targetEvent) return;
+    applyTerritoryBounds();
+  }, [applyTerritoryBounds, recenterSignal]);
 
-    const targetMarker = venueMarkerMapRef.current.get(targetEvent.venueId);
-    if (targetMarker && targetMarker.getAnimation() === null) {
-      targetMarker.setAnimation(window.google?.maps?.Animation?.BOUNCE);
-      setTimeout(() => {
-        targetMarker.setAnimation(null);
-      }, 1400);
-    }
-  }, [hoveredEventId, events]);
-
-  // Render Markers and Impact Circles
+  // Track zoom changes for status readout
   useEffect(() => {
-    const map = mapInstanceRef.current;
-    const google = window.google;
-    if (!map || !mapLoaded || !google || !google.maps) return;
-
-    // Clear previous markers
-    markersRef.current.forEach((m) => m.setMap(null));
-    markersRef.current = [];
-    venueMarkerMapRef.current.clear();
-
-    // Clear previous circles
-    circlesRef.current.forEach((c) => c.setMap(null));
-    circlesRef.current = [];
-
-    const bounds = new google.maps.LatLngBounds();
-
-    // 1. HOTEL REFERENT MARKER (Target hotel)
-    const hotelPos = new google.maps.LatLng(hotel.lat, hotel.lng);
-    bounds.extend(hotelPos);
-
-    const hotelMarkerSvg = `
-      <svg xmlns="http://www.w3.org/2000/svg" width="48" height="54" viewBox="0 0 48 54">
-        <defs>
-          <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
-            <feDropShadow dx="0" dy="3" stdDeviation="3" flood-opacity="0.38"/>
-          </filter>
-        </defs>
-        <path d="M24 0C10.745 0 0 10.745 0 24c0 14.9 20.4 28.4 22.8 29.9a2.2 2.2 0 0 0 2.4 0C27.6 52.4 48 38.9 48 24 48 10.745 37.255 0 24 0z" fill="#6d28d9" filter="url(#shadow)"/>
-        <circle cx="24" cy="21" r="17" fill="#7c3aed"/>
-        <path d="M18 28V15h12v13h-3v-4h-6v4h-3zm3-9h2v-2h-2v2zm0 4h2v-2h-2v2zm4-4h2v-2h-2v2zm0 4h2v-2h-2v2z" fill="#ffffff"/>
-      </svg>
-    `;
-
-    const hotelMarker = new google.maps.Marker({
-      position: hotelPos,
-      map,
-      title: `${hotel.name} (Hôtel Référent)`,
-      zIndex: 1000,
-      icon: {
-        url: `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(hotelMarkerSvg)}`,
-        scaledSize: new google.maps.Size(48, 54),
-        anchor: new google.maps.Point(24, 54),
-      },
+    if (!map) return;
+    const listener = map.addListener('zoom_changed', () => {
+      const z = map.getZoom();
+      if (typeof z === 'number') onZoomChanged(Math.round(z * 10) / 10);
     });
+    return () => {
+      listener?.remove?.();
+    };
+  }, [map, onZoomChanged]);
 
-    hotelMarker.addListener('mouseover', () => {
-      if (!infoWindowRef.current) return;
-      infoWindowRef.current.setContent(`
-        <div style="font-family: system-ui, sans-serif; padding: 6px; max-width: 250px; color: #0f172a;">
-          <div style="font-size: 10px; font-weight: 700; text-transform: uppercase; color: #7c3aed; letter-spacing: 0.05em;">Hôtel Référent Flowtym</div>
-          <div style="font-size: 13px; font-weight: 800; color: #0f172a; margin-top: 2px;">${hotel.name}</div>
-          <div style="font-size: 11px; color: #64748b; margin-top: 2px;">${hotel.address}, ${hotel.city}</div>
-          <div style="margin-top: 6px; padding-top: 6px; border-top: 1px solid #e2e8f0; font-size: 11px; display: flex; justify-content: space-between;">
-            <span>Chambres : <strong>${hotel.roomCount}</strong></span>
-            <span>Segment : <strong>${hotel.segment}</strong></span>
-          </div>
-          <div style="margin-top: 4px; font-size: 10.5px; color: #6d28d9; font-weight: 600;">
-            Territoire : ${territory.territoryName}
-          </div>
-        </div>
-      `);
-      infoWindowRef.current.open(map, hotelMarker);
-    });
+  // Render RM impact circles (15km / 8km / 3km) cleanly via native Circle
+  useEffect(() => {
+    const g = (window as any).google;
+    if (!map || !g?.maps || !showImpactCircles) return;
 
-    markersRef.current.push(hotelMarker);
-
-    // 2. OTHER HOTELS IN PORTFOLIO (Within this territory)
-    territorialOtherHotels.forEach((oth) => {
-      const othPos = new google.maps.LatLng(oth.lat, oth.lng);
-      bounds.extend(othPos);
-
-      const othSvg = `
-        <svg xmlns="http://www.w3.org/2000/svg" width="34" height="40" viewBox="0 0 34 40">
-          <path d="M17 0C7.611 0 0 7.611 0 17c0 11.2 14.3 21.8 16.1 23.1a1.6 1.6 0 0 0 1.8 0C19.7 38.8 34 28.2 34 17 34 7.611 26.389 0 17 0z" fill="#2563eb"/>
-          <circle cx="17" cy="15" r="12" fill="#3b82f6"/>
-          <path d="M13 19v-8h8v8h-2v-3h-4v3h-2zm2-5h1v-1h-1v1zm3 0h1v-1h-1v1z" fill="#ffffff"/>
-        </svg>
-      `;
-
-      const m = new google.maps.Marker({
-        position: othPos,
-        map,
-        title: oth.name,
-        zIndex: 500,
-        icon: {
-          url: `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(othSvg)}`,
-          scaledSize: new google.maps.Size(34, 40),
-          anchor: new google.maps.Point(17, 40),
-        },
-      });
-
-      m.addListener('mouseover', () => {
-        if (!infoWindowRef.current) return;
-        infoWindowRef.current.setContent(`
-          <div style="font-family: system-ui, sans-serif; padding: 4px; max-width: 210px;">
-            <div style="font-size: 10px; font-weight: 700; color: #2563eb;">Établissement du groupe</div>
-            <div style="font-size: 12px; font-weight: 700; color: #0f172a;">${oth.name}</div>
-            <div style="font-size: 11px; color: #64748b;">${oth.city}</div>
-          </div>
-        `);
-        infoWindowRef.current.open(map, m);
-      });
-
-      markersRef.current.push(m);
-    });
-
-    // 3. VENUE MARKERS & IMPACT CIRCLES (Filtered by territory)
-    territorialVenues.forEach((venue) => {
-      const venueEvents = eventsByVenue.get(venue.id) || [];
-      const hasEvents = venueEvents.length > 0;
-
-      // Filter venues without events if toggled
-      if (!hasEvents && hideVenuesWithoutEvents) {
-        return;
-      }
-
-      // Filter by impact level
-      const impact = getHighestImpact(venueEvents);
-      if (impactFilter === 'high' && impact !== 'high') return;
-      if (impactFilter === 'medium' && impact !== 'medium') return;
-      if (impactFilter === 'low' && impact !== 'low') return;
-
-      const pos = new google.maps.LatLng(venue.lat, venue.lng);
-      bounds.extend(pos);
-
-      // Pin Color & Icon
-      let pinColor = '#64748b'; // Gray (no active events in selected month)
-      let radiusMeters = 0;
-      let circleFillColor = '#94a3b8';
-      let impactLabel = 'Aucun événement majeur';
-
-      if (impact === 'high') {
-        pinColor = '#e11d48'; // Rose / Rouge fort
-        radiusMeters = 15000; // 15 km
-        circleFillColor = '#e11d48';
-        impactLabel = 'Impact Élevé (Score RM ≥ 60)';
-      } else if (impact === 'medium') {
-        pinColor = '#f59e0b'; // Ambre / Orange
-        radiusMeters = 8000; // 8 km
-        circleFillColor = '#f59e0b';
-        impactLabel = 'Impact Moyen (Score RM 30-59)';
-      } else if (impact === 'low') {
-        pinColor = '#10b981'; // Émeraude / Vert
-        radiusMeters = 3000; // 3 km
-        circleFillColor = '#10b981';
-        impactLabel = 'Impact Restreint (Score RM < 30)';
-      }
-
-      // Draw Impact Circle if enabled and venue has events
-      if (showImpactCircles && radiusMeters > 0) {
-        const circle = new google.maps.Circle({
-          strokeColor: circleFillColor,
+    const createdCircles = circleSpecs.map(
+      (spec) =>
+        new g.maps.Circle({
+          strokeColor: spec.color,
           strokeOpacity: 0.55,
           strokeWeight: 1.5,
-          fillColor: circleFillColor,
+          fillColor: spec.color,
           fillOpacity: 0.08,
           map,
-          center: pos,
-          radius: radiusMeters,
+          center: { lat: spec.lat, lng: spec.lng },
+          radius: spec.radiusMeters,
           clickable: false,
           zIndex: 10,
-        });
-        circlesRef.current.push(circle);
+        })
+    );
+
+    return () => {
+      createdCircles.forEach((c) => c.setMap(null));
+    };
+  }, [map, showImpactCircles, circleSpecs]);
+
+  return null;
+};
+
+export const GoogleEventMap: React.FC<GoogleEventMapProps> = ({
+  hotel,
+  otherHotels = [],
+  venues,
+  events,
+  competitors = [],
+  myCurrentRate,
+  showCompetitors = true,
+  hoveredCompetitorId = null,
+  territory,
+  territoryScope,
+  showImpactCircles,
+  impactFilter,
+  hideVenuesWithoutEvents,
+  onSelectEvent,
+  onSelectVenue,
+  onRelocateHotel,
+  hoveredEventId,
+}) => {
+  const apiKey = useMemo(() => getGoogleMapsApiKey(), []);
+  const [currentZoom, setCurrentZoom] = useState<number>(territory.defaultZoom || 11);
+  const [recenterSignal, setRecenterSignal] = useState(0);
+  const [selectedTarget, setSelectedTarget] = useState<SelectedMapTarget | null>(null);
+  const [apiLoadError, setApiLoadError] = useState<string | null>(null);
+
+  // Clear InfoWindow when switching hotels
+  useEffect(() => {
+    setSelectedTarget(null);
+  }, [hotel.id]);
+
+  // Group events by venueId using a plain Record to avoid shadowing global Map
+  const eventsByVenue = useMemo<Record<string, EventItem[]>>(() => {
+    const grouped: Record<string, EventItem[]> = {};
+    for (const ev of events) {
+      if (!grouped[ev.venueId]) {
+        grouped[ev.venueId] = [];
       }
+      grouped[ev.venueId].push(ev);
+    }
+    return grouped;
+  }, [events]);
 
-      // SVG Pin for Venue
-      const venueSvg = `
-        <svg xmlns="http://www.w3.org/2000/svg" width="38" height="44" viewBox="0 0 38 44">
-          <defs>
-            <filter id="venue-shadow" x="-20%" y="-20%" width="140%" height="140%">
-              <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-opacity="0.3"/>
-            </filter>
-          </defs>
-          <path d="M19 0C8.507 0 0 8.507 0 19c0 12.5 16 23.5 18 24.8a1.6 1.6 0 0 0 2 0C22 42.5 38 31.5 38 19 38 8.507 29.493 0 19 0z" fill="${pinColor}" filter="url(#venue-shadow)"/>
-          <circle cx="19" cy="17" r="13" fill="#ffffff"/>
-          <circle cx="19" cy="17" r="8" fill="${pinColor}"/>
-          ${hasEvents ? `<circle cx="29" cy="9" r="6" fill="#fbbf24" stroke="#ffffff" stroke-width="1.5"/>` : ''}
-        </svg>
-      `;
+  const hoveredVenueId = useMemo(() => {
+    if (!hoveredEventId) return null;
+    return events.find((e) => e.id === hoveredEventId)?.venueId || null;
+  }, [hoveredEventId, events]);
 
-      const marker = new google.maps.Marker({
-        position: pos,
-        map,
-        title: venue.name,
-        zIndex: hasEvents ? 300 : 100,
-        icon: {
-          url: `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(venueSvg)}`,
-          scaledSize: new google.maps.Size(38, 44),
-          anchor: new google.maps.Point(19, 44),
-        },
-      });
+  const territorialVenues = useMemo(
+    () => venues.filter((v) => isLocationInTerritory(v.lat, v.lng, v.region, territory)),
+    [venues, territory]
+  );
 
-      venueMarkerMapRef.current.set(venue.id, marker);
+  const territorialOtherHotels = useMemo(
+    () =>
+      otherHotels.filter((oth) =>
+        isLocationInTerritory(oth.lat, oth.lng, territory.territoryName, territory)
+      ),
+    [otherHotels, territory]
+  );
 
-      // InfoWindow on hover
-      marker.addListener('mouseover', () => {
-        if (!infoWindowRef.current) return;
+  const getHighestImpact = (venueEvents: EventItem[]): 'high' | 'medium' | 'low' | null => {
+    if (!venueEvents || venueEvents.length === 0) return null;
+    if (
+      venueEvents.some(
+        (e) =>
+          e.impactLevel === 'hyper' ||
+          e.impactLevel === 'critique' ||
+          e.scoreBreakdown.finalRMScore >= 60
+      )
+    ) {
+      return 'high';
+    }
+    if (
+      venueEvents.some(
+        (e) => e.impactLevel === 'modere' || e.scoreBreakdown.finalRMScore >= 30
+      )
+    ) {
+      return 'medium';
+    }
+    return 'low';
+  };
 
-        let eventsHtml = '';
-        if (hasEvents) {
-          eventsHtml = `
-            <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #e2e8f0;">
-              <div style="font-size: 10px; font-weight: 700; color: #475569; text-transform: uppercase; margin-bottom: 4px;">
-                ${venueEvents.length} Événement(s) programmé(s) :
-              </div>
-              <div style="max-height: 140px; overflow-y: auto;">
-                ${venueEvents
-                  .slice(0, 3)
-                  .map((ev) => {
-                    const score = ev.scoreBreakdown.finalRMScore;
-                    const badgeBg = score >= 60 ? '#ffe4e6' : score >= 30 ? '#fef3c7' : '#d1fae5';
-                    const badgeColor = score >= 60 ? '#be123c' : score >= 30 ? '#b45309' : '#047857';
+  const visibleVenues = useMemo(() => {
+    return territorialVenues
+      .map((venue) => {
+        const venueEvents = eventsByVenue[venue.id] || [];
+        const hasEvents = venueEvents.length > 0;
+        if (!hasEvents && hideVenuesWithoutEvents) return null;
 
-                    return `
-                      <div style="padding: 4px 0; border-bottom: 1px dashed #f1f5f9; display: flex; justify-content: space-between; align-items: center;">
-                        <div>
-                          <div style="font-weight: 700; font-size: 11px; color: #0f172a;">${ev.title}</div>
-                          <div style="font-size: 10px; color: #64748b;">${ev.startDate} → ${ev.endDate}</div>
-                        </div>
-                        <span style="font-size: 10px; font-weight: 800; background: ${badgeBg}; color: ${badgeColor}; padding: 1px 6px; border-radius: 4px;">
-                          Score ${score}
-                        </span>
-                      </div>
-                    `;
-                  })
-                  .join('')}
-                ${venueEvents.length > 3 ? `<div style="font-size: 10px; color: #7c3aed; margin-top: 4px; font-weight: 600;">+ ${venueEvents.length - 3} autre(s) événement(s)...</div>` : ''}
-              </div>
-            </div>
-          `;
-        } else {
-          eventsHtml = `
-            <div style="font-size: 11px; color: #94a3b8; font-style: italic; margin-top: 6px;">
-              Aucun événement recensé sur cette période
-            </div>
-          `;
+        const impact = getHighestImpact(venueEvents);
+        if (impactFilter === 'high' && impact !== 'high') return null;
+        if (impactFilter === 'medium' && impact !== 'medium') return null;
+        if (impactFilter === 'low' && impact !== 'low') return null;
+
+        let pinColor = '#64748b';
+        let radiusMeters = 0;
+        let impactLabel = 'Aucun événement majeur';
+
+        if (impact === 'high') {
+          pinColor = '#e11d48';
+          radiusMeters = 15000;
+          impactLabel = 'Impact Élevé (Score RM ≥ 60)';
+        } else if (impact === 'medium') {
+          pinColor = '#f59e0b';
+          radiusMeters = 8000;
+          impactLabel = 'Impact Moyen (Score RM 30-59)';
+        } else if (impact === 'low') {
+          pinColor = '#10b981';
+          radiusMeters = 3000;
+          impactLabel = 'Impact Restreint (Score RM < 30)';
         }
 
-        const content = `
-          <div style="font-family: system-ui, sans-serif; padding: 4px; max-width: 290px; color: #0f172a;">
-            <div style="display: flex; align-items: center; gap: 6px;">
-              <span style="width: 8px; height: 8px; border-radius: 50%; background: ${pinColor}; display: inline-block;"></span>
-              <span style="font-size: 10px; font-weight: 700; color: #64748b; text-transform: uppercase;">
-                ${venue.type} • ${impactLabel}
-              </span>
-            </div>
-            <div style="font-size: 13px; font-weight: 800; color: #0f172a; margin-top: 2px;">
-              ${venue.name}
-            </div>
-            <div style="font-size: 11px; color: #475569; margin-top: 2px;">
-              ${venue.commune || venue.city} (Capacité : ${venue.capacity.toLocaleString('fr-FR')})
-            </div>
+        return { venue, venueEvents, hasEvents, impact, pinColor, radiusMeters, impactLabel };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [territorialVenues, eventsByVenue, hideVenuesWithoutEvents, impactFilter]);
 
-            <div style="display: flex; gap: 10px; margin-top: 6px; font-size: 10.5px; color: #475569; background: #f8fafc; padding: 4px 8px; border-radius: 6px;">
-              <span>Vol d'oiseau : <strong>${venue.distanceKm} km</strong></span>
-              <span>Voiture : <strong>~${venue.driveTimeMins} min</strong></span>
-            </div>
+  const circleSpecs = useMemo<ImpactCircleSpec[]>(() => {
+    return visibleVenues
+      .filter((v) => v.radiusMeters > 0)
+      .map((v) => ({
+        id: v.venue.id,
+        lat: v.venue.lat,
+        lng: v.venue.lng,
+        radiusMeters: v.radiusMeters,
+        color: v.pinColor,
+      }));
+  }, [visibleVenues]);
 
-            ${eventsHtml}
+  const visibleCompetitors = useMemo(() => {
+    if (!showCompetitors) return [];
+    return competitors.filter(
+      (c) => typeof c.lat === 'number' && typeof c.lng === 'number' && Number.isFinite(c.lat) && Number.isFinite(c.lng)
+    );
+  }, [showCompetitors, competitors]);
 
-            <div style="margin-top: 8px; text-align: right;">
-              <span style="font-size: 10px; color: #6d28d9; font-weight: 700; cursor: pointer;">
-                Cliquer pour ouvrir la fiche détaillée →
-              </span>
-            </div>
-          </div>
-        `;
+  const referentRate = myCurrentRate || hotel.baseADR;
 
-        infoWindowRef.current.setContent(content);
-        infoWindowRef.current.open(map, marker);
-      });
-
-      // Click opens detailed venue drawer
-      marker.addListener('click', () => {
-        onSelectVenue(venue, venueEvents);
-      });
-
-      markersRef.current.push(marker);
-    });
-  }, [
-    mapLoaded,
-    hotel,
-    territorialOtherHotels,
-    territorialVenues,
-    eventsByVenue,
-    showImpactCircles,
-    impactFilter,
-    hideVenuesWithoutEvents,
-    onSelectVenue,
-    territory,
-  ]);
+  if (!apiKey) {
+    return (
+      <div className="relative w-full h-[620px] rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 flex flex-col items-center justify-center p-6 text-center space-y-3">
+        <div className="w-12 h-12 rounded-xl bg-amber-100 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 flex items-center justify-center border border-amber-200 dark:border-amber-800">
+          <AlertTriangle className="w-6 h-6" />
+        </div>
+        <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+          Clé Google Maps Platform requise
+        </h3>
+        <p className="text-xs text-slate-600 dark:text-slate-400 max-w-md">
+          Renseignez la variable <code className="font-mono">VITE_GOOGLE_MAPS_API_KEY</code> pour afficher la carte interactive des événements et concurrents.
+        </p>
+      </div>
+    );
+  }
 
   return (
-    <div className="relative w-full h-[620px] rounded-2xl overflow-hidden border border-slate-200/90 dark:border-slate-800 shadow-sm bg-slate-100 dark:bg-slate-800">
-      {/* Map DOM Container */}
-      <div ref={mapContainerRef} className="w-full h-full" />
+    <div className="relative w-full h-[620px] rounded-2xl overflow-hidden border border-slate-200/90 dark:border-slate-800 shadow-2xs bg-slate-100 dark:bg-slate-900">
+      <APIProvider
+        apiKey={apiKey}
+        language="fr"
+        region="FR"
+        libraries={['marker', 'geometry', 'geocoding']}
+        onError={(err) => {
+          console.error('Google Maps APIProvider error:', err);
+          setApiLoadError('Erreur de chargement de Google Maps Platform.');
+        }}
+      >
+        <GoogleMap
+          mapId="DEMO_MAP_ID"
+          defaultCenter={{ lat: hotel.lat, lng: hotel.lng }}
+          defaultZoom={territory.defaultZoom || 12}
+          minZoom={territory.minZoom || 9.5}
+          maxZoom={18}
+          mapTypeControl={false}
+          streetViewControl={false}
+          fullscreenControl={true}
+          zoomControl={true}
+          gestureHandling="greedy"
+          internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+          className="w-full h-full"
+          onClick={() => setSelectedTarget(null)}
+        >
+          <MapTerritoryAndCirclesController
+            hotel={hotel}
+            territory={territory}
+            territoryScope={territoryScope}
+            showImpactCircles={showImpactCircles}
+            circleSpecs={circleSpecs}
+            recenterSignal={recenterSignal}
+            onZoomChanged={setCurrentZoom}
+          />
 
-      {/* Loading overlay */}
-      {!mapLoaded && !mapError && (
-        <div className="absolute inset-0 z-30 bg-white/90 dark:bg-slate-900/90 backdrop-blur-xs flex flex-col items-center justify-center space-y-3">
-          <div className="w-10 h-10 border-3 border-violet-600 border-t-transparent rounded-full animate-spin" />
-          <div className="text-sm font-bold text-slate-800 dark:text-slate-200">
-            Initialisation de Google Maps Platform...
-          </div>
-          <div className="text-xs text-slate-500 dark:text-slate-400">
-            Cadrage sur le territoire de référence : {territory.territoryName}
-          </div>
-        </div>
-      )}
+          {/* 1. HÔTEL RÉFÉRENT (Marqueur principal déplaçable si onRelocateHotel fourni) */}
+          <AdvancedMarker
+            position={{ lat: hotel.lat, lng: hotel.lng }}
+            title={`${hotel.name} · Hôtel Référent (${hotel.address})`}
+            zIndex={1000}
+            draggable={Boolean(onRelocateHotel)}
+            onClick={() => setSelectedTarget({ kind: 'hotel', hotel })}
+            onDragEnd={(ev) => {
+              if (!onRelocateHotel || !ev.latLng) return;
+              const nextLat = Number(ev.latLng.lat().toFixed(6));
+              const nextLng = Number(ev.latLng.lng().toFixed(6));
+              onRelocateHotel(nextLat, nextLng);
+            }}
+          >
+            <div className="flex flex-col items-center cursor-grab active:cursor-grabbing">
+              <div className="px-2.5 py-1 rounded-lg bg-violet-700 text-white border-2 border-white shadow-md flex items-center gap-1.5 text-[11px] font-bold whitespace-nowrap">
+                <Building2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="max-w-[140px] truncate">{hotel.name}</span>
+                <span className="font-mono tabular-nums bg-violet-900/60 px-1.5 py-0.5 rounded text-[10px]">
+                  {referentRate}€
+                </span>
+              </div>
+              <div className="w-2.5 h-2.5 bg-violet-700 rotate-45 -mt-1.5 border-r border-b border-white" />
+            </div>
+          </AdvancedMarker>
 
-      {/* Error state */}
-      {mapError && (
+          {/* 2. AUTRES HÔTELS DU GROUPE */}
+          {territorialOtherHotels.map((oth) => (
+            <AdvancedMarker
+              key={oth.id}
+              position={{ lat: oth.lat, lng: oth.lng }}
+              title={oth.name}
+              zIndex={450}
+              onClick={() => setSelectedTarget({ kind: 'other_hotel', hotel: oth })}
+            >
+              <Pin background="#2563eb" borderColor="#ffffff" glyphColor="#ffffff" scale={0.9} />
+            </AdvancedMarker>
+          ))}
+
+          {/* 3. CONCURRENTS COMPSET (Tarifs live & écart vs Hôtel Référent) */}
+          {visibleCompetitors.map((comp) => {
+            const isHovered = hoveredCompetitorId === comp.id;
+            const diff = comp.currentRate - referentRate;
+            const chipClasses = comp.isSoldOut
+              ? 'bg-slate-800 text-white border-slate-400'
+              : diff < -10
+              ? 'bg-rose-600 text-white border-white'
+              : diff > 10
+              ? 'bg-emerald-600 text-white border-white'
+              : 'bg-sky-600 text-white border-white';
+
+            return (
+              <AdvancedMarker
+                key={comp.id}
+                position={{ lat: comp.lat!, lng: comp.lng! }}
+                title={`${comp.name} (${comp.isSoldOut ? 'Complet' : `${comp.currentRate}€`})`}
+                zIndex={isHovered ? 900 : 520}
+                onClick={() => setSelectedTarget({ kind: 'competitor', competitor: comp })}
+              >
+                <div
+                  className={`flex flex-col items-center transition-transform ${
+                    isHovered ? 'scale-115' : 'hover:scale-105'
+                  }`}
+                >
+                  <div
+                    className={`px-2 py-0.5 rounded-md border text-[10.5px] font-bold font-mono tabular-nums shadow-sm whitespace-nowrap ${chipClasses} ${
+                      isHovered ? 'ring-2 ring-amber-400' : ''
+                    }`}
+                  >
+                    {comp.isSoldOut ? 'Complet' : `${comp.currentRate}€`}
+                  </div>
+                  <div className="w-1.5 h-1.5 rounded-full bg-slate-900 border border-white mt-0.5" />
+                </div>
+              </AdvancedMarker>
+            );
+          })}
+
+          {/* 4. LIEUX & ÉVÉNEMENTS */}
+          {visibleVenues.map(({ venue, venueEvents, hasEvents, pinColor }) => {
+            const isHovered = hoveredVenueId === venue.id;
+            return (
+              <AdvancedMarker
+                key={venue.id}
+                position={{ lat: venue.lat, lng: venue.lng }}
+                title={venue.name}
+                zIndex={isHovered ? 880 : hasEvents ? 350 : 120}
+                onClick={() => {
+                  setSelectedTarget({ kind: 'venue', venue, venueEvents });
+                  onSelectVenue(venue, venueEvents);
+                }}
+              >
+                <div
+                  className={`transition-transform ${isHovered ? 'scale-120' : 'hover:scale-105'}`}
+                >
+                  <Pin
+                    background={pinColor}
+                    borderColor="#ffffff"
+                    glyphColor="#ffffff"
+                    glyph={hasEvents ? String(venueEvents.length) : undefined}
+                    scale={isHovered ? 1.15 : hasEvents ? 1.0 : 0.8}
+                  />
+                </div>
+              </AdvancedMarker>
+            );
+          })}
+
+          {/* 5. INFOWINDOW DÉCLARATIVE */}
+          {selectedTarget?.kind === 'hotel' && (
+            <InfoWindow
+              position={{ lat: selectedTarget.hotel.lat, lng: selectedTarget.hotel.lng }}
+              onCloseClick={() => setSelectedTarget(null)}
+            >
+              <div className="p-1 max-w-[260px] text-slate-900 space-y-1.5 font-sans">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-violet-700">
+                  Hôtel Référent Flowtym
+                </div>
+                <div className="text-xs font-extrabold text-slate-900">
+                  {selectedTarget.hotel.name}
+                </div>
+                <div className="text-[11px] text-slate-600">{selectedTarget.hotel.address}</div>
+                <div className="text-[10px] font-mono text-slate-500 tabular-nums">
+                  GPS : {selectedTarget.hotel.lat.toFixed(5)}, {selectedTarget.hotel.lng.toFixed(5)}
+                </div>
+                <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between text-[11px] tabular-nums">
+                  <span>
+                    Chambres : <strong>{selectedTarget.hotel.roomCount}</strong>
+                  </span>
+                  <span>
+                    BAR réf : <strong>{referentRate}€</strong>
+                  </span>
+                </div>
+                {onRelocateHotel && (
+                  <div className="text-[10px] text-violet-700 font-medium pt-0.5">
+                    Astuce : glissez ce marqueur sur la carte pour ajuster la position GPS exacte.
+                  </div>
+                )}
+              </div>
+            </InfoWindow>
+          )}
+
+          {selectedTarget?.kind === 'other_hotel' && (
+            <InfoWindow
+              position={{ lat: selectedTarget.hotel.lat, lng: selectedTarget.hotel.lng }}
+              onCloseClick={() => setSelectedTarget(null)}
+            >
+              <div className="p-1 max-w-[220px] text-slate-900 font-sans space-y-1">
+                <div className="text-[10px] font-bold text-blue-600 uppercase">
+                  Établissement du groupe
+                </div>
+                <div className="text-xs font-bold">{selectedTarget.hotel.name}</div>
+                <div className="text-[11px] text-slate-600">{selectedTarget.hotel.address}</div>
+              </div>
+            </InfoWindow>
+          )}
+
+          {selectedTarget?.kind === 'competitor' &&
+            selectedTarget.competitor.lat !== undefined &&
+            selectedTarget.competitor.lng !== undefined && (
+              <InfoWindow
+                position={{
+                  lat: selectedTarget.competitor.lat,
+                  lng: selectedTarget.competitor.lng,
+                }}
+                onCloseClick={() => setSelectedTarget(null)}
+              >
+                <div className="p-1 max-w-[260px] text-slate-900 font-sans space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[10px] font-bold uppercase text-sky-700">
+                    <span>Concurrent CompSet · {selectedTarget.competitor.stars}★</span>
+                    <span>
+                      {selectedTarget.competitor.isFullyComparable === false
+                        ? 'Non comparable'
+                        : 'Comparable'}
+                    </span>
+                  </div>
+                  <div className="text-xs font-extrabold text-slate-900">
+                    {selectedTarget.competitor.name}
+                  </div>
+                  <div className="text-[11px] text-slate-600">
+                    {selectedTarget.competitor.address}
+                  </div>
+                  <div className="p-2 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-between text-xs tabular-nums">
+                    <div>
+                      <div className="text-[10px] text-slate-500">Tarif observé</div>
+                      <div className="font-bold text-slate-900">
+                        {selectedTarget.competitor.isSoldOut
+                          ? 'Complet (Sold-out)'
+                          : `${selectedTarget.competitor.currentRate}€`}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[10px] text-slate-500">Écart vs vous</div>
+                      <div
+                        className={`font-bold ${
+                          selectedTarget.competitor.currentRate - referentRate >= 0
+                            ? 'text-emerald-700'
+                            : 'text-rose-700'
+                        }`}
+                      >
+                        {selectedTarget.competitor.currentRate - referentRate >= 0 ? '+' : ''}
+                        {selectedTarget.competitor.currentRate - referentRate}€
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-[10.5px] text-slate-500 tabular-nums">
+                    Distance : {(selectedTarget.competitor.distanceMeters / 1000).toFixed(2)} km ·{' '}
+                    {selectedTarget.competitor.roomType}
+                  </div>
+                </div>
+              </InfoWindow>
+            )}
+
+          {selectedTarget?.kind === 'venue' && (
+            <InfoWindow
+              position={{ lat: selectedTarget.venue.lat, lng: selectedTarget.venue.lng }}
+              onCloseClick={() => setSelectedTarget(null)}
+            >
+              <div className="p-1 max-w-[280px] text-slate-900 font-sans space-y-1.5">
+                <div className="text-[10px] font-bold uppercase text-slate-500">
+                  {selectedTarget.venue.type} · {selectedTarget.venue.commune || selectedTarget.venue.city}
+                </div>
+                <div className="text-xs font-extrabold text-slate-900">
+                  {selectedTarget.venue.name}
+                </div>
+                <div className="flex gap-3 text-[11px] text-slate-600 bg-slate-50 px-2 py-1 rounded border border-slate-200 tabular-nums">
+                  <span>
+                    Distance : <strong>{selectedTarget.venue.distanceKm} km</strong>
+                  </span>
+                  <span>
+                    Trajet : <strong>~{selectedTarget.venue.driveTimeMins} min</strong>
+                  </span>
+                </div>
+                {selectedTarget.venueEvents.length > 0 ? (
+                  <div className="pt-1 border-t border-slate-200 space-y-1">
+                    {selectedTarget.venueEvents.slice(0, 3).map((ev) => (
+                      <button
+                        key={ev.id}
+                        type="button"
+                        onClick={() => onSelectEvent(ev)}
+                        className="w-full text-left p-1 rounded hover:bg-violet-50 flex items-center justify-between gap-2 text-[11px] cursor-pointer"
+                      >
+                        <span className="font-semibold text-slate-800 truncate">{ev.title}</span>
+                        <span className="font-bold text-violet-700 shrink-0 tabular-nums">
+                          {ev.scoreBreakdown.finalRMScore}/100
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400 italic">
+                    Aucun événement actif sur cette période
+                  </div>
+                )}
+              </div>
+            </InfoWindow>
+          )}
+        </GoogleMap>
+      </APIProvider>
+
+      {apiLoadError && (
         <div className="absolute inset-0 z-30 bg-slate-900/90 text-white p-6 flex flex-col items-center justify-center text-center space-y-3">
-          <div className="w-12 h-12 rounded-2xl bg-rose-500/20 text-rose-400 flex items-center justify-center border border-rose-500/30">
-            <AlertTriangle className="w-6 h-6" />
-          </div>
-          <h3 className="text-sm font-bold">Impossible de charger Google Maps Platform</h3>
-          <p className="text-xs text-slate-300 max-w-md">{mapError}</p>
+          <AlertTriangle className="w-7 h-7 text-rose-400" />
+          <p className="text-xs text-slate-200 max-w-md">{apiLoadError}</p>
         </div>
       )}
 
-      {/* TOP FLOATING OVERLAY: DYNAMIC TERRITORY BADGE & QUICK RECENTER (PRD Complément Technique Sections 1-6) */}
+      {/* TOP FLOATING OVERLAY: TERRITORY & RECENTER */}
       <div className="absolute top-3 left-3 z-20 flex flex-wrap items-center gap-2 pointer-events-auto">
-        <div className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md px-3.5 py-2 rounded-xl border border-violet-200 dark:border-violet-800/70 shadow-sm flex items-center gap-2.5">
-          <div className="w-2.5 h-2.5 rounded-full bg-violet-600 animate-pulse" />
+        <div className="bg-white/95 dark:bg-slate-900/95 backdrop-blur-md px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm flex items-center gap-2.5">
+          <MapPin className="w-4 h-4 text-violet-600 dark:text-violet-400 shrink-0" />
           <div>
             <div className="text-[10px] font-bold text-violet-700 dark:text-violet-300 uppercase tracking-wider">
-              Territoire actif
+              Territoire actif · Zoom <span className="tabular-nums">{currentZoom}</span>
             </div>
-            <div className="text-xs font-extrabold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-              <span>{territory.territoryName}</span>
-              <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded">
-                Zoom {currentZoom}
-              </span>
+            <div className="text-xs font-extrabold text-slate-900 dark:text-slate-100">
+              {territory.territoryName}
             </div>
           </div>
         </div>
 
-        {/* Quick button: Recentrer sur le territoire */}
         <button
-          onClick={fitToTerritoryBounds}
-          className="bg-white/95 dark:bg-slate-900/95 hover:bg-violet-50 dark:hover:bg-violet-950/50 text-slate-700 dark:text-slate-300 hover:text-violet-700 dark:hover:text-violet-300 font-bold text-xs px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-violet-300 dark:hover:border-violet-600/70 shadow-sm transition-all flex items-center gap-1.5 cursor-pointer"
-          title={`Recentrer et recadrer sur ${territory.territoryName}`}
+          type="button"
+          onClick={() => setRecenterSignal((s) => s + 1)}
+          className="bg-white/95 dark:bg-slate-900/95 hover:bg-violet-50 dark:hover:bg-violet-950/50 text-slate-700 dark:text-slate-300 hover:text-violet-700 dark:hover:text-violet-300 font-bold text-xs px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          title={`Recentrer sur ${territory.territoryName}`}
         >
           <Crosshair className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
-          <span>Recentrer sur le territoire</span>
+          <span>Recentrer</span>
         </button>
 
-        {/* Anti-dezoom Lock Indicator */}
-        <div className="hidden lg:flex items-center gap-1.5 bg-slate-900/80 backdrop-blur-md text-white text-[11px] font-medium px-2.5 py-1.5 rounded-lg border border-slate-700/60 shadow-2xs">
+        <div className="hidden lg:flex items-center gap-1.5 bg-slate-900/85 text-white text-[11px] font-medium px-2.5 py-1.5 rounded-lg border border-slate-700/60 whitespace-nowrap">
           <Navigation className="w-3 h-3 text-emerald-400" />
-          <span>Verrouillage métropolitain actif</span>
+          <span>{visibleCompetitors.length} concurrents · {visibleVenues.length} lieux</span>
         </div>
       </div>
 
-      {/* Floating Map Legend (PRD Section 9) */}
-      <div className="absolute bottom-4 left-4 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md p-3 rounded-xl border border-slate-200 dark:border-slate-800 shadow-md text-xs text-slate-700 dark:text-slate-300 pointer-events-auto space-y-1.5 hidden sm:block max-w-xs">
-        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1 flex items-center justify-between">
-          <span>Légende d’impact RM</span>
-          <span className="text-[9px] text-violet-600 dark:text-violet-400 font-bold bg-violet-50 dark:bg-violet-950/40 px-1 rounded">Google Maps</span>
+      {/* FLOATING COMPACT LEGEND */}
+      <div className="absolute bottom-4 left-4 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md p-3 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm text-[11px] text-slate-700 dark:text-slate-300 pointer-events-auto space-y-1.5 hidden sm:block max-w-xs">
+        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 pb-0.5 border-b border-slate-100 dark:border-slate-800">
+          Légende Carte RM & CompSet
         </div>
         <div className="flex items-center gap-2">
-          <span className="w-3 h-3 rounded-full bg-rose-500 shadow-2xs shrink-0" />
-          <span className="font-medium text-slate-800 dark:text-slate-200 text-[11px]">Impact Élevé (Rayon 15 km)</span>
+          <span className="w-2.5 h-2.5 rounded-full bg-rose-600 shrink-0" />
+          <span>Impact Élevé (Rayon 15 km)</span>
         </div>
         <div className="flex items-center gap-2">
-          <span className="w-3 h-3 rounded-full bg-orange-500 shadow-2xs shrink-0" />
-          <span className="font-medium text-slate-800 dark:text-slate-200 text-[11px]">Impact Moyen (Rayon 8 km)</span>
+          <span className="w-2.5 h-2.5 rounded-full bg-amber-500 shrink-0" />
+          <span>Impact Moyen (Rayon 8 km)</span>
         </div>
         <div className="flex items-center gap-2">
-          <span className="w-3 h-3 rounded-full bg-emerald-500 shadow-2xs shrink-0" />
-          <span className="font-medium text-slate-800 dark:text-slate-200 text-[11px]">Impact Restreint (Rayon 3 km)</span>
+          <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" />
+          <span>Impact Restreint (Rayon 3 km)</span>
         </div>
-        <div className="flex items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800/80">
-          <span className="w-3 h-3 rounded-full bg-violet-700 shrink-0" />
-          <span className="font-bold text-violet-900 dark:text-violet-200 text-[11px] truncate">{hotel.name}</span>
+        {showCompetitors && (
+          <div className="flex items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+            <span className="px-1.5 py-0.5 rounded bg-sky-600 text-white text-[9px] font-mono font-bold">
+              €
+            </span>
+            <span>Tarif CompSet live (Vert &gt; vous · Rouge &lt; vous)</span>
+          </div>
+        )}
+        <div className="flex items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+          <span className="w-2.5 h-2.5 rounded-full bg-violet-700 shrink-0" />
+          <span className="font-bold text-violet-900 dark:text-violet-200 truncate">{hotel.name}</span>
         </div>
       </div>
     </div>

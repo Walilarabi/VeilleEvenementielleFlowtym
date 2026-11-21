@@ -2,6 +2,7 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { DayMarketInfo, MarketDemandLevel } from './marketDemand';
 import { Hotel } from '../types';
+import { formatIsoDateFr } from './eventFilterUtils';
 
 export interface ExportMarketPdfParams {
   hotel: Hotel;
@@ -349,8 +350,7 @@ export function exportMarketDemandReportPDF({
   ];
 
   const tableBody = displayedTableDays.map((d) => {
-    const dObj = new Date(d.dateStr);
-    const dateFormatted = dObj.toLocaleDateString('fr-FR', {
+    const dateFormatted = formatIsoDateFr(d.dateStr, {
       weekday: 'short',
       day: '2-digit',
       month: '2-digit',

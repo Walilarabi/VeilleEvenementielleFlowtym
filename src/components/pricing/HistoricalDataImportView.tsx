@@ -35,6 +35,10 @@ import {
   IMPORT_LOGS_STORAGE_KEY,
 } from '../../services/historicalDataService';
 import { HistoricalDailyRecord, HistoricalImportLog } from '../../types/historicalData';
+import { saveOperationalRecordsFromHistorical } from '../../services/operationalDataRepository';
+import { recalculateHotelRateIntelligence } from '../../services/rateIntelligenceService';
+import { refreshPlanningRecommendationsFromRM } from '../../services/ratePlanningSyncService';
+import { emitRMSUpdate } from '../../services/rmsMetricsEngine';
 
 interface HistoricalDataImportViewProps {
   hotel: Hotel;
@@ -141,6 +145,10 @@ export const HistoricalDataImportView: React.FC<HistoricalDataImportViewProps> =
 
     // Enregistrement des données historiques
     saveHistoricalRecords(hotel.id, previewData.records);
+    saveOperationalRecordsFromHistorical(hotel.id, previewData.records, previewData.fileName);
+    recalculateHotelRateIntelligence(hotel);
+    refreshPlanningRecommendationsFromRM(hotel);
+    emitRMSUpdate(hotel.id, 'import', previewData.fileName);
 
     // Enregistrement du log d'import
     const updatedLogs = [previewData.log, ...importLogs];
@@ -154,7 +162,7 @@ export const HistoricalDataImportView: React.FC<HistoricalDataImportViewProps> =
     // Mise à jour de l'état local
     setCurrentHistory(getHistoricalDailyRecords(hotel.id));
     setPreviewData(null);
-    onShowToast(`✓ ${previewData.records.length} dates historiques injectées avec succès pour ${hotel.name}`);
+    onShowToast(`✓ ${previewData.records.length} dates historiques injectées et propagées dans tout le RMS pour ${hotel.name}`);
     if (onDataImported) onDataImported();
   };
 

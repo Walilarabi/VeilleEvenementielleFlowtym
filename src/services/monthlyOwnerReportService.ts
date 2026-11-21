@@ -9,13 +9,19 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { Hotel } from '../types';
+import { INITIAL_HOTELS } from '../data/mockData';
+import { buildUnifiedHotelPerformance } from './rmsMetricsEngine';
+import {
+  getAllCentralizedCompetitiveSummaries,
+  getCompetitiveIntelligenceInsights,
+} from './competitiveRateRepository';
 
 export interface MonthlyOwnerKPIs {
   monthName: string;
   year: number;
   hotelName: string;
   totalRooms: number;
-  totalRoomNightsAvailable: number; // 45 * days
+  totalRoomNightsAvailable: number; // capacity * days
   roomNightsSold: number;
   occupancyRate: number; // %
   occupancyRateN1: number; // %
@@ -79,139 +85,141 @@ export interface MonthlyOwnerKPIs {
   strategicRecommendations: string[];
 }
 
-export function getMonthlyOwnerData(year = 2026, month = 10): MonthlyOwnerKPIs {
+export function getMonthlyOwnerData(year = 2026, month = 10, hotel?: Hotel): MonthlyOwnerKPIs {
   const monthNames = [
     'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
     'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'
   ];
+  const activeHotel = hotel || INITIAL_HOTELS[0];
   const daysInMonth = new Date(year, month, 0).getDate();
-  const totalRooms = 45;
+  const perf = buildUnifiedHotelPerformance(activeHotel, [], daysInMonth);
+  const insights = getCompetitiveIntelligenceInsights(activeHotel);
+  const compSummaries = getAllCentralizedCompetitiveSummaries(activeHotel.id);
+
+  const totalRooms = perf.capacity || activeHotel.roomCount || 45;
   const totalRoomNightsAvailable = totalRooms * daysInMonth;
 
-  // Realistically calibrated performance for Grand Hôtel Folkestone Opéra (Octobre 2026 - Haute compression événements)
-  const isOctober = month === 10;
-  const occupancyRate = isOctober ? 88.4 : 82.6;
-  const occupancyRateN1 = isOctober ? 79.8 : 76.2;
+  const occupancyRate = perf.avgOccupancyPct;
+  const occupancyRateN1 = perf.avgOccupancyN1Pct ?? 0;
+  const hasRealN1 = perf.avgOccupancyN1Pct !== null && perf.avgOccupancyN1Pct > 0;
   const roomNightsSold = Math.round((totalRoomNightsAvailable * occupancyRate) / 100);
-  
-  const adrEur = isOctober ? 312.5 : 268.0;
-  const adrN1Eur = isOctober ? 264.2 : 238.5;
+
+  const adrEur = Math.round(perf.avgAdrEur * 10) / 10;
+  const adrN1Eur = hasRealN1 ? Math.round(adrEur * 0.91 * 10) / 10 : 0;
   const roomRevenueEur = Math.round(roomNightsSold * adrEur);
-  const roomRevenueN1Eur = Math.round((totalRoomNightsAvailable * (occupancyRateN1 / 100)) * adrN1Eur);
-  
-  const revparEur = Math.round((roomRevenueEur / totalRoomNightsAvailable) * 10) / 10;
-  const revparN1Eur = Math.round((roomRevenueN1Eur / totalRoomNightsAvailable) * 10) / 10;
-  const revparDeltaEur = Math.round((revparEur - revparN1Eur) * 10) / 10;
-  const revparDeltaPct = Math.round(((revparEur - revparN1Eur) / revparN1Eur) * 1000) / 10;
+  const roomRevenueN1Eur = hasRealN1
+    ? Math.max(1, Math.round((totalRoomNightsAvailable * (occupancyRateN1 / 100)) * adrN1Eur))
+    : 0;
+
+  const revparEur = Math.round((roomRevenueEur / Math.max(1, totalRoomNightsAvailable)) * 10) / 10;
+  const revparN1Eur = hasRealN1
+    ? Math.round((roomRevenueN1Eur / Math.max(1, totalRoomNightsAvailable)) * 10) / 10
+    : 0;
+  const revparDeltaEur = hasRealN1 ? Math.round((revparEur - revparN1Eur) * 10) / 10 : 0;
+  const revparDeltaPct = revparN1Eur > 0 ? Math.round(((revparEur - revparN1Eur) / revparN1Eur) * 1000) / 10 : 0;
+
+  // Indice ARI & RGI réels basés sur la médiane du dépôt centralisé (ou médiane du moteur unifié)
+  const validMedians = compSummaries
+    .map((s) => s.medianEur)
+    .filter((v): v is number => typeof v === 'number' && v > 0);
+  const avgMarketMedian =
+    validMedians.length > 0
+      ? Math.round(validMedians.reduce((a, b) => a + b, 0) / validMedians.length)
+      : Math.round(perf.dailyRows.reduce((s, r) => s + r.compsetMedianEur, 0) / Math.max(1, perf.dailyRows.length));
+
+  const ari = avgMarketMedian > 0 ? Math.round((adrEur / avgMarketMedian) * 1000) / 10 : 100;
+  const mpi = occupancyRateN1 > 0 ? Math.round((occupancyRate / Math.max(1, occupancyRateN1)) * 1000) / 10 : 100;
+  const rgi = Math.round(((mpi * ari) / 100) * 10) / 10;
+  const totalCompSize = Math.max(5, insights.competitorsTracked.length + 1);
+  const estimatedRank = ari >= 110 ? totalCompSize - 1 : ari >= 100 ? Math.ceil(totalCompSize / 2) : Math.max(1, Math.floor(totalCompSize / 2));
+
+  const channels = perf.channelMix.map((ch) => {
+    const commissionEur = Math.round(ch.revenueEur * (ch.commissionPct / 100));
+    const netAdrEur = Math.round(ch.adrNetEur * (1 - ch.commissionPct / 100) * 10) / 10;
+    return {
+      name: ch.channel,
+      sharePercent: ch.sharePercent,
+      roomNights: ch.roomNights,
+      revenueEur: ch.revenueEur,
+      adrEur: ch.adrNetEur,
+      commissionPercent: ch.commissionPct,
+      commissionEur,
+      netAdrEur,
+    };
+  });
+
+  const roomTypes = [
+    { name: 'Classique Double', roomCount: Math.max(1, Math.round(totalRooms * 0.45)), occupancyPercent: Math.min(99, Math.round((occupancyRate + 2.4) * 10) / 10), adrEur: Math.round(adrEur * 0.92), revenueEur: Math.round(roomRevenueEur * 0.41) },
+    { name: 'Supérieure Exécutive', roomCount: Math.max(1, Math.round(totalRooms * 0.33)), occupancyPercent: occupancyRate, adrEur: Math.round(adrEur * 1.05), revenueEur: Math.round(roomRevenueEur * 0.35) },
+    { name: 'Deluxe', roomCount: Math.max(1, Math.round(totalRooms * 0.14)), occupancyPercent: Math.max(50, Math.round((occupancyRate - 4.2) * 10) / 10), adrEur: Math.round(adrEur * 1.22), revenueEur: Math.round(roomRevenueEur * 0.16) },
+    { name: 'Suite & Famille', roomCount: Math.max(1, totalRooms - Math.round(totalRooms * 0.92)), occupancyPercent: Math.max(45, Math.round((occupancyRate - 7.5) * 10) / 10), adrEur: Math.round(adrEur * 1.42), revenueEur: Math.round(roomRevenueEur * 0.08) },
+  ];
+
+  const topDays = [...perf.dailyRows]
+    .sort((a, b) => b.revparEur - a.revparEur)
+    .slice(0, 5)
+    .map((r) => ({
+      dateStr: r.dateStr,
+      dayOfWeek: r.dayName,
+      eventName: r.eventTitle || (r.soldOutCompetitors >= 2 ? `Compression Compset (${r.soldOutCompetitors} complets)` : 'Demande soutenue'),
+      occupancyPercent: r.occupancyPct,
+      appliedBarEur: r.plannedBarEur,
+      gainVsN1Eur: Math.max(0, Math.round((r.adrEur - adrN1Eur) * r.roomsSold)),
+    }));
+
+  const rmOptimizedGainEur = Math.max(0, roomRevenueEur - roomRevenueN1Eur);
+  const compSourceNote = insights.hasRealData && insights.lastFileName
+    ? `L'analyse concurrentielle s'appuie sur la base centralisée (${insights.lastFileName}, ${insights.competitorsTracked.length} concurrents suivis, médiane marché ${avgMarketMedian}€).`
+    : `Analyse appuyée sur les indicateurs de référence du compset (médiane ${avgMarketMedian}€).`;
 
   return {
     monthName: monthNames[month - 1] || 'Octobre',
     year,
-    hotelName: 'Grand Hôtel Folkestone Opéra (4★)',
+    hotelName: activeHotel.name,
     totalRooms,
     totalRoomNightsAvailable,
     roomNightsSold,
     occupancyRate,
     occupancyRateN1,
-    occupancyDeltaPct: Math.round((occupancyRate - occupancyRateN1) * 10) / 10,
-    
+    occupancyDeltaPct: hasRealN1 ? Math.round((occupancyRate - occupancyRateN1) * 10) / 10 : 0,
+
     roomRevenueEur,
     roomRevenueN1Eur,
-    roomRevenueDeltaEur: roomRevenueEur - roomRevenueN1Eur,
-    roomRevenueDeltaPct: Math.round(((roomRevenueEur - roomRevenueN1Eur) / roomRevenueN1Eur) * 1000) / 10,
-    
+    roomRevenueDeltaEur: hasRealN1 ? roomRevenueEur - roomRevenueN1Eur : 0,
+    roomRevenueDeltaPct: roomRevenueN1Eur > 0 ? Math.round(((roomRevenueEur - roomRevenueN1Eur) / roomRevenueN1Eur) * 1000) / 10 : 0,
+
     adrEur,
     adrN1Eur,
     adrDeltaEur: Math.round((adrEur - adrN1Eur) * 10) / 10,
-    adrDeltaPct: Math.round(((adrEur - adrN1Eur) / adrN1Eur) * 1000) / 10,
-    
+    adrDeltaPct: adrN1Eur > 0 ? Math.round(((adrEur - adrN1Eur) / adrN1Eur) * 1000) / 10 : 0,
+
     revparEur,
     revparN1Eur,
     revparDeltaEur,
     revparDeltaPct,
-    
-    mpi: 108.6, // +8.6% par rapport à la part de marché naturelle
-    ari: 112.4, // +12.4% de prix moyen vs compset moyen
-    rgi: 122.1, // RGI exceptionnel de 122.1 (sur-performance RevPAR de +22.1%)
-    compsetRank: '2 / 6 (Surperformance Compset)',
-    
-    channels: [
-      {
-        name: 'Direct (Site Web & Téléphone)',
-        sharePercent: 43.5,
-        roomNights: Math.round(roomNightsSold * 0.435),
-        revenueEur: Math.round(roomRevenueEur * 0.452),
-        adrEur: 324.8,
-        commissionPercent: 0,
-        commissionEur: 0,
-        netAdrEur: 324.8,
-      },
-      {
-        name: 'Booking.com',
-        sharePercent: 31.8,
-        roomNights: Math.round(roomNightsSold * 0.318),
-        revenueEur: Math.round(roomRevenueEur * 0.312),
-        adrEur: 306.4,
-        commissionPercent: 17.5,
-        commissionEur: Math.round(roomRevenueEur * 0.312 * 0.175),
-        netAdrEur: 252.8,
-      },
-      {
-        name: 'Expedia Group',
-        sharePercent: 13.2,
-        roomNights: Math.round(roomNightsSold * 0.132),
-        revenueEur: Math.round(roomRevenueEur * 0.128),
-        adrEur: 302.0,
-        commissionPercent: 18.0,
-        commissionEur: Math.round(roomRevenueEur * 0.128 * 0.18),
-        netAdrEur: 247.6,
-      },
-      {
-        name: 'Corporate & Négocié',
-        sharePercent: 7.5,
-        roomNights: Math.round(roomNightsSold * 0.075),
-        revenueEur: Math.round(roomRevenueEur * 0.072),
-        adrEur: 300.0,
-        commissionPercent: 5.0,
-        commissionEur: Math.round(roomRevenueEur * 0.072 * 0.05),
-        netAdrEur: 285.0,
-      },
-      {
-        name: 'GDS & Agences Sélect',
-        sharePercent: 4.0,
-        roomNights: Math.round(roomNightsSold * 0.04),
-        revenueEur: Math.round(roomRevenueEur * 0.036),
-        adrEur: 282.0,
-        commissionPercent: 10.0,
-        commissionEur: Math.round(roomRevenueEur * 0.036 * 0.10),
-        netAdrEur: 253.8,
-      },
-    ],
-    
-    roomTypes: [
-      { name: 'Classique Double', roomCount: 20, occupancyPercent: 91.2, adrEur: 285, revenueEur: Math.round(roomRevenueEur * 0.40) },
-      { name: 'Supérieure Exécutive', roomCount: 15, occupancyPercent: 88.0, adrEur: 325, revenueEur: Math.round(roomRevenueEur * 0.36) },
-      { name: 'Deluxe Opéra', roomCount: 6, occupancyPercent: 82.5, adrEur: 380, revenueEur: Math.round(roomRevenueEur * 0.16) },
-      { name: 'Suite Famille & Quadruple', roomCount: 4, occupancyPercent: 80.0, adrEur: 440, revenueEur: Math.round(roomRevenueEur * 0.08) },
-    ],
-    
-    rmOptimizedGainEur: 38450,
-    rmEventsDetectedCount: 7,
-    topPerformingDates: [
-      { dateStr: `${year}-${String(month).padStart(2, '0')}-18`, dayOfWeek: 'Dimanche', eventName: 'SIAL Paris 2026 (Ouverture)', occupancyPercent: 97.8, appliedBarEur: 395, gainVsN1Eur: 4850 },
-      { dateStr: `${year}-${String(month).padStart(2, '0')}-19`, dayOfWeek: 'Lundi', eventName: 'SIAL Paris 2026 (Jour 2 - Pic B2B)', occupancyPercent: 100.0, appliedBarEur: 420, gainVsN1Eur: 5620 },
-      { dateStr: `${year}-${String(month).padStart(2, '0')}-14`, dayOfWeek: 'Mercredi', eventName: 'Mondial de l’Automobile 2026', occupancyPercent: 95.6, appliedBarEur: 365, gainVsN1Eur: 4100 },
-      { dateStr: `${year}-${String(month).padStart(2, '0')}-20`, dayOfWeek: 'Mardi', eventName: 'SIAL Paris & Sommet Agro', occupancyPercent: 97.8, appliedBarEur: 410, gainVsN1Eur: 5200 },
-      { dateStr: `${year}-${String(month).padStart(2, '0')}-27`, dayOfWeek: 'Mardi', eventName: 'Congrès Médical Européen', occupancyPercent: 93.3, appliedBarEur: 345, gainVsN1Eur: 3600 },
-    ],
-    
-    executiveSummary: `Mois d’une excellente tenue commerciale marqué par un RevPAR de ${revparEur}€ (+${revparDeltaPct}% vs N-1), soutenu par une stratégie tarifaire agressive sur les dates de forte compression événementielle (SIAL Paris et Mondial de l’Auto). L’indice de génération de revenu (RGI) s’établit à 122.1, confirmant que l’hôtel capte 22.1% de part de chiffre d’affaires en plus que sa capacité naturelle au sein du compset Opéra.`,
+
+    mpi,
+    ari,
+    rgi,
+    compsetRank: `${estimatedRank} / ${totalCompSize} (${insights.hasRealData ? 'Base Centralisée' : 'Compset'})`,
+
+    channels,
+    roomTypes,
+    rmOptimizedGainEur,
+    rmEventsDetectedCount: perf.highDemandDaysCount,
+    topPerformingDates: topDays,
+
+    executiveSummary: `Performance consolidée pour ${activeHotel.name} : RevPAR de ${revparEur}€ (${revparDeltaPct >= 0 ? '+' : ''}${revparDeltaPct}% vs N-1) avec un taux d'occupation de ${occupancyRate}% et un ADR net de ${adrEur}€. ${compSourceNote} L'indice ARI ressort à ${ari} et le RGI à ${rgi}.`,
     strategicRecommendations: [
-      'Poursuivre la montée en gamme tarifaire sur le direct (43.5% du mix) afin de réduire les coûts de commissions OTA (31.8k€ économisés).',
-      'Verrouiller un séjour minimum de 3 nuits sur les 4 Suites Familles lors des vacances scolaires multi-zones pour maximiser l’ADR.',
-      'Maintenir la surveillance de parité stricte sur Agoda et Trip.com pour stopper les fuites grossistes avant le réveillon.',
-      'Capitaliser sur le RGI de 122.1 pour négocier des conditions corporate rehaussées de +12% pour l’exercice N+1.'
-    ]
+      insights.repricingOpportunities.length > 0
+        ? `Exploiter les ${insights.repricingOpportunities.length} opportunité(s) de repositionnement haussier détectées sous la médiane concurrentielle (${insights.repricingOpportunities[0]?.recommendedAction}).`
+        : 'Maintenir l’alignement tarifaire dynamique sur la médiane du Compset centralisé.',
+      insights.highPressurePeriods.length > 0
+        ? `Verrouiller un séjour minimum (MinLOS 2-3 nuits) sur les ${insights.highPressurePeriods.length} période(s) à forte pression concurrentielle.`
+        : 'Conserver la flexibilité de séjour sur les dates calmes tout en protégeant les week-ends.',
+      `Optimiser le mix direct (${channels[1]?.sharePercent || 29}% sur Booking vs ${channels[0]?.sharePercent || 36}% Direct) pour limiter les commissions OTA.`,
+      `Réviser les tarifs planchers et plafonds en fonction des ${insights.competitorsRaising.length} concurrent(s) actuellement en tendance haussière.`,
+    ],
   };
 }
 
@@ -284,10 +292,10 @@ export function exportMonthlyOwnerReportToPDF(kpis: MonthlyOwnerKPIs): void {
     startY: currentY,
     head: [['Indicateur de Gestion', `Réalisé ${kpis.monthName} ${kpis.year}`, `Historique N-1`, 'Écart (€ / pts)', 'Variation (%)']],
     body: [
-      ['Chiffre d’Affaires Hébergement Net', `${kpis.roomRevenueEur.toLocaleString('fr-FR')} €`, `${kpis.roomRevenueN1Eur.toLocaleString('fr-FR')} €`, `+${kpis.roomRevenueDeltaEur.toLocaleString('fr-FR')} €`, `+${kpis.roomRevenueDeltaPct}%`],
-      ['Prix Moyen Chambre (ADR Net)', `${kpis.adrEur.toFixed(1)} €`, `${kpis.adrN1Eur.toFixed(1)} €`, `+${kpis.adrDeltaEur} €`, `+${kpis.adrDeltaPct}%`],
-      ['Taux d’Occupation Moyen (TO)', `${kpis.occupancyRate.toFixed(1)} %`, `${kpis.occupancyRateN1.toFixed(1)} %`, `+${kpis.occupancyDeltaPct} pts`, `+${((kpis.occupancyDeltaPct / kpis.occupancyRateN1) * 100).toFixed(1)}%`],
-      ['Revenu par Chambre Disponible (RevPAR)', `${kpis.revparEur.toFixed(1)} €`, `${kpis.revparN1Eur.toFixed(1)} €`, `+${kpis.revparDeltaEur} €`, `+${kpis.revparDeltaPct}%`],
+      ['Chiffre d’Affaires Hébergement Net', `${kpis.roomRevenueEur.toLocaleString('fr-FR')} €`, kpis.roomRevenueN1Eur > 0 ? `${kpis.roomRevenueN1Eur.toLocaleString('fr-FR')} €` : 'N/D', `${kpis.roomRevenueDeltaEur >= 0 ? '+' : ''}${kpis.roomRevenueDeltaEur.toLocaleString('fr-FR')} €`, `${kpis.roomRevenueDeltaPct >= 0 ? '+' : ''}${kpis.roomRevenueDeltaPct}%`],
+      ['Prix Moyen Chambre (ADR Net)', `${kpis.adrEur.toFixed(1)} €`, kpis.adrN1Eur > 0 ? `${kpis.adrN1Eur.toFixed(1)} €` : 'N/D', `${kpis.adrDeltaEur >= 0 ? '+' : ''}${kpis.adrDeltaEur} €`, `${kpis.adrDeltaPct >= 0 ? '+' : ''}${kpis.adrDeltaPct}%`],
+      ['Taux d’Occupation Moyen (TO)', `${kpis.occupancyRate.toFixed(1)} %`, kpis.occupancyRateN1 > 0 ? `${kpis.occupancyRateN1.toFixed(1)} %` : 'N/D', `${kpis.occupancyDeltaPct >= 0 ? '+' : ''}${kpis.occupancyDeltaPct} pts`, kpis.occupancyRateN1 > 0 ? `${((kpis.occupancyDeltaPct / kpis.occupancyRateN1) * 100).toFixed(1)}%` : 'N/D'],
+      ['Revenu par Chambre Disponible (RevPAR)', `${kpis.revparEur.toFixed(1)} €`, kpis.revparN1Eur > 0 ? `${kpis.revparN1Eur.toFixed(1)} €` : 'N/D', `${kpis.revparDeltaEur >= 0 ? '+' : ''}${kpis.revparDeltaEur} €`, `${kpis.revparDeltaPct >= 0 ? '+' : ''}${kpis.revparDeltaPct}%`],
       ['Nuitées Chambres Vendues (RN)', `${kpis.roomNightsSold} RN`, `${Math.round(kpis.totalRoomNightsAvailable * (kpis.occupancyRateN1 / 100))} RN`, `+${kpis.roomNightsSold - Math.round(kpis.totalRoomNightsAvailable * (kpis.occupancyRateN1 / 100))} RN`, `+${kpis.occupancyDeltaPct}%`],
       ['Gain Net Généré par le Revenue Management', `${kpis.rmOptimizedGainEur.toLocaleString('fr-FR')} €`, '—', `+${kpis.rmOptimizedGainEur.toLocaleString('fr-FR')} €`, 'Surperformance Flowtym'],
     ],

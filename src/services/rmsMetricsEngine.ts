@@ -21,6 +21,15 @@ import {
 import { getRatePlanningCells } from './ratePlanningSyncService';
 import { getHistoricalDailyRecords } from './historicalDataService';
 import { getDEdgeInventoryForDate } from './dedgeConnectivityService';
+import {
+  getCentralizedCompetitiveSummaryForDate,
+  getCompetitiveIntelligenceInsights,
+} from './competitiveRateRepository';
+import {
+  getDailyInventoryState,
+  getHotelPickupHorizonSummary,
+  HotelPickupHorizonSummary,
+} from './inventoryAvailabilityService';
 
 export const RMS_DATA_UPDATED_EVENT = 'flowtym:rms-data-updated';
 
@@ -31,6 +40,7 @@ export type RMSUpdateDomain =
   | 'planning'
   | 'config'
   | 'compset'
+  | 'lighthouse'
   | 'events'
   | 'parity'
   | 'import'
@@ -79,7 +89,9 @@ export function computeRevPAR(adr: number, occupancyPct: number): number {
 }
 
 export function computeMedianWithoutSoldOut(rates: Array<number | null | undefined>): number {
-  const valid = rates.filter((r): r is number => typeof r === 'number' && Number.isFinite(r) && r > 0).sort((a, b) => a - b);
+  const valid = rates
+    .filter((r): r is number => typeof r === 'number' && Number.isFinite(r) && r > 0)
+    .sort((a, b) => a - b);
   if (valid.length === 0) return 0;
   const mid = Math.floor(valid.length / 2);
   return valid.length % 2 === 1 ? valid[mid] : Math.round((valid[mid - 1] + valid[mid]) / 2);
@@ -99,14 +111,18 @@ export interface UnifiedDailyMetricRow {
   roomsSold: number;
   roomsAvailable: number;
   occupancyPct: number;
-  occupancyN1Pct: number;
+  occupancyN1Pct: number | null;
   adrEur: number;
   suggestedBarEur: number;
   plannedBarEur: number;
   revparEur: number;
   revenueEur: number;
   pickup24h: number;
+  pickup3d: number;
   pickup7d: number;
+  pickup14d: number;
+  pickup30d: number;
+  leadTimeDaysAvg: number | null;
   compsetMedianEur: number;
   soldOutCompetitors: number;
   totalCompetitors: number;
@@ -115,6 +131,12 @@ export interface UnifiedDailyMetricRow {
   rmScore: number;
   minStay: number;
   isHistorical: boolean;
+  hasRealInventoryData: boolean;
+  hasRealRateData: boolean;
+  compSetDelta1dEur?: number | null;
+  compSetDelta7dEur?: number | null;
+  compSetPressureScore?: number;
+  hasRealCompsetData?: boolean;
 }
 
 export interface UnifiedHotelPerformanceSummary {
@@ -127,16 +149,28 @@ export interface UnifiedHotelPerformanceSummary {
   baseAdrEur: number;
   horizonDays: number;
   avgOccupancyPct: number;
-  avgOccupancyN1Pct: number;
+  avgOccupancyN1Pct: number | null;
   avgAdrEur: number;
   avgRevparEur: number;
   totalProjectedRevenueEur: number;
   totalRoomsSold: number;
+  totalPickup1d: number;
+  totalPickup3d: number;
   totalPickup7d: number;
+  totalPickup14d: number;
+  totalPickup30d: number;
+  avgLeadTimeDays: number | null;
+  hasRealInventoryData: boolean;
+  pickupHorizonSummary: HotelPickupHorizonSummary;
   peakDate: UnifiedDailyMetricRow | null;
   highDemandDaysCount: number;
   pendingDecisionsCount: number;
   syncedPlanningRatePct: number;
+  compSetDataSource?: string;
+  compSetHikesCount?: number;
+  compSetDropsCount?: number;
+  compSetAvgDelta1dEur?: number | null;
+  compSetAvgDelta7dEur?: number | null;
   channelMix: Array<{
     channel: string;
     roomNights: number;
@@ -156,9 +190,9 @@ export function buildUnifiedHotelPerformance(
 ): UnifiedHotelPerformanceSummary {
   const config = getHotelRMSConfig(hotel);
   const capacity = resolveHotelCapacity(hotel, config);
-  const baseAdr = Math.max(60, hotel.baseADR || 180);
-  const floorRate = Math.max(50, config.rmRules?.barFloorEur || Math.round(baseAdr * 0.72));
-  const ceilingRate = Math.max(floorRate + 30, config.rmRules?.barCeilingEur || Math.round(baseAdr * 2.2));
+  const baseAdr = Math.max(0, hotel.baseADR || 0);
+  const floorRate = Math.max(50, config.rmRules?.barFloorEur || Math.round((baseAdr || 180) * 0.72));
+  const ceilingRate = Math.max(floorRate + 30, config.rmRules?.barCeilingEur || Math.round((baseAdr || 180) * 2.2));
 
   // Charger les cellules du Planning Tarifaire pour aligner le BAR réel
   const planningCells = getRatePlanningCells(hotel);
@@ -173,8 +207,8 @@ export function buildUnifiedHotelPerformance(
     }
   }
 
-  // Charger les données d'intelligence tarifaire (OTB, Pickup, Lighthouse)
-  const intelRecords = getRateIntelligenceRecords(hotel.id);
+  // Charger les données d'intelligence tarifaire réelles (OTB, Pickup, Dispo manuelle, Lighthouse)
+  const intelRecords = getRateIntelligenceRecords(hotel, events);
   const intelByDate = new Map<string, DailyRateIntelligence>();
   for (const r of intelRecords) {
     intelByDate.set(r.dateStr, r);
@@ -207,62 +241,84 @@ export function buildUnifiedHotelPerformance(
 
   const todayStr = getTodayDateStr();
   const startRef = new Date(`${todayStr}T00:00:00Z`);
-  const dailyRows: UnifiedDailyMetricRow[] = [];
-  let syncedCount = 0;
-
+  const dateSet = new Set<string>();
   for (let i = 0; i < horizonDays; i++) {
     const cur = new Date(startRef);
     cur.setUTCDate(startRef.getUTCDate() + i);
-    const dateStr = cur.toISOString().slice(0, 10);
+    dateSet.add(cur.toISOString().slice(0, 10));
+  }
+  // Inclure également les dates issues d'un fichier importé ou d'une édition manuelle si dans un futur proche
+  for (const rec of intelRecords) {
+    if (rec.dateStr >= todayStr && dateSet.size < Math.max(horizonDays, 120)) {
+      dateSet.add(rec.dateStr);
+    }
+  }
+
+  const sortedDates = Array.from(dateSet).sort().slice(0, Math.max(horizonDays, dateSet.size));
+  const dailyRows: UnifiedDailyMetricRow[] = [];
+  let syncedCount = 0;
+
+  for (const dateStr of sortedDates) {
+    const cur = new Date(`${dateStr}T00:00:00Z`);
     const md = dateStr.slice(5);
-    const dow = cur.getUTCDay();
-    const isWeekend = dow === 5 || dow === 6;
 
     const intel = intelByDate.get(dateStr);
+    const invState = getDailyInventoryState(hotel.id, dateStr);
     const plan = barPlanByDate.get(dateStr);
     const dedge = getDEdgeInventoryForDate(hotel.id, dateStr, capacity, baseAdr);
     const dayEvs = eventsByDate.get(dateStr) || [];
-    const topEvent = dayEvs.sort((a, b) => (b.scoreBreakdown?.finalRMScore || 0) - (a.scoreBreakdown?.finalRMScore || 0))[0];
+    const topEvent = [...dayEvs].sort(
+      (a, b) => (b.scoreBreakdown?.finalRMScore || 0) - (a.scoreBreakdown?.finalRMScore || 0)
+    )[0];
     const rmScore = topEvent?.scoreBreakdown?.finalRMScore || intel?.rmScore || 0;
 
-    // Capacité & Occupation réelle unifiée
-    const roomsSoldRaw = intel?.dedgePickup?.roomsSoldOtb ?? dedge.roomsSold ?? Math.round(capacity * 0.72);
-    const roomsSold = Math.min(capacity, Math.max(0, roomsSoldRaw));
-    const roomsAvailable = Math.max(0, capacity - roomsSold);
-    const occupancyPct = computeOccupancyPct(roomsSold, capacity);
+    // Capacité & Occupation réelle unifiée — JAMAIS de taux fictif (72%)
+    const effectiveCap = invState?.totalRooms || intel?.totalRooms || capacity;
+    const hasRealInv = Boolean(invState || intel?.hasInternalPmsData || dedge.hasRealData);
+    const roomsSoldRaw = invState
+      ? invState.roomsSold
+      : intel?.hasInternalPmsData
+      ? intel.dedgePickup.roomsSoldOtb
+      : dedge.hasRealData
+      ? dedge.roomsSold
+      : 0;
+    const roomsSold = Math.min(effectiveCap, Math.max(0, roomsSoldRaw));
+    const roomsAvailable = invState
+      ? invState.availableRooms
+      : Math.max(0, effectiveCap - roomsSold);
+    const occupancyPct = hasRealInv ? computeOccupancyPct(roomsSold, effectiveCap) : 0;
 
     const n1 = histByMonthDay.get(md);
-    const occupancyN1Pct = n1
-      ? Math.round(n1.occ * 10) / 10
-      : Math.round(Math.max(42, Math.min(98, occupancyPct - (rmScore >= 70 ? 6 : 2))) * 10) / 10;
+    const occupancyN1Pct = n1 ? Math.round(n1.occ * 10) / 10 : null;
 
-    // Tarif unifié (Planning BAR > Rate Intelligence > Base ADR modulée)
-    const suggestedBarEur = Math.min(
-      ceilingRate,
-      Math.max(
-        floorRate,
-        Math.round(
-          intel?.suggestedBarEur ??
-            baseAdr * (rmScore >= 75 ? 1.32 : rmScore >= 55 ? 1.18 : isWeekend ? 1.08 : 0.98)
-        )
-      )
-    );
-    const plannedBarEur = plan?.rate ?? intel?.currentBarEur ?? suggestedBarEur;
-    const adrEur = Math.round(
-      intel?.dedgeReservations?.adrNetEur ||
-        (plannedBarEur * 0.94)
-    );
-    const revparEur = computeRevPAR(adrEur, occupancyPct);
-    const revenueEur = Math.round(roomsSold * adrEur);
+    // Tarif réel (Planning BAR > Rate Intelligence réel > Tarif base hôtel si configuré)
+    const hasRealRate = Boolean(plan?.rate || (intel && intel.hasRealBarRate));
+    const suggestedBarEur = intel?.suggestedBarEur || plan?.rate || 0;
+    const plannedBarEur = plan?.rate ?? (intel?.hasRealBarRate ? intel.currentBarEur : 0);
+    const adrEur =
+      intel?.dedgeReservations?.adrNetEur && intel.dedgeReservations.adrNetEur > 0
+        ? Math.round(intel.dedgeReservations.adrNetEur * 10) / 10
+        : plannedBarEur > 0
+        ? plannedBarEur
+        : 0;
+    const revparEur = hasRealInv && adrEur > 0 ? computeRevPAR(adrEur, occupancyPct) : 0;
+    const revenueEur = hasRealInv && adrEur > 0 ? Math.round(roomsSold * adrEur) : 0;
 
     if (plan?.synced) syncedCount += 1;
 
-    const compMedian = intel?.lighthouse?.compsetMedianEur || Math.round(plannedBarEur * 0.97);
-    const soldOutCompetitors = intel?.lighthouse?.soldOutCount || 0;
-    const totalCompetitors = Math.max(
-      1,
-      config.compSet?.length || intel?.lighthouse?.totalCompsetSize || intel?.lighthouse?.competitors?.length || 5
-    );
+    const centralDay = getCentralizedCompetitiveSummaryForDate(hotel.id, dateStr);
+    const compMedian =
+      centralDay?.hasRealData && centralDay.medianEur !== null && centralDay.medianEur > 0
+        ? centralDay.medianEur
+        : intel?.lighthouse?.hasExploitableCompset
+        ? intel.lighthouse.compsetMedianEur
+        : 0;
+    const soldOutCompetitors = centralDay?.hasRealData
+      ? centralDay.soldOutCount
+      : intel?.lighthouse?.soldOutCount || 0;
+    const totalCompetitors = centralDay?.hasRealData
+      ? centralDay.totalCompetitorsCount
+      : intel?.lighthouse?.totalCompsetSize || intel?.lighthouse?.competitors?.length || 0;
 
     const demandLevel: UnifiedDailyMetricRow['demandLevel'] =
       rmScore >= 75 || occupancyPct >= 90
@@ -273,11 +329,18 @@ export function buildUnifiedHotelPerformance(
         ? 'normal'
         : 'faible';
 
+    const pickup24h = invState ? invState.pickup1d : intel?.dedgePickup?.pickup1d ?? dedge.pickup24h;
+    const pickup3d = invState ? invState.pickup3d : intel?.dedgePickup?.pickup3d ?? 0;
+    const pickup7d = invState ? invState.pickup7d : intel?.dedgePickup?.pickup7d ?? 0;
+    const pickup14d = invState ? invState.pickup14d : intel?.dedgePickup?.pickup14d ?? 0;
+    const pickup30d = invState ? invState.pickup30d : intel?.pickup30d ?? 0;
+    const leadTimeDaysAvg = invState?.leadTimeDaysAvg ?? intel?.leadTimeDaysAvg ?? null;
+
     dailyRows.push({
       dateStr,
       labelShort: `${cur.getUTCDate()} ${cur.toLocaleDateString('fr-FR', { month: 'short' })}`,
       dayName: cur.toLocaleDateString('fr-FR', { weekday: 'short' }),
-      capacity,
+      capacity: effectiveCap,
       roomsSold,
       roomsAvailable,
       occupancyPct,
@@ -287,31 +350,71 @@ export function buildUnifiedHotelPerformance(
       plannedBarEur,
       revparEur,
       revenueEur,
-      pickup24h: intel?.dedgePickup?.pickup1d ?? dedge.pickup24h,
-      pickup7d: intel?.dedgePickup?.pickup7d ?? Math.round(dedge.pickup72h * 1.8),
+      pickup24h,
+      pickup3d,
+      pickup7d,
+      pickup14d,
+      pickup30d,
+      leadTimeDaysAvg,
       compsetMedianEur: compMedian,
       soldOutCompetitors,
       totalCompetitors,
       demandLevel,
       eventTitle: topEvent?.title || intel?.eventTitle || null,
       rmScore,
-      minStay: plan?.minStay ?? (demandLevel === 'exceptionnel' ? 2 : 1),
+      minStay: plan?.minStay ?? intel?.currentMinStay ?? 1,
       isHistorical: dateStr < todayStr,
+      hasRealInventoryData: hasRealInv,
+      hasRealRateData: hasRealRate,
+      compSetDelta1dEur: intel?.lighthouse?.trend1dEurNullable ?? null,
+      compSetDelta7dEur: intel?.lighthouse?.trend7dEurNullable ?? null,
+      compSetPressureScore: centralDay?.pressureScore,
+      hasRealCompsetData: Boolean(centralDay?.hasRealData || intel?.lighthouse?.hasExploitableCompset),
     });
   }
 
-  const count = Math.max(1, dailyRows.length);
-  const totalRoomsSold = dailyRows.reduce((s, r) => s + r.roomsSold, 0);
-  const totalProjectedRevenueEur = dailyRows.reduce((s, r) => s + r.revenueEur, 0);
-  const avgOccupancyPct = Math.round((dailyRows.reduce((s, r) => s + r.occupancyPct, 0) / count) * 10) / 10;
-  const avgOccupancyN1Pct = Math.round((dailyRows.reduce((s, r) => s + r.occupancyN1Pct, 0) / count) * 10) / 10;
-  const avgAdrEur = totalRoomsSold > 0
-    ? Math.round((totalProjectedRevenueEur / totalRoomsSold) * 10) / 10
-    : Math.round((dailyRows.reduce((s, r) => s + r.adrEur, 0) / count) * 10) / 10;
-  const avgRevparEur = Math.round((totalProjectedRevenueEur / (count * capacity)) * 10) / 10;
-  const totalPickup7d = dailyRows.slice(0, 7).reduce((s, r) => s + r.pickup7d, 0);
+  const realInvRows = dailyRows.filter((r) => r.hasRealInventoryData);
+  const invCount = Math.max(1, realInvRows.length);
+  const totalRoomsSold = realInvRows.reduce((s, r) => s + r.roomsSold, 0);
+  const totalProjectedRevenueEur = realInvRows.reduce((s, r) => s + r.revenueEur, 0);
+  const avgOccupancyPct =
+    realInvRows.length > 0
+      ? Math.round((realInvRows.reduce((s, r) => s + r.occupancyPct, 0) / invCount) * 10) / 10
+      : 0;
 
-  const peakDate = dailyRows.reduce<UnifiedDailyMetricRow | null>(
+  const n1Rows = dailyRows
+    .map((r) => r.occupancyN1Pct)
+    .filter((v): v is number => typeof v === 'number');
+  const avgOccupancyN1Pct =
+    n1Rows.length > 0 ? Math.round((n1Rows.reduce((s, v) => s + v, 0) / n1Rows.length) * 10) / 10 : null;
+
+  const rateRows = dailyRows.filter((r) => r.adrEur > 0);
+  const avgAdrEur =
+    totalRoomsSold > 0 && totalProjectedRevenueEur > 0
+      ? Math.round((totalProjectedRevenueEur / totalRoomsSold) * 10) / 10
+      : rateRows.length > 0
+      ? Math.round((rateRows.reduce((s, r) => s + r.adrEur, 0) / rateRows.length) * 10) / 10
+      : 0;
+  const avgRevparEur =
+    realInvRows.length > 0 && totalProjectedRevenueEur > 0
+      ? Math.round((totalProjectedRevenueEur / (invCount * capacity)) * 10) / 10
+      : 0;
+
+  const pickupHorizonSummary = getHotelPickupHorizonSummary(hotel.id, capacity);
+  const totalPickup1d = dailyRows.reduce((s, r) => s + r.pickup24h, 0);
+  const totalPickup3d = dailyRows.reduce((s, r) => s + r.pickup3d, 0);
+  const totalPickup7d = dailyRows.reduce((s, r) => s + r.pickup7d, 0);
+  const totalPickup14d = dailyRows.reduce((s, r) => s + r.pickup14d, 0);
+  const totalPickup30d = dailyRows.reduce((s, r) => s + r.pickup30d, 0);
+
+  const ltSamples = dailyRows
+    .map((r) => r.leadTimeDaysAvg)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const avgLeadTimeDays =
+    pickupHorizonSummary.avgLeadTimeDays ??
+    (ltSamples.length > 0 ? Math.round((ltSamples.reduce((a, b) => a + b, 0) / ltSamples.length) * 10) / 10 : null);
+
+  const peakDate = realInvRows.reduce<UnifiedDailyMetricRow | null>(
     (best, cur) => (!best || cur.revparEur > best.revparEur ? cur : best),
     null
   );
@@ -321,33 +424,41 @@ export function buildUnifiedHotelPerformance(
   ).length;
 
   const pendingDecisionsCount = intelRecords.filter(
-    (r) => r.status === 'pending' && Math.abs(r.suggestedBarEur - r.currentBarEur) >= 5
+    (r) => r.status === 'pending' && r.hasRealBarRate && Math.abs(r.suggestedBarEur - r.currentBarEur) >= 5
   ).length;
 
-  // Mix canaux dynamique dérivé du volume total vendu et de l'ADR réel de l'hôtel
-  const channelDefs = [
-    { channel: 'Booking.com', share: 0.36, adrFactor: 0.99, commissionPct: 17.5 },
-    { channel: 'Direct Web & Moteur', share: 0.29, adrFactor: 1.03, commissionPct: 2.5 },
-    { channel: 'Expedia Group', share: 0.14, adrFactor: 0.96, commissionPct: 18.5 },
-    { channel: 'Corporate & GDS', share: 0.13, adrFactor: 1.07, commissionPct: 9.0 },
-    { channel: 'Autres OTAs & Agences', share: 0.08, adrFactor: 0.91, commissionPct: 16.0 },
-  ];
+  const insights = getCompetitiveIntelligenceInsights(hotel);
+  const d1Vals = dailyRows.map((r) => r.compSetDelta1dEur).filter((v): v is number => typeof v === 'number');
+  const d7Vals = dailyRows.map((r) => r.compSetDelta7dEur).filter((v): v is number => typeof v === 'number');
+  const compSetAvgDelta1dEur =
+    d1Vals.length > 0 ? Math.round((d1Vals.reduce((a, b) => a + b, 0) / d1Vals.length) * 10) / 10 : null;
+  const compSetAvgDelta7dEur =
+    d7Vals.length > 0 ? Math.round((d7Vals.reduce((a, b) => a + b, 0) / d7Vals.length) * 10) / 10 : null;
 
-  const channelMix = channelDefs.map((def) => {
-    const roomNights = Math.max(1, Math.round(totalRoomsSold * def.share));
-    const adrNetEur = Math.round(avgAdrEur * def.adrFactor * 10) / 10;
-    const revenueEur = Math.round(roomNights * adrNetEur);
-    const netRevenueEur = Math.round(revenueEur * (1 - def.commissionPct / 100));
-    return {
-      channel: def.channel,
-      roomNights,
-      sharePercent: Math.round(def.share * 1000) / 10,
-      adrNetEur,
-      commissionPct: def.commissionPct,
-      revenueEur,
-      netRevenueEur,
-    };
-  });
+  const channelMix =
+    totalRoomsSold > 0
+      ? [
+          { channel: 'Booking.com', share: 0.36, adrFactor: 0.99, commissionPct: 17.5 },
+          { channel: 'Direct Web & Moteur', share: 0.29, adrFactor: 1.03, commissionPct: 2.5 },
+          { channel: 'Expedia Group', share: 0.14, adrFactor: 0.96, commissionPct: 18.5 },
+          { channel: 'Corporate & GDS', share: 0.13, adrFactor: 1.07, commissionPct: 9.0 },
+          { channel: 'Autres OTAs & Agences', share: 0.08, adrFactor: 0.91, commissionPct: 16.0 },
+        ].map((def) => {
+          const roomNights = Math.round(totalRoomsSold * def.share);
+          const adrNetEur = Math.round(avgAdrEur * def.adrFactor * 10) / 10;
+          const revenueEur = Math.round(roomNights * adrNetEur);
+          const netRevenueEur = Math.round(revenueEur * (1 - def.commissionPct / 100));
+          return {
+            channel: def.channel,
+            roomNights,
+            sharePercent: Math.round(def.share * 1000) / 10,
+            adrNetEur,
+            commissionPct: def.commissionPct,
+            revenueEur,
+            netRevenueEur,
+          };
+        })
+      : [];
 
   return {
     hotelId: hotel.id,
@@ -357,19 +468,35 @@ export function buildUnifiedHotelPerformance(
     floorRateEur: floorRate,
     ceilingRateEur: ceilingRate,
     baseAdrEur: baseAdr,
-    horizonDays,
+    horizonDays: dailyRows.length,
     avgOccupancyPct,
     avgOccupancyN1Pct,
     avgAdrEur,
     avgRevparEur,
     totalProjectedRevenueEur,
     totalRoomsSold,
+    totalPickup1d,
+    totalPickup3d,
     totalPickup7d,
+    totalPickup14d,
+    totalPickup30d,
+    avgLeadTimeDays,
+    hasRealInventoryData: realInvRows.length > 0 || pickupHorizonSummary.hasRealHistory,
+    pickupHorizonSummary,
     peakDate,
     highDemandDaysCount,
     pendingDecisionsCount,
-    syncedPlanningRatePct: Math.round((syncedCount / count) * 100),
+    syncedPlanningRatePct: dailyRows.length > 0 ? Math.round((syncedCount / dailyRows.length) * 100) : 0,
+    compSetDataSource:
+      insights.hasRealData && insights.lastFileName
+        ? `Base Centralisée (${insights.lastFileName})`
+        : 'Aucune source importée',
+    compSetHikesCount: insights.competitorsRaising.length,
+    compSetDropsCount: insights.competitorsLowering.length,
+    compSetAvgDelta1dEur,
+    compSetAvgDelta7dEur,
     channelMix,
     dailyRows,
   };
 }
+

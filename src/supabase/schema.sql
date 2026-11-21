@@ -1592,3 +1592,151 @@ ON CONFLICT (organization_id) DO NOTHING;
 INSERT INTO public.major_event_email_alert_configs (external_hotel_id, enabled, min_score, send_time, frequency, recipients, include_ongoing, horizon_days, include_yield_recommendations)
 VALUES ('global', TRUE, 70, '07:30', 'daily', ARRAY['WaliLarabi@gmail.com'], TRUE, 60, TRUE)
 ON CONFLICT (external_hotel_id) DO NOTHING;
+
+-- ==============================================================================
+-- 13. DISPONIBILITÉS MANUELLES, HISTORIQUE PICKUP & LEAD TIME (ANTI-DOUBLE COMPTAGE)
+-- ==============================================================================
+
+CREATE OR REPLACE FUNCTION public.resolve_hotel_uuid_from_external()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_hotel_uuid UUID;
+BEGIN
+    IF NEW.hotel_id IS NULL AND NEW.external_hotel_id IS NOT NULL AND NEW.external_hotel_id <> '' THEN
+        SELECT id INTO v_hotel_uuid
+        FROM public.hotels
+        WHERE external_id = NEW.external_hotel_id
+        LIMIT 1;
+        IF v_hotel_uuid IS NOT NULL THEN
+            NEW.hotel_id := v_hotel_uuid;
+        END IF;
+    ELSIF NEW.hotel_id IS NOT NULL AND (NEW.external_hotel_id IS NULL OR NEW.external_hotel_id = '') THEN
+        SELECT external_id INTO NEW.external_hotel_id
+        FROM public.hotels
+        WHERE id = NEW.hotel_id
+        LIMIT 1;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TABLE IF NOT EXISTS public.daily_inventory_states (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    hotel_id UUID REFERENCES public.hotels(id) ON DELETE CASCADE,
+    external_hotel_id VARCHAR(100) NOT NULL,
+    stay_date DATE NOT NULL,
+    total_rooms INTEGER NOT NULL CHECK (total_rooms > 0),
+    available_rooms INTEGER NOT NULL CHECK (available_rooms >= 0),
+    previous_available_rooms INTEGER,
+    rooms_sold INTEGER NOT NULL CHECK (rooms_sold >= 0),
+    occupancy_percent NUMERIC(5,2) NOT NULL CHECK (occupancy_percent BETWEEN 0 AND 100),
+    last_pickup_delta INTEGER NOT NULL DEFAULT 0,
+    pickup_1d INTEGER NOT NULL DEFAULT 0,
+    pickup_3d INTEGER NOT NULL DEFAULT 0,
+    pickup_7d INTEGER NOT NULL DEFAULT 0,
+    pickup_14d INTEGER NOT NULL DEFAULT 0,
+    pickup_30d INTEGER NOT NULL DEFAULT 0,
+    pickup_cumulative INTEGER NOT NULL DEFAULT 0,
+    lead_time_days_avg NUMERIC(6,1),
+    last_source VARCHAR(40) NOT NULL DEFAULT 'manual'
+        CHECK (last_source IN ('manual', 'dedge_sync', 'excel_import', 'initial')),
+    last_manual_edit_at TIMESTAMP WITH TIME ZONE,
+    last_dedge_synced_available INTEGER,
+    last_dedge_sync_at TIMESTAMP WITH TIME ZONE,
+    updated_by VARCHAR(255) NOT NULL DEFAULT 'system@flowtym.com',
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE(external_hotel_id, stay_date)
+);
+
+CREATE TABLE IF NOT EXISTS public.daily_inventory_history (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    hotel_id UUID REFERENCES public.hotels(id) ON DELETE CASCADE,
+    external_hotel_id VARCHAR(100) NOT NULL,
+    stay_date DATE NOT NULL,
+    previous_available INTEGER NOT NULL CHECK (previous_available >= 0),
+    new_available INTEGER NOT NULL CHECK (new_available >= 0),
+    pickup_delta INTEGER NOT NULL,
+    total_rooms INTEGER NOT NULL CHECK (total_rooms > 0),
+    rooms_sold_after INTEGER NOT NULL CHECK (rooms_sold_after >= 0),
+    occupancy_after NUMERIC(5,2) NOT NULL CHECK (occupancy_after BETWEEN 0 AND 100),
+    lead_time_days INTEGER NOT NULL CHECK (lead_time_days >= 0),
+    source VARCHAR(40) NOT NULL
+        CHECK (source IN ('manual', 'dedge_sync', 'excel_import', 'initial')),
+    actor_email VARCHAR(255) NOT NULL,
+    note TEXT,
+    external_sync_id VARCHAR(180),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_daily_inv_states_hotel_date
+    ON public.daily_inventory_states(external_hotel_id, stay_date);
+CREATE INDEX IF NOT EXISTS idx_daily_inv_history_lookup
+    ON public.daily_inventory_history(external_hotel_id, stay_date, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_daily_inv_history_external_sync
+    ON public.daily_inventory_history(external_hotel_id, external_sync_id)
+    WHERE external_sync_id IS NOT NULL;
+
+DROP TRIGGER IF EXISTS trg_resolve_hotel_uuid_daily_inv_states ON public.daily_inventory_states;
+CREATE TRIGGER trg_resolve_hotel_uuid_daily_inv_states
+    BEFORE INSERT OR UPDATE ON public.daily_inventory_states
+    FOR EACH ROW EXECUTE FUNCTION public.resolve_hotel_uuid_from_external();
+
+DROP TRIGGER IF EXISTS trg_resolve_hotel_uuid_daily_inv_history ON public.daily_inventory_history;
+CREATE TRIGGER trg_resolve_hotel_uuid_daily_inv_history
+    BEFORE INSERT OR UPDATE ON public.daily_inventory_history
+    FOR EACH ROW EXECUTE FUNCTION public.resolve_hotel_uuid_from_external();
+
+DROP TRIGGER IF EXISTS trg_daily_inv_states_updated_at ON public.daily_inventory_states;
+CREATE TRIGGER trg_daily_inv_states_updated_at
+    BEFORE UPDATE ON public.daily_inventory_states
+    FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+
+ALTER TABLE public.daily_inventory_states ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.daily_inventory_history ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "rls_daily_inventory_states_tenant" ON public.daily_inventory_states;
+CREATE POLICY "rls_daily_inventory_states_tenant" ON public.daily_inventory_states
+    FOR ALL TO authenticated
+    USING (
+        hotel_id IS NULL
+        OR public.can_access_hotel(hotel_id)
+        OR EXISTS (
+            SELECT 1 FROM public.hotels h
+            WHERE h.external_id = external_hotel_id
+              AND public.can_access_hotel(h.id)
+        )
+    )
+    WITH CHECK (
+        hotel_id IS NULL
+        OR public.can_access_hotel(hotel_id)
+        OR EXISTS (
+            SELECT 1 FROM public.hotels h
+            WHERE h.external_id = external_hotel_id
+              AND public.can_access_hotel(h.id)
+        )
+    );
+
+DROP POLICY IF EXISTS "rls_daily_inventory_history_tenant" ON public.daily_inventory_history;
+CREATE POLICY "rls_daily_inventory_history_tenant" ON public.daily_inventory_history
+    FOR ALL TO authenticated
+    USING (
+        hotel_id IS NULL
+        OR public.can_access_hotel(hotel_id)
+        OR EXISTS (
+            SELECT 1 FROM public.hotels h
+            WHERE h.external_id = external_hotel_id
+              AND public.can_access_hotel(h.id)
+        )
+    )
+    WITH CHECK (
+        hotel_id IS NULL
+        OR public.can_access_hotel(hotel_id)
+        OR EXISTS (
+            SELECT 1 FROM public.hotels h
+            WHERE h.external_id = external_hotel_id
+              AND public.can_access_hotel(h.id)
+        )
+    );
+

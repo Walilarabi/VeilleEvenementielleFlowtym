@@ -11,7 +11,7 @@
  * - Sélecteurs d'horizon et métriques comparatives
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -62,9 +62,22 @@ export const RMPerformanceTrendChart: React.FC<RMPerformanceTrendChartProps> = (
   onSelectDate,
 }) => {
   const { chartTokens } = useTheme();
+  const [rmsVersion, setRmsVersion] = useState(0);
+
+  useEffect(() => {
+    const onRmsUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ hotelId?: string }>).detail;
+      if (!detail?.hotelId || detail.hotelId === hotel.id) {
+        setRmsVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('flowtym:rms-data-updated', onRmsUpdate);
+    return () => window.removeEventListener('flowtym:rms-data-updated', onRmsUpdate);
+  }, [hotel.id]);
+
   const records = useMemo(() => {
-    return externalRecords || getRateIntelligenceRecords(hotel.id);
-  }, [externalRecords, hotel.id]);
+    return externalRecords || getRateIntelligenceRecords(hotel);
+  }, [externalRecords, hotel, rmsVersion]);
 
   const todayStr = useMemo(() => getTodayDateStr(), []);
   const [startDateFilter, setStartDateFilter] = useState<string>(() => getTodayDateStr());

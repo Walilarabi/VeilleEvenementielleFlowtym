@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   TrendingUp,
   AlertTriangle,
@@ -25,6 +25,8 @@ import { getHotelRoomTypology } from '../../data/hotelRoomTypologies';
 import { getTodayIsoDate, addDaysIso, getEffectiveEndDate } from '../../utils/eventFilterUtils';
 import { D3RadarChart } from './D3RadarChart';
 import { RevPARImpactView } from './RevPARImpactView';
+import { getCompetitiveIntelligenceInsights } from '../../services/competitiveRateRepository';
+import { buildUnifiedHotelPerformance } from '../../services/rmsMetricsEngine';
 
 interface FlowboardViewProps {
   events: EventItem[];
@@ -57,6 +59,28 @@ export const FlowboardView: React.FC<FlowboardViewProps> = ({
   const typology = getHotelRoomTypology(currentHotel.id);
 
   const todayStr = useMemo(() => getTodayIsoDate(), []);
+  const [rmsVersion, setRmsVersion] = useState(0);
+
+  useEffect(() => {
+    const onRmsUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ hotelId?: string }>).detail;
+      if (!detail?.hotelId || detail.hotelId === currentHotel.id) {
+        setRmsVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('flowtym:rms-data-updated', onRmsUpdate);
+    return () => window.removeEventListener('flowtym:rms-data-updated', onRmsUpdate);
+  }, [currentHotel.id]);
+
+  const compInsights = useMemo(
+    () => getCompetitiveIntelligenceInsights(currentHotel),
+    [currentHotel, rmsVersion]
+  );
+
+  const unifiedPerf = useMemo(
+    () => buildUnifiedHotelPerformance(currentHotel, events, 30),
+    [currentHotel, events, rmsVersion]
+  );
 
   // Top priorities: score >= 70 & >= todayStr (aucun événement passé par défaut)
   const priorityEvents = useMemo(
@@ -98,10 +122,28 @@ export const FlowboardView: React.FC<FlowboardViewProps> = ({
     [upcomingEventsPool]
   );
 
-  const pickupLeadEvent1 = priorityEvents[0] || upcomingEventsPool[0];
-  const pickupLeadEvent2 = priorityEvents[1] || upcomingEventsPool[1];
-  const pickupDate1 = pickupLeadEvent1?.startDate || addDaysIso(todayStr, 2);
-  const pickupDate2 = pickupLeadEvent2?.startDate || addDaysIso(todayStr, 10);
+  const realPickupAlerts = useMemo(() => {
+    const withInv = unifiedPerf.dailyRows.filter((r) => r.hasRealInventoryData);
+    return [...withInv]
+      .sort((a, b) => {
+        const diffAbs = Math.abs(b.pickup24h) - Math.abs(a.pickup24h);
+        if (diffAbs !== 0) return diffAbs;
+        return a.roomsAvailable - b.roomsAvailable;
+      })
+      .slice(0, 2);
+  }, [unifiedPerf.dailyRows]);
+
+  const cityEventCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const ev of events) {
+      if (ev.category === 'vacances_scolaires') continue;
+      const city = ev.city || currentHotel.city || 'Autre';
+      counts.set(city, (counts.get(city) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5);
+  }, [events, currentHotel.city]);
 
   const [activeSubView, setActiveSubView] = useState<'executive' | 'revpar_impact'>('executive');
 
@@ -235,8 +277,8 @@ export const FlowboardView: React.FC<FlowboardViewProps> = ({
               <span className="text-xs font-bold text-indigo-950 dark:text-indigo-100">
                 Veille Vacances Scolaires & Overlaps Multi-Pays {new Date(`${todayStr}T00:00:00`).getFullYear()}
               </span>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70">
-                Score Impact: {nextHolidayWindow?.scoreBreakdown.finalRMScore ?? 82}/100 · Fort
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70 tabular-nums">
+                Score Impact: {nextHolidayWindow ? `${nextHolidayWindow.scoreBreakdown.finalRMScore}/100` : 'N/D'}
               </span>
               <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-indigo-100/80 dark:bg-indigo-900/40 text-indigo-800 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/70">
                 {typology.familyCapacityPercentage}% capacité famille ({typology.familyCapacityRooms} ch. sur {typology.totalRooms})
@@ -275,92 +317,231 @@ export const FlowboardView: React.FC<FlowboardViewProps> = ({
 
       {/* Real-time Market Signals: D-EDGE Pickup Acceleration & Lighthouse Compset Tension */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {/* D-EDGE Pickup Alert */}
+        {/* D-EDGE & Manual Availability Pickup Alert */}
         <div className="bg-white dark:bg-slate-900 border border-indigo-200/90 dark:border-indigo-800/70 rounded-2xl p-4.5 shadow-2xs space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <span className="w-8 h-8 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 flex items-center justify-center">
+              <span className="w-8 h-8 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 flex items-center justify-center shrink-0">
                 <Clock className="w-4 h-4" />
               </span>
               <div>
-                <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">Alertes Pickup & Stock D-EDGE</h4>
-                <p className="text-[10px] text-slate-500 dark:text-slate-400">Flux de réservations en direct (dernières 24h)</p>
+                <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">Alertes Pickup, Stock & Lead Time</h4>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                  {unifiedPerf.hasRealInventoryData
+                    ? `Pickup J-1 : ${unifiedPerf.totalPickup1d > 0 ? `+${unifiedPerf.totalPickup1d}` : unifiedPerf.totalPickup1d} ch. · J-7 : ${unifiedPerf.totalPickup7d > 0 ? `+${unifiedPerf.totalPickup7d}` : unifiedPerf.totalPickup7d} ch.${
+                        unifiedPerf.avgLeadTimeDays !== null ? ` · Lead Time J-${unifiedPerf.avgLeadTimeDays}` : ''
+                      }`
+                    : 'Aucune disponibilité enregistrée pour cet hôtel'}
+                </p>
               </div>
             </div>
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70">
-              3 dates en vélocité rapide
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 tabular-nums shrink-0">
+              {unifiedPerf.hasRealInventoryData
+                ? `${unifiedPerf.dailyRows.filter((r) => r.hasRealInventoryData).length} date(s) suivie(s)`
+                : 'En attente de données'}
             </span>
           </div>
 
-          <div className="space-y-2 text-xs">
-            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800/70 flex items-center justify-between">
-              <div>
-                <span className="font-bold text-slate-900 dark:text-slate-100">
-                  {formatShortDate(pickupDate1)} ({pickupLeadEvent1?.title || 'Pic de demande à venir'})
-                </span>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400">Stock restant : 9 ch. (OTB 80%)</div>
-              </div>
-              <div className="text-right">
-                <span className="text-emerald-700 dark:text-emerald-300 font-bold">+5 ch. en 24h</span>
-                <div className="text-[10px] text-rose-600 dark:text-rose-400 font-semibold">Risque de sous-tarif</div>
-              </div>
+          {!unifiedPerf.hasRealInventoryData || realPickupAlerts.length === 0 ? (
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 space-y-2">
+              <p>
+                Importez vos fichiers D-EDGE / PMS dans Sources ou saisissez manuellement vos chambres disponibles dans Pricing Intelligent pour suivre le Pickup, l&apos;occupation et le Lead Time.
+              </p>
+              {onGoToOpportunities && (
+                <button
+                  type="button"
+                  onClick={onGoToOpportunities}
+                  className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer inline-flex items-center gap-1"
+                >
+                  <span>Ouvrir le Pricing Intelligent</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              )}
             </div>
+          ) : (
+            <div className="space-y-2 text-xs">
+              {realPickupAlerts.map((row) => {
+                const pickupTone =
+                  row.pickup24h > 0
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : row.pickup24h < 0
+                    ? 'text-rose-700 dark:text-rose-300'
+                    : 'text-slate-700 dark:text-slate-300';
+                const riskText =
+                  row.roomsAvailable <= 5
+                    ? 'Stock critique'
+                    : row.pickup24h > 0
+                    ? 'Accélération OTB'
+                    : row.pickup24h < 0
+                    ? 'Remise en vente'
+                    : 'Stock stable';
+                const riskColor =
+                  row.roomsAvailable <= 5
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : row.pickup24h > 0
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-slate-500 dark:text-slate-400';
 
-            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800/70 flex items-center justify-between">
-              <div>
-                <span className="font-bold text-slate-900 dark:text-slate-100">
-                  {formatShortDate(pickupDate2)} ({pickupLeadEvent2?.title || 'Échéance majeure'})
-                </span>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400">Stock restant : 11 ch. (OTB 76%)</div>
-              </div>
-              <div className="text-right">
-                <span className="text-emerald-700 dark:text-emerald-300 font-bold">+4 ch. en 24h</span>
-                <div className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold">Hausse BAR préconisée</div>
-              </div>
+                return (
+                  <div
+                    key={row.dateStr}
+                    className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800/70 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-bold text-slate-900 dark:text-slate-100 truncate block">
+                        {formatShortDate(row.dateStr)}
+                        {row.eventTitle ? ` (${row.eventTitle})` : ''}
+                      </span>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        Stock restant : {row.roomsAvailable} ch. (OTB {row.occupancyPct}%)
+                        {row.leadTimeDaysAvg !== null ? ` · Lead Time J-${row.leadTimeDaysAvg}` : ''}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <span className={`font-bold tabular-nums ${pickupTone}`}>
+                        {row.pickup24h > 0 ? `+${row.pickup24h}` : row.pickup24h} ch. (24h)
+                      </span>
+                      <div className={`text-[10px] font-semibold ${riskColor}`}>{riskText}</div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-          </div>
+          )}
         </div>
 
-        {/* Lighthouse Compset Price Movements */}
+        {/* Lighthouse Compset Price Movements (Base Centralisée) */}
         <div className="bg-white dark:bg-slate-900 border border-violet-200/90 dark:border-violet-800/70 rounded-2xl p-4.5 shadow-2xs space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <span className="w-8 h-8 rounded-xl bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 flex items-center justify-center">
+              <span className="w-8 h-8 rounded-xl bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-300 flex items-center justify-center shrink-0">
                 <TrendingUp className="w-4 h-4" />
               </span>
               <div>
-                <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">Veille Tarifaire Lighthouse Rate Insight</h4>
-                <p className="text-[10px] text-slate-500 dark:text-slate-400">Mouvements compset direct (Rayon 400m)</p>
+                <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                  Veille Tarifaire Concurrentielle Centralisée
+                </h4>
+                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                  {compInsights.hasRealData
+                    ? `Source : ${compInsights.lastFileName || 'Base centralisée'} (${compInsights.totalSnapshots} relevés)`
+                    : 'Aucun relevé tarifaire importé pour cet hôtel'}
+                </p>
               </div>
             </div>
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70">
-              Compression détectée
+            <span
+              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 tabular-nums ${
+                compInsights.hasRealData && compInsights.highPressurePeriods.length > 0
+                  ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 border-rose-200 dark:border-rose-800/70'
+                  : compInsights.hasRealData
+                  ? 'bg-emerald-100 dark:bg-emerald-900/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/70'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              {compInsights.hasRealData
+                ? compInsights.highPressurePeriods.length > 0
+                  ? `${compInsights.highPressurePeriods.length} période(s) tension`
+                  : `${compInsights.competitorsTracked.length} concurrents suivis`
+                : 'En attente d’import'}
             </span>
           </div>
 
-          <div className="space-y-2 text-xs">
-            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800/70 flex items-center justify-between">
-              <div>
-                <span className="font-bold text-slate-900 dark:text-slate-100">Hôtel Saint-Pétersbourg Opéra</span>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                  {formatShortDate(pickupDate1)} : Relevé à 345€ (+25%)
-                </div>
-              </div>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800/70">
-                SOLD-OUT J-2
-              </span>
+          {!compInsights.hasRealData ? (
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400 space-y-2">
+              <p>
+                Importez vos fichiers Lighthouse / OTA dans l&apos;onglet Sources pour alimenter le Pricing Intelligent, détecter les hausses/baisses J-1 à J-30 et calculer les écarts marché sans aucune donnée simulée.
+              </p>
+              {onGoToOpportunities && (
+                <button
+                  type="button"
+                  onClick={onGoToOpportunities}
+                  className="text-[11px] font-bold text-violet-700 dark:text-violet-300 hover:underline cursor-pointer inline-flex items-center gap-1"
+                >
+                  <span>Ouvrir le Pricing Intelligent</span>
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              )}
             </div>
+          ) : (
+            <div className="space-y-2 text-xs">
+              {compInsights.repricingOpportunities[0] ? (
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800/70 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-bold text-slate-900 dark:text-slate-100">
+                      Opportunité {compInsights.repricingOpportunities[0].dateStr.split('-').reverse().join('/')}
+                    </span>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                      {compInsights.repricingOpportunities[0].recommendedAction} (Méd. {compInsights.repricingOpportunities[0].marketMedianEur}€)
+                    </div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-violet-100 dark:bg-violet-900/40 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800/70 tabular-nums shrink-0">
+                    +{compInsights.repricingOpportunities[0].gapVsMedianEur}€ écart
+                  </span>
+                </div>
+              ) : (
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800/70 flex items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold text-slate-900 dark:text-slate-100">
+                      Positionnement tarifaire aligné
+                    </span>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      {compInsights.totalDatesCovered} dates suivies · {unifiedPerf.compSetDataSource || 'Base centralisée'}
+                    </div>
+                  </div>
+                  <span className="text-xs font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                    ADR moy. {unifiedPerf.avgAdrEur}€
+                  </span>
+                </div>
+              )}
 
-            <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800/70 flex items-center justify-between">
-              <div>
-                <span className="font-bold text-slate-900 dark:text-slate-100">Hôtel Charing Cross & Astra</span>
-                <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                  Hausse tarifaire coordonnée de +22€ à partir du {formatShortDate(todayStr)}
+              {compInsights.competitorsRaising[0] ? (
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800/70 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-bold text-slate-900 dark:text-slate-100 truncate block">
+                      {compInsights.competitorsRaising[0].competitorName}
+                    </span>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      Hausse détectée sur {compInsights.competitorsRaising[0].datesCount} date(s) ({compInsights.competitorsRaising[0].maxDeltaHorizon})
+                    </div>
+                  </div>
+                  <span className="text-xs font-bold text-emerald-700 dark:text-emerald-300 tabular-nums shrink-0">
+                    +{compInsights.competitorsRaising[0].maxDeltaEur}€
+                  </span>
                 </div>
-              </div>
-              <span className="text-xs font-bold text-slate-900 dark:text-slate-100">Moy. 315€</span>
+              ) : compInsights.competitorsLowering[0] ? (
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800/70 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <span className="font-bold text-slate-900 dark:text-slate-100 truncate block">
+                      {compInsights.competitorsLowering[0].competitorName}
+                    </span>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      Baisse relevée sur {compInsights.competitorsLowering[0].datesCount} date(s) ({compInsights.competitorsLowering[0].maxDeltaHorizon})
+                    </div>
+                  </div>
+                  <span className="text-xs font-bold text-rose-700 dark:text-rose-300 tabular-nums shrink-0">
+                    {compInsights.competitorsLowering[0].maxDeltaEur}€
+                  </span>
+                </div>
+              ) : (
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/60 dark:border-slate-800/70 flex items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold text-slate-900 dark:text-slate-100">
+                      {compInsights.highPressurePeriods[0]
+                        ? `Pic de pression le ${compInsights.highPressurePeriods[0].dateStr.split('-').reverse().join('/')}`
+                        : 'Variations concurrentielles stables'}
+                    </span>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                      {compInsights.highPressurePeriods[0]
+                        ? `${compInsights.highPressurePeriods[0].soldOutCount} complet(s) · Médiane ${compInsights.highPressurePeriods[0].medianEur ?? 'N/D'}€`
+                        : 'Aucun mouvement tarifaire majeur sur les relevés actuels'}
+                    </div>
+                  </div>
+                  <span className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                    {compInsights.highPressurePeriods[0] ? `Score ${compInsights.highPressurePeriods[0].pressureScore}` : `${compInsights.totalDatesCovered} j.`}
+                  </span>
+                </div>
+              )}
             </div>
-          </div>
+          )}
         </div>
       </div>
 
@@ -609,18 +790,18 @@ export const FlowboardView: React.FC<FlowboardViewProps> = ({
               Couverture Événementielle par Ville
             </h4>
             <div className="space-y-2 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-700 dark:text-slate-300 font-medium">Paris (Île-de-France)</span>
-                <span className="font-bold text-slate-900 dark:text-slate-100 tabular-nums">78 événements</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-700 dark:text-slate-300 font-medium">Lyon (Rhône-Alpes)</span>
-                <span className="font-bold text-slate-900 dark:text-slate-100 tabular-nums">18 événements</span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-slate-700 dark:text-slate-300 font-medium">Nice (Côte d&apos;Azur)</span>
-                <span className="font-bold text-slate-900 dark:text-slate-100 tabular-nums">10 événements</span>
-              </div>
+              {cityEventCounts.length === 0 ? (
+                <div className="text-slate-500 dark:text-slate-400">Aucun événement géolocalisé pour cet hôtel.</div>
+              ) : (
+                cityEventCounts.map(([cityName, count]) => (
+                  <div key={cityName} className="flex items-center justify-between">
+                    <span className="text-slate-700 dark:text-slate-300 font-medium">{cityName}</span>
+                    <span className="font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+                      {count} événement{count > 1 ? 's' : ''}
+                    </span>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

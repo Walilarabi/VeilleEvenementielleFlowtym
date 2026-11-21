@@ -68,6 +68,7 @@ import {
   getRatePlanningCells,
   getRateSyncConflicts,
   getRateSyncOperations,
+  hydrateRatePlanningState,
   previewBulkEditInPlanning,
   previewRateChangeCascade,
   pullExternalUpdatesInPlanning,
@@ -78,7 +79,10 @@ import {
   revertHistoryEntryInPlanning,
   simulateExternalSystemChange,
   updateCellManuallyInPlanning,
+  validateRateSuggestionUnified,
+  refreshPlanningRecommendationsFromRM,
 } from '../../services/ratePlanningSyncService';
+import { getCentralizedCompetitiveSummaryForDate } from '../../services/competitiveRateRepository';
 import {
   TARIFF_CONFIG_EVENT,
   getHotelTariffConfig,
@@ -312,7 +316,19 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
 
   useEffect(() => {
     reloadPlanningState();
-  }, [reloadPlanningState, configVersion]);
+    let active = true;
+    void hydrateRatePlanningState(hotel).then(() => {
+      if (active) {
+        reloadPlanningState();
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [hotel, reloadPlanningState, configVersion]);
+
+  const [compsetVersion, setCompsetVersion] = useState(0);
+  const [planningDbErrorBanner, setPlanningDbErrorBanner] = useState<string | null>(null);
 
   useEffect(() => {
     const handler = (ev: Event) => {
@@ -321,13 +337,30 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
         reloadPlanningState();
       }
     };
+    const onRmsUpdate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ hotelId?: string; domain?: string }>).detail;
+      if (detail?.hotelId && detail.hotelId !== hotel.id) return;
+      if (
+        detail?.domain === 'lighthouse' ||
+        detail?.domain === 'compset' ||
+        detail?.domain === 'supabase_sync' ||
+        detail?.domain === 'inventory' ||
+        detail?.domain === 'pricing'
+      ) {
+        refreshPlanningRecommendationsFromRM(hotel);
+        reloadPlanningState();
+        setCompsetVersion((v) => v + 1);
+      }
+    };
     window.addEventListener(RATE_PLANNING_EVENT, handler);
     window.addEventListener(TARIFF_CONFIG_EVENT, handler);
+    window.addEventListener('flowtym:rms-data-updated', onRmsUpdate);
     return () => {
       window.removeEventListener(RATE_PLANNING_EVENT, handler);
       window.removeEventListener(TARIFF_CONFIG_EVENT, handler);
+      window.removeEventListener('flowtym:rms-data-updated', onRmsUpdate);
     };
-  }, [hotel.id, reloadPlanningState]);
+  }, [hotel, reloadPlanningState]);
 
   const activeCategories = useMemo(
     () => tariffConfig.roomCategories.filter((rc) => rc.isActive && !rc.isArchived),
@@ -734,28 +767,36 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
     e.stopPropagation();
     if (!cell.recommendation || cell.recommendation.status !== 'pending') return;
     setIsProcessingAction(true);
+    setPlanningDbErrorBanner(null);
     try {
       const role = getCellRoleForPlan(hotel, cell.roomTypeCode, cell.ratePlanCode, cell.stayDate);
-      const res = await acceptRecommendationInPlanning(hotel, cell.cellKey, {
+      const res = await validateRateSuggestionUnified({
+        hotel,
+        stayDate: cell.stayDate,
+        action: 'accept',
+        cellKey: cell.cellKey,
+        roomTypeCode: cell.roomTypeCode,
+        ratePlanCode: cell.ratePlanCode,
+        minStay: cell.recommendation.suggestedMinStay || cell.minStay || 1,
         cascadeDerivedPlans: role !== 'independent',
       });
       reloadPlanningState();
-      if (res.blockedByStaleCheck || res.conflictCount > 0) {
-        onShowToast('Conflit concurrent détecté : validation explicite requise.');
-        setIsConflictModalOpen(true);
+      if (!res.ok) {
+        const msg = res.dbError || res.message || 'Échec de validation et persistance en base.';
+        setPlanningDbErrorBanner(msg);
+        onShowToast(msg);
+        if (res.conflictCount > 0) {
+          setIsConflictModalOpen(true);
+        }
       } else if (res.failedCount > 0) {
-        onShowToast(`Échec transmission externe : ${res.lastError || 'vérifiez la file de synchro'}`);
+        onShowToast(`Tarif ${res.appliedRateEur}€ enregistré en base — transmission externe en attente (${res.message})`);
       } else {
-        onShowToast(
-          `Tarif ${cell.recommendation.recommendedRateEur}€ accepté et confirmé par ${
-            connectivity.activeMode === 'channel_manager'
-              ? connectivity.channelManagerProvider
-              : connectivity.pmsProvider
-          }.`
-        );
+        onShowToast(res.message);
       }
     } catch (err: any) {
-      onShowToast(err?.message || 'Erreur lors de l’acceptation.');
+      const msg = err?.message || 'Erreur lors de l’acceptation.';
+      setPlanningDbErrorBanner(msg);
+      onShowToast(msg);
     } finally {
       setIsProcessingAction(false);
     }
@@ -764,38 +805,66 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
   const handleDrawerAcceptRecommendation = async () => {
     if (!selectedCell || !selectedCell.recommendation) return;
     setIsProcessingAction(true);
+    setPlanningDbErrorBanner(null);
     try {
-      const res = await acceptRecommendationInPlanning(hotel, selectedCell.cellKey, {
+      const res = await validateRateSuggestionUnified({
+        hotel,
+        stayDate: selectedCell.stayDate,
+        action: 'accept',
+        cellKey: selectedCell.cellKey,
+        roomTypeCode: selectedCell.roomTypeCode,
+        ratePlanCode: selectedCell.ratePlanCode,
+        minStay: selectedCell.recommendation.suggestedMinStay || selectedCell.minStay || 1,
         cascadeDerivedPlans,
         simulateOutcome: qaSimulateMode === 'normal' ? undefined : qaSimulateMode,
       });
       reloadPlanningState();
-      if (res.blockedByStaleCheck || res.conflictCount > 0) {
-        onShowToast('Conflit détecté avant application — ouverture de la résolution de conflit.');
-        setIsConflictModalOpen(true);
+      if (!res.ok) {
+        const msg = res.dbError || res.message || 'Échec de validation en base de données.';
+        setPlanningDbErrorBanner(msg);
+        onShowToast(msg);
+        if (res.conflictCount > 0) {
+          setIsConflictModalOpen(true);
+        }
       } else if (res.failedCount > 0) {
-        onShowToast(`Transmission non confirmée : ${res.lastError}`);
+        onShowToast(`Tarif ${res.appliedRateEur}€ enregistré en base — push externe non confirmé.`);
       } else {
-        onShowToast(
-          `Recommandation ${selectedCell.recommendation.recommendedRateEur}€ appliquée & synchronisée (${res.syncedCount} cellule(s)).`
-        );
+        onShowToast(res.message);
       }
     } catch (err: any) {
-      onShowToast(err?.message || 'Erreur lors de la validation.');
+      const msg = err?.message || 'Erreur lors de la validation.';
+      setPlanningDbErrorBanner(msg);
+      onShowToast(msg);
     } finally {
       setIsProcessingAction(false);
     }
   };
 
-  const handleDrawerRejectRecommendation = () => {
+  const handleDrawerRejectRecommendation = async () => {
     if (!selectedCell || !selectedCell.recommendation) return;
-    rejectRecommendationInPlanning(
-      hotel,
-      selectedCell.cellKey,
-      rejectReason.trim() || 'Maintien tarifaire décidé par le Revenue Manager'
-    );
-    reloadPlanningState();
-    onShowToast('Recommandation refusée — tarif inchangé.');
+    setIsProcessingAction(true);
+    setPlanningDbErrorBanner(null);
+    try {
+      const res = await rejectRecommendationInPlanning(
+        hotel,
+        selectedCell.cellKey,
+        rejectReason.trim() || 'Maintien tarifaire décidé par le Revenue Manager'
+      );
+      reloadPlanningState();
+      if (!res.ok) {
+        const msg = res.dbError || 'Impossible d’enregistrer le refus en base de données.';
+        setPlanningDbErrorBanner(msg);
+        onShowToast(msg);
+        return;
+      }
+      onShowToast('Recommandation refusée et enregistrée en base — tarif inchangé.');
+    } catch (err: any) {
+      const msg = err?.message || 'Erreur lors du refus.';
+      setPlanningDbErrorBanner(msg);
+      onShowToast(msg);
+    } finally {
+      setIsProcessingAction(false);
+    }
   };
 
   const handleDrawerManualSave = async (
@@ -804,6 +873,7 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
   ) => {
     if (!selectedCell) return;
     setIsProcessingAction(true);
+    setPlanningDbErrorBanner(null);
     try {
       const parsedMax = editMaxStay.trim() ? Number(editMaxStay) : null;
       const res = await updateCellManuallyInPlanning(hotel, selectedCell.cellKey, {
@@ -821,20 +891,26 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
         simulateOutcome: qaSimulateMode === 'normal' ? undefined : qaSimulateMode,
       });
       reloadPlanningState();
-      if (saveOnly) {
+      if (res.dbError || res.rolledBack) {
+        const msg = res.dbError || res.lastError || 'Échec de sauvegarde en base de données (changements annulés).';
+        setPlanningDbErrorBanner(msg);
+        onShowToast(msg);
+      } else if (saveOnly) {
         onShowToast(
-          `Tarif ${editRateInput}€ & stock (${editInventoryInput}) enregistrés localement dans FLOWTYM (envoi externe différé).`
+          `Tarif ${editRateInput}€ & stock (${editInventoryInput}) enregistrés en base FLOWTYM (envoi externe différé).`
         );
       } else if (res.conflictCount > 0) {
         onShowToast('Conflit détecté avec le système externe — résolution requise.');
         setIsConflictModalOpen(true);
       } else if (res.failedCount > 0) {
-        onShowToast(`Modification locale enregistrée mais échec externe : ${res.lastError}`);
+        onShowToast(`Modification enregistrée en base mais échec externe : ${res.lastError}`);
       } else {
-        onShowToast(`Tarif ${editRateInput}€ & stock (${editInventoryInput}) confirmés par le connecteur.`);
+        onShowToast(`Tarif ${editRateInput}€ & stock (${editInventoryInput}) enregistrés et confirmés par le connecteur.`);
       }
     } catch (err: any) {
-      onShowToast(err?.message || 'Erreur de sauvegarde.');
+      const msg = err?.message || 'Erreur de sauvegarde.';
+      setPlanningDbErrorBanner(msg);
+      onShowToast(msg);
     } finally {
       setIsProcessingAction(false);
     }
@@ -848,6 +924,7 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
       return;
     }
     setIsProcessingAction(true);
+    setPlanningDbErrorBanner(null);
     try {
       if (inlineEditTarget.field === 'rate') {
         const res = await updateCellManuallyInPlanning(hotel, inlineEditTarget.cellKey, {
@@ -857,13 +934,19 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
           reason: saveOnly ? 'Édition rapide inline (local)' : 'Édition rapide inline',
         });
         reloadPlanningState();
-        onShowToast(
-          saveOnly
-            ? `Tarif ${Math.round(num)}€ enregistré dans FLOWTYM.`
-            : res.failedCount > 0
-            ? `Tarif enregistré localement (échec push : ${res.lastError})`
-            : `Tarif ${Math.round(num)}€ synchronisé.`
-        );
+        if (res.dbError || res.rolledBack) {
+          const msg = res.dbError || res.lastError || 'Échec de sauvegarde du tarif en base.';
+          setPlanningDbErrorBanner(msg);
+          onShowToast(msg);
+        } else {
+          onShowToast(
+            saveOnly
+              ? `Tarif ${Math.round(num)}€ enregistré en base FLOWTYM.`
+              : res.failedCount > 0
+              ? `Tarif enregistré en base (échec push : ${res.lastError})`
+              : `Tarif ${Math.round(num)}€ enregistré et synchronisé.`
+          );
+        }
       } else {
         const existingRate = cellMap.get(inlineEditTarget.cellKey)?.currentRateEur ?? 150;
         const res = await updateCellManuallyInPlanning(hotel, inlineEditTarget.cellKey, {
@@ -873,11 +956,17 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
           reason: 'Mise à jour inline stock Left for sale',
         });
         reloadPlanningState();
-        onShowToast(
-          `Stock Left for sale mis à jour (${Math.max(0, Math.round(num))} ch.) · ${
-            saveOnly ? 'local' : `${res.syncedCount} sync`
-          }`
-        );
+        if (res.dbError || res.rolledBack) {
+          const msg = res.dbError || res.lastError || 'Échec de sauvegarde du stock en base.';
+          setPlanningDbErrorBanner(msg);
+          onShowToast(msg);
+        } else {
+          onShowToast(
+            `Stock Left for sale mis à jour (${Math.max(0, Math.round(num))} ch.) · ${
+              saveOnly ? 'base locale/DB' : `${res.syncedCount} sync`
+            }`
+          );
+        }
       }
     } finally {
       setInlineEditTarget(null);
@@ -1496,6 +1585,25 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
             </div>
 
             {/* BARRE D'OUTILS PRINCIPALE */}
+            {planningDbErrorBanner && (
+              <div className="p-3 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-900 dark:text-rose-100 text-xs flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                  <div>
+                    <span className="font-bold">Échec de persistance base de données : </span>
+                    <span>{planningDbErrorBanner}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPlanningDbErrorBanner(null)}
+                  className="p-1 rounded hover:bg-rose-100 dark:hover:bg-rose-900/40 text-rose-600 cursor-pointer"
+                  aria-label="Fermer l'alerte"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 dark:border-slate-800">
               <div className="flex flex-wrap items-center gap-2">
                 <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/60 p-1 gap-1">
@@ -1910,6 +2018,7 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
                   const dow = dt.getUTCDay();
                   const isWeekend = dow === 0 || dow === 6;
                   const isToday = dStr === todayStr;
+                  const compSummary = compsetVersion >= 0 ? getCentralizedCompetitiveSummaryForDate(hotel.id, dStr) : null;
 
                   return (
                     <th
@@ -1924,6 +2033,18 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
                     >
                       <div className="text-[10px] font-semibold uppercase">{DAY_SHORT_FR[dow]}</div>
                       <div className="text-xs font-bold tabular-nums">{d}</div>
+                      {compSummary?.hasRealData && (
+                        <div
+                          className={`mt-0.5 text-[9px] font-bold tabular-nums whitespace-nowrap ${
+                            compSummary.pressureLevel === 'critique' || compSummary.pressureLevel === 'elevee'
+                              ? 'text-amber-700 dark:text-amber-300'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                          title={`Médiane CompSet (${compSummary.availableCount}/${compSummary.totalCompetitorsCount} dispo) · Source : ${compSummary.sourceFileName || 'Base centralisée'}`}
+                        >
+                          Méd. {compSummary.medianEur !== null ? `${compSummary.medianEur}€` : 'N/D'}
+                        </div>
+                      )}
                     </th>
                   );
                 })}
@@ -2893,8 +3014,9 @@ export const RatePlanningView: React.FC<RatePlanningViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={handleDrawerRejectRecommendation}
-                        className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                        onClick={() => void handleDrawerRejectRecommendation()}
+                        disabled={isProcessingAction}
+                        className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
                       >
                         Refuser
                       </button>

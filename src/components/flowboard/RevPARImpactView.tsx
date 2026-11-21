@@ -7,7 +7,7 @@
  * à l'aide des outils de visualisation multi-échelles Recharts.
  */
 
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, useEffect } from 'react';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -152,6 +152,18 @@ export const RevPARImpactView: React.FC<RevPARImpactViewProps> = ({
   const [minEventScore, setMinEventScore] = useState<number>(70);
   const [metricMode, setMetricMode] = useState<ComparisonMetricMode>('occ_vs_score');
   const [axisScaleMode, setAxisScaleMode] = useState<AxisScaleMode>('fixed_0_100');
+  const [rmsVersion, setRmsVersion] = useState(0);
+
+  useEffect(() => {
+    const onRmsUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ hotelId?: string }>).detail;
+      if (!detail?.hotelId || detail.hotelId === hotel.id) {
+        setRmsVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('flowtym:rms-data-updated', onRmsUpdate);
+    return () => window.removeEventListener('flowtym:rms-data-updated', onRmsUpdate);
+  }, [hotel.id]);
 
   const effectiveStartDate = startDateFilter || todayStr;
 
@@ -258,7 +270,7 @@ export const RevPARImpactView: React.FC<RevPARImpactViewProps> = ({
         isHighCompression: occPrevue >= 80,
       };
     });
-  }, [hotel, geoEvents, effectiveStartDate, endDateStr, highImpactEventsInHorizon]);
+  }, [hotel, geoEvents, effectiveStartDate, endDateStr, highImpactEventsInHorizon, rmsVersion]);
 
   // Zones de référence pour matérialiser les fenêtres d'événements majeurs sur l'axe X
   const eventWindowHighlights = useMemo<EventWindowHighlight[]>(() => {

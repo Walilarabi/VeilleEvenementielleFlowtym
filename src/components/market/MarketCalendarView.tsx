@@ -59,7 +59,8 @@ import {
 import { exportMarketDemandReportPDF } from '../../utils/exportMarketPdf';
 import { SchoolHolidaysImpactView } from './SchoolHolidaysImpactView';
 import { LighthouseCompetitiveIntelligenceView } from '../pricing/LighthouseCompetitiveIntelligenceView';
-import { getTodayIsoDate } from '../../utils/eventFilterUtils';
+import { getTodayIsoDate, parseIsoDateMidday, formatIsoDateFr } from '../../utils/eventFilterUtils';
+import { getCentralizedCompetitiveSummaryForDate, RateEvolutionMetric } from '../../services/competitiveRateRepository';
 import { useTheme } from '../../contexts/ThemeContext';
 
 interface MarketCalendarViewProps {
@@ -156,20 +157,42 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
   const m2 = useMemo(() => getMonthYearOffset(currentYear, currentMonth, 1), [currentYear, currentMonth]);
   const m3 = useMemo(() => getMonthYearOffset(currentYear, currentMonth, 2), [currentYear, currentMonth]);
 
+  const [rmsDataVersion, setRmsDataVersion] = useState(0);
+
+  useEffect(() => {
+    const onRmsUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ hotelId?: string }>).detail;
+      if (!detail?.hotelId || detail.hotelId === currentHotel?.id) {
+        setRmsDataVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('flowtym:rms-data-updated', onRmsUpdate);
+    return () => window.removeEventListener('flowtym:rms-data-updated', onRmsUpdate);
+  }, [currentHotel?.id]);
+
   // Mois 1 : Mois en cours (ex: Novembre 2026)
   const monthData1 = useMemo(() => {
     return getMonthMarketGrid(m1.year, m1.month, relevantEvents, currentHotel);
-  }, [m1.year, m1.month, relevantEvents, currentHotel]);
+  }, [m1.year, m1.month, relevantEvents, currentHotel, rmsDataVersion]);
 
   // Mois 2 : Mois suivant (ex: Décembre 2026)
   const monthData2 = useMemo(() => {
     return getMonthMarketGrid(m2.year, m2.month, relevantEvents, currentHotel);
-  }, [m2.year, m2.month, relevantEvents, currentHotel]);
+  }, [m2.year, m2.month, relevantEvents, currentHotel, rmsDataVersion]);
 
   // Mois 3 : 2ème mois suivant (ex: Janvier 2027)
   const monthData3 = useMemo(() => {
     return getMonthMarketGrid(m3.year, m3.month, relevantEvents, currentHotel);
-  }, [m3.year, m3.month, relevantEvents, currentHotel]);
+  }, [m3.year, m3.month, relevantEvents, currentHotel, rmsDataVersion]);
+
+  useEffect(() => {
+    if (!selectedDateInfo) return;
+    const allDays = [...monthData1.days, ...monthData2.days, ...monthData3.days];
+    const refreshed = allDays.find((d) => d.dateStr === selectedDateInfo.dateStr);
+    if (refreshed) {
+      setSelectedDateInfo(refreshed);
+    }
+  }, [monthData1, monthData2, monthData3]);
 
   // Animation state for smooth month transitions (fade-in + horizontal slide)
   const [animationClass, setAnimationClass] = useState<string>('animate-calendar-fade');
@@ -302,15 +325,12 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
     const basePrice = currentHotel?.baseADR || 240;
 
     return filteredDays.map((d) => {
-      const dObj = new Date(d.dateStr);
-      const dayOfWeek = dObj.getDay(); // 0 = Dimanche, 6 = Samedi
+      const dObj = parseIsoDateMidday(d.dateStr);
+      const dayOfWeek = dObj.getUTCDay(); // 0 = Dimanche, 6 = Samedi
       const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
 
-      const formattedAxisLabel = `${dObj.getDate()} ${dObj.toLocaleDateString('fr-FR', {
-        month: 'short',
-      })} ${dObj.getFullYear()}`;
-
-      const shortMonth = dObj.toLocaleDateString('fr-FR', { month: 'short' });
+      const shortMonth = formatIsoDateFr(d.dateStr, { month: 'short' });
+      const formattedAxisLabel = `${d.dayNumber} ${shortMonth} ${d.year}`;
 
       const adrMultiplier = 0.65 + (d.intensity / 100) * 1.35;
       const estimatedADR = Math.round(basePrice * adrMultiplier);
@@ -320,7 +340,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
         dayNumber: d.dayNumber,
         axisLabel: formattedAxisLabel,
         shortLabel: chartScope === 'all3' ? `${d.dayNumber} ${shortMonth}` : `${d.dayNumber}`,
-        fullDateFormatted: dObj.toLocaleDateString('fr-FR', {
+        fullDateFormatted: formatIsoDateFr(d.dateStr, {
           weekday: 'long',
           day: 'numeric',
           month: 'long',
@@ -1294,7 +1314,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                   }`}
                 />
                 <strong className="font-bold">
-                  {new Date(peak.dateStr).toLocaleDateString('fr-FR', {
+                  {formatIsoDateFr(peak.dateStr, {
                     day: '2-digit',
                     month: 'short',
                   })}
@@ -1738,7 +1758,11 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
             const basePrice = currentHotel?.baseADR || 240;
             const adrMultiplier = 0.65 + (d.intensity / 100) * 1.35;
             const estimatedADR = Math.round(basePrice * adrMultiplier);
-            const compsetADR = Math.round(estimatedADR * 1.06);
+            const compsetADRLabel = d.hasRealCompsetData
+              ? d.compsetMedianEur !== null && d.compsetMedianEur !== undefined
+                ? `${d.compsetMedianEur}€ (réel)`
+                : 'N/D'
+              : `${Math.round(estimatedADR * 1.06)}€ (est.)`;
 
             return (
               <div className="bg-slate-900/95 backdrop-blur-md text-white rounded-2xl shadow-2xl p-4 w-76 sm:w-80 border border-slate-700/80 animate-in fade-in zoom-in-95 duration-100 text-xs">
@@ -1746,7 +1770,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                 <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800">
                   <div>
                     <div className="font-black text-sm capitalize text-slate-100">
-                      {new Date(d.dateStr).toLocaleDateString('fr-FR', {
+                      {formatIsoDateFr(d.dateStr, {
                         weekday: 'long',
                         day: 'numeric',
                         month: 'short',
@@ -1816,11 +1840,20 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                       <div className="text-sm font-extrabold text-emerald-400 tabular-nums">
                         {estimatedADR} €
                         <span className="text-[9px] text-slate-400 ml-1 font-normal">
-                          (vs CompSet {compsetADR}€)
+                          (vs CompSet {compsetADRLabel})
                         </span>
                       </div>
                     </div>
                   </div>
+
+                  {d.hasRealCompsetData && (
+                    <div className="bg-violet-950/60 border border-violet-700/50 rounded-xl px-2.5 py-1.5 text-[10px] text-violet-200 flex items-center justify-between gap-2 tabular-nums">
+                      <span>Base centralisée · Pression {d.compsetPressureScore ?? 0}%</span>
+                      <span>
+                        {d.compsetSoldOutCount ?? 0} complet(s) · {d.compsetHikesCount1d ?? 0} hausse(s) J-1
+                      </span>
+                    </div>
+                  )}
 
                   {/* Identified events */}
                   <div className="pt-1.5 border-t border-slate-800">
@@ -1898,7 +1931,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                 >
                   <span className="text-2xl leading-none font-black">{selectedDateInfo.dayNumber}</span>
                   <span className="text-[10px] uppercase font-bold tracking-tight">
-                    {new Date(selectedDateInfo.dateStr).toLocaleDateString('fr-FR', {
+                    {formatIsoDateFr(selectedDateInfo.dateStr, {
                       month: 'short',
                     })}
                   </span>
@@ -1907,7 +1940,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <h2 id="modal-date-title" className="text-xl font-extrabold text-slate-900 dark:text-slate-100 capitalize">
-                      {new Date(selectedDateInfo.dateStr).toLocaleDateString('fr-FR', {
+                      {formatIsoDateFr(selectedDateInfo.dateStr, {
                         weekday: 'long',
                         day: 'numeric',
                         month: 'long',
@@ -1985,7 +2018,11 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
 
                     <div>
                       <div className="flex justify-between items-center text-xs mb-1">
-                        <span className="text-slate-600 dark:text-slate-400 font-medium">Intensité de tension globale</span>
+                        <span className="text-slate-600 dark:text-slate-400 font-medium">
+                          {selectedDateInfo.demandSource === 'lighthouse'
+                            ? 'Demande marché (Lighthouse)'
+                            : 'Intensité de tension globale'}
+                        </span>
                         <span className="font-extrabold text-slate-900 dark:text-slate-100 tabular-nums">
                           {selectedDateInfo.intensity}%
                         </span>
@@ -2048,6 +2085,17 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                           {selectedDateInfo.minStayAdvice}
                         </span>
                       </div>
+                      {selectedDateInfo.hasRealCompsetData && (
+                        <div className="pt-2 mt-1 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs tabular-nums">
+                          <span className="text-slate-500 dark:text-slate-400">Médiane CompSet (réel) :</span>
+                          <span className="font-bold text-violet-700 dark:text-violet-300">
+                            {selectedDateInfo.compsetMedianEur !== null && selectedDateInfo.compsetMedianEur !== undefined
+                              ? `${selectedDateInfo.compsetMedianEur} €`
+                              : 'N/D'}{' '}
+                            ({selectedDateInfo.compsetSoldOutCount ?? 0} complet · {selectedDateInfo.compsetHikesCount1d ?? 0}↑ J-1)
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -2114,6 +2162,83 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                   )}
                 </div>
               </div>
+
+              {(() => {
+                const centralDay = getCentralizedCompetitiveSummaryForDate(currentHotel.id, selectedDateInfo.dateStr);
+                if (!centralDay || !centralDay.hasRealData || centralDay.competitors.length === 0) return null;
+
+                const formatModalEvo = (m: RateEvolutionMetric) => {
+                  if (m.direction === 'indisponible') {
+                    return {
+                      text: m.previousWasUnavailable ? `[${m.previousStatusLabel || 'Épuisé'}]` : 'Indisp.',
+                      cls: 'text-rose-700 dark:text-rose-300',
+                    };
+                  }
+                  if (m.direction === 'donnee_manquante' || m.deltaEur === null) {
+                    return {
+                      text: m.previousRateEur !== null ? `[${m.previousRateEur}€]` : 'N/D',
+                      cls: 'text-slate-400',
+                    };
+                  }
+                  const sign = m.deltaEur > 0 ? '+' : '';
+                  const pct = m.deltaPct !== null ? ` (${m.deltaPct > 0 ? '+' : ''}${m.deltaPct}%)` : '';
+                  return {
+                    text: m.deltaEur === 0 ? `0€ (${m.currentRateEur ?? ''}€)` : `${sign}${m.deltaEur}€${pct}`,
+                    cls:
+                      m.direction === 'hausse'
+                        ? 'text-emerald-700 dark:text-emerald-300 font-bold'
+                        : m.direction === 'baisse'
+                        ? 'text-rose-700 dark:text-rose-300 font-bold'
+                        : 'text-slate-500 dark:text-slate-400',
+                  };
+                };
+
+                return (
+                  <div className="bg-slate-50/70 dark:bg-slate-800/40 rounded-2xl p-4 border border-slate-200/80 dark:border-slate-800 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                        Veille Tarifaire & Évolutions Concurrentielles (J-1 / J-3 / J-7)
+                      </div>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        Source : {centralDay.sourceFileName || 'Import Lighthouse'} · Médiane {centralDay.medianEur !== null ? `${centralDay.medianEur}€` : 'N/D'}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-slate-700 text-[10px] uppercase text-slate-500 dark:text-slate-400">
+                            <th className="py-1.5 pr-3">Hôtel concurrent</th>
+                            <th className="py-1.5 px-2 text-right">Tarif actuel</th>
+                            <th className="py-1.5 px-2 text-right">Vs Hier (J-1)</th>
+                            <th className="py-1.5 px-2 text-right">Vs 3 jours (J-3)</th>
+                            <th className="py-1.5 pl-2 text-right">Vs 7 jours (J-7)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/60 dark:divide-slate-800 tabular-nums">
+                          {centralDay.competitors.map((comp, idx) => {
+                            const e1 = formatModalEvo(comp.evolutions['1d']);
+                            const e3 = formatModalEvo(comp.evolutions['3d']);
+                            const e7 = formatModalEvo(comp.evolutions['7d']);
+                            return (
+                              <tr key={`${comp.competitorName}-${idx}`}>
+                                <td className="py-1.5 pr-3 font-medium text-slate-800 dark:text-slate-200">
+                                  {comp.competitorName}
+                                </td>
+                                <td className="py-1.5 px-2 text-right font-bold text-slate-900 dark:text-slate-100">
+                                  {comp.status === 'disponible' && comp.rateEur !== null ? `${comp.rateEur} €` : comp.statusLabel}
+                                </td>
+                                <td className={`py-1.5 px-2 text-right ${e1.cls}`}>{e1.text}</td>
+                                <td className={`py-1.5 px-2 text-right ${e3.cls}`}>{e3.text}</td>
+                                <td className={`py-1.5 pl-2 text-right ${e7.cls}`}>{e7.text}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Modal Sticky Footer */}

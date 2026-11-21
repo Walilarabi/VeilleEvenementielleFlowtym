@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Compass,
   MapPin,
@@ -45,18 +45,28 @@ import {
   SUPABASE_POSTGIS_SCHEMA_SQL,
   getTerritoryForHotel,
   isLocationInTerritory,
-  OFFICIAL_TERRITORIES_DIRECTORY,
 } from '../../data/geoData';
 import { GoogleEventMap } from './GoogleEventMap';
 import { VenueDetailDrawer } from './VenueDetailDrawer';
 import { getRMScoreColorClasses } from '../../utils/helpers';
 import { getEffectiveEndDate, getTodayIsoDate } from '../../utils/eventFilterUtils';
+import { getCompsetForDate } from '../../services/compsetBenchmarkService';
+import {
+  geocodeHotelAddress,
+  reverseGeocodeCoordinates,
+  validateCoordinates,
+} from '../../services/googleGeocodingService';
+import {
+  fetchHotelGeoSettingsFromSupabase,
+  upsertGeoSettingsToSupabase,
+} from '../../services/supabaseDataService';
 
 interface GeoIntelligenceViewProps {
   hotels: Hotel[];
   selectedHotelId: string;
   events?: EventItem[];
   onSelectHotel: (hotelId: string) => void;
+  onUpdateHotel?: (hotel: Hotel) => void;
   onSelectEvent?: (event: EventItem) => void;
   onShowToast: (message: string) => void;
 }
@@ -81,6 +91,7 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
   selectedHotelId,
   events = [],
   onSelectHotel,
+  onUpdateHotel,
   onSelectEvent,
   onShowToast,
 }) => {
@@ -110,13 +121,49 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
     ...DEFAULT_HOTEL_GEO_SETTINGS,
   };
 
-  // State for manual GPS coordinates editing
+  // State for manual address & GPS coordinates editing (strictly synced to active hotel)
   const [isEditingGPS, setIsEditingGPS] = useState(false);
-  const [tempLat, setTempLat] = useState(currentHotel.lat.toString());
-  const [tempLng, setTempLng] = useState(currentHotel.lng.toString());
+  const [tempAddress, setTempAddress] = useState(currentHotel.address || '');
+  const [tempLat, setTempLat] = useState(currentHotel.lat.toFixed(6));
+  const [tempLng, setTempLng] = useState(currentHotel.lng.toFixed(6));
+  const [isGeocoding, setIsGeocoding] = useState(false);
+  const [geocodeStatus, setGeocodeStatus] = useState<string | null>(null);
+
+  useEffect(() => {
+    setTempAddress(currentHotel.address || '');
+    setTempLat(currentHotel.lat.toFixed(6));
+    setTempLng(currentHotel.lng.toFixed(6));
+    setGeocodeStatus(null);
+  }, [currentHotel.id, currentHotel.address, currentHotel.lat, currentHotel.lng]);
+
+  // Hydrate persisted hotel_geo_settings from Supabase when switching hotel
+  useEffect(() => {
+    let active = true;
+    fetchHotelGeoSettingsFromSupabase(currentHotel.id).then((remote) => {
+      if (!active || !remote) return;
+      setHotelSettingsMap((prev) => ({
+        ...prev,
+        [currentHotel.id]: {
+          ...(prev[currentHotel.id] || { hotelId: currentHotel.id, ...DEFAULT_HOTEL_GEO_SETTINGS }),
+          mainRadiusKm: remote.mainRadiusKm ?? currentSettings.mainRadiusKm,
+          extendedRadiusKm: remote.extendedRadiusKm ?? currentSettings.extendedRadiusKm,
+          territoryScope: remote.territoryScope ?? currentSettings.territoryScope,
+          territoryName: remote.territoryName ?? currentSettings.territoryName,
+          enabledCategoryCodes:
+            remote.enabledCategoryCodes && remote.enabledCategoryCodes.length > 0
+              ? remote.enabledCategoryCodes
+              : currentSettings.enabledCategoryCodes,
+          lastSearchAt: remote.lastSearchAt ?? currentSettings.lastSearchAt,
+        },
+      }));
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentHotel.id]);
 
   // Category state (7 Official Categories)
-  const [categories, setCategories] = useState<OfficialCategorySpec[]>(OFFICIAL_7_CATEGORIES);
+  const [categories] = useState<OfficialCategorySpec[]>(OFFICIAL_7_CATEGORIES);
   const [expandedCategory, setExpandedCategory] = useState<string | null>(null);
 
   // Time Filtering (PRD Section 5) - dynamique sur le mois et l'année courants
@@ -127,12 +174,15 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
   const [selectedMonthIndex, setSelectedMonthIndex] = useState<number>(() => new Date().getMonth());
   const [includePastEvents, setIncludePastEvents] = useState<boolean>(false);
 
-  // Impact and visual filters (PRD Section 6 & 9)
+  // Impact, CompSet and visual filters
   const [impactFilter, setImpactFilter] = useState<'all' | 'high' | 'medium' | 'low'>('all');
-  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [categoryFilter] = useState<string>('all');
   const [showImpactCircles, setShowImpactCircles] = useState<boolean>(true);
+  const [showCompetitors, setShowCompetitors] = useState<boolean>(true);
   const [hideVenuesWithoutEvents, setHideVenuesWithoutEvents] = useState<boolean>(false);
   const [sideListSearch, setSideListSearch] = useState<string>('');
+  const [sidePanelTab, setSidePanelTab] = useState<'events' | 'compset'>('events');
+  const [hoveredCompetitorId, setHoveredCompetitorId] = useState<string | null>(null);
 
   // Selected Venue Drawer
   const [inspectedVenue, setInspectedVenue] = useState<VenueGeoDetail | null>(null);
@@ -261,16 +311,68 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
     ).length;
   }, [filteredEventsForMonth]);
 
-  // Update setting for the current hotel (isolated per hotel)
+  // Update setting for the current hotel (isolated per hotel + persisted to Supabase)
   const updateCurrentSetting = <K extends keyof HotelGeoSettings>(key: K, value: HotelGeoSettings[K]) => {
+    const nextSettings: HotelGeoSettings = {
+      ...currentSettings,
+      [key]: value,
+    };
     setHotelSettingsMap((prev) => ({
       ...prev,
-      [currentHotel.id]: {
-        ...currentSettings,
-        [key]: value,
-      },
+      [currentHotel.id]: nextSettings,
     }));
+    void upsertGeoSettingsToSupabase(currentHotel.id, {
+      radiusPrimaryKm: nextSettings.mainRadiusKm,
+      radiusExtendedKm: nextSettings.extendedRadiusKm,
+      minRMScoreThreshold: 0,
+      enabledCategories: nextSettings.enabledCategoryCodes,
+      territoryScope: nextSettings.territoryScope,
+      territoryName: currentTerritory.territoryName,
+      lastSearchAt: nextSettings.lastSearchAt,
+    });
   };
+
+  const [rmsVersion, setRmsVersion] = useState(0);
+
+  useEffect(() => {
+    const onRmsUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ hotelId?: string }>).detail;
+      if (!detail?.hotelId || detail.hotelId === currentHotel.id) {
+        setRmsVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('flowtym:rms-data-updated', onRmsUpdate);
+    return () => window.removeEventListener('flowtym:rms-data-updated', onRmsUpdate);
+  }, [currentHotel.id]);
+
+  // CompSet Snapshot for map competitor pins + right sidebar
+  const compsetSnapshot = useMemo(() => {
+    const maxScore = filteredEventsForMonth.reduce(
+      (max, ev) => Math.max(max, ev.scoreBreakdown?.finalRMScore || 0),
+      0
+    );
+    const totalPax = filteredEventsForMonth.reduce(
+      (sum, ev) => sum + (ev.expectedAttendance || 0),
+      0
+    );
+    return getCompsetForDate(
+      currentHotel.id,
+      todayStr,
+      currentHotel.baseADR,
+      filteredEventsForMonth.length,
+      maxScore,
+      totalPax,
+      currentHotel
+    );
+  }, [currentHotel, todayStr, filteredEventsForMonth, rmsVersion]);
+
+  const sideListCompetitors = useMemo(() => {
+    if (!sideListSearch.trim()) return compsetSnapshot.competitors;
+    const q = sideListSearch.toLowerCase();
+    return compsetSnapshot.competitors.filter(
+      (c) => c.name.toLowerCase().includes(q) || c.address.toLowerCase().includes(q)
+    );
+  }, [compsetSnapshot.competitors, sideListSearch]);
 
   // Toggle category
   const toggleCategory = (code: string) => {
@@ -367,20 +469,24 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
               <Compass className="w-6 h-6" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold uppercase tracking-wider text-violet-600 dark:text-violet-400 bg-violet-50 dark:bg-violet-950/40 px-2.5 py-0.5 rounded-full border border-violet-200 dark:border-violet-800/70 flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                  Google Maps Platform • Active
+              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                <span className="font-bold uppercase tracking-wider text-violet-700 dark:text-violet-300">
+                  Google Maps Platform
                 </span>
-                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                  Carte Événementielle Interactive
+                <span aria-hidden="true">·</span>
+                <span className="font-semibold text-slate-600 dark:text-slate-300">
+                  Carte Événements & CompSet
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono text-[11px] tabular-nums">
+                  {currentHotel.lat.toFixed(5)}, {currentHotel.lng.toFixed(5)}
                 </span>
               </div>
               <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 mt-1">
-                Veille Géographique & Visualisation d’Impact RM
+                Veille Géographique & Concurrence Locale
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Google Maps dynamique, cercles d’influence (15 km, 8 km, 3 km), filtrage mensuel et calculs d’accessibilité personnalisés.
+                {currentHotel.address} · Cercles d’influence (15 km, 8 km, 3 km) et benchmark CompSet géolocalisé.
               </p>
             </div>
           </div>
@@ -405,51 +511,56 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
               </div>
             </div>
 
-            {/* GPS Auto-Detect Button */}
+            {/* GPS Auto-Detect & Address Geocode Button */}
             <button
-              onClick={() => {
-                if (!navigator.geolocation) {
-                  onShowToast("La géolocalisation n'est pas supportée sur ce navigateur");
-                  return;
+              type="button"
+              onClick={async () => {
+                onShowToast(`Géocodage Google Maps de "${currentHotel.address}"...`);
+                try {
+                  const res = await geocodeHotelAddress(
+                    currentHotel.address,
+                    currentHotel.city,
+                    currentHotel.country
+                  );
+                  setTempAddress(res.formattedAddress);
+                  setTempLat(res.lat.toFixed(6));
+                  setTempLng(res.lng.toFixed(6));
+                  onUpdateHotel?.({
+                    ...currentHotel,
+                    address: res.formattedAddress,
+                    lat: res.lat,
+                    lng: res.lng,
+                  });
+                  onShowToast(
+                    `Géolocalisation recalée : ${res.lat.toFixed(5)}, ${res.lng.toFixed(5)}`
+                  );
+                } catch (err: any) {
+                  onShowToast(err?.message || 'Impossible de géocoder l’adresse actuelle.');
                 }
-                onShowToast('Détection de la position GPS en cours...');
-                navigator.geolocation.getCurrentPosition(
-                  (pos) => {
-                    const lat = pos.coords.latitude;
-                    const lng = pos.coords.longitude;
-                    setTempLat(lat.toFixed(6));
-                    setTempLng(lng.toFixed(6));
-                    currentHotel.lat = lat;
-                    currentHotel.lng = lng;
-                    onShowToast(`Position GPS détectée et appliquée : ${lat.toFixed(4)}, ${lng.toFixed(4)}`);
-                  },
-                  (err) => {
-                    onShowToast(`Géolocalisation automatique : ${err.message}. Vous pouvez saisir les coordonnées.`);
-                  },
-                  { timeout: 7000 }
-                );
               }}
-              title="Détecter automatiquement la position GPS de l'hôtel"
-              className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-xl font-bold text-xs transition-all cursor-pointer border border-slate-200 dark:border-slate-800"
+              title="Recaler automatiquement la latitude et la longitude à partir de l’adresse"
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-xl font-bold text-xs transition-all cursor-pointer border border-slate-200 dark:border-slate-800 whitespace-nowrap shrink-0"
             >
               <Compass className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
-              <span className="hidden sm:inline">Détecter GPS</span>
+              <span className="hidden sm:inline">Géocoder adresse</span>
             </button>
 
             {/* Manual Coordinates & Custom Radius Button */}
             <button
+              type="button"
               onClick={() => setIsEditingGPS(true)}
-              title="Saisir manuellement les coordonnées ou modifier la zone d'influence"
-              className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-xl font-bold text-xs transition-all cursor-pointer border border-slate-200 dark:border-slate-800"
+              title="Modifier l’adresse, longitude/latitude ou la zone d’influence"
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-xl font-bold text-xs transition-all cursor-pointer border border-slate-200 dark:border-slate-800 whitespace-nowrap shrink-0"
             >
               <Sliders className="w-3.5 h-3.5 text-slate-600 dark:text-slate-400" />
-              <span>Périmètre & GPS</span>
+              <span>Adresse & GPS</span>
             </button>
 
             <button
+              type="button"
               onClick={handleLaunchDiscoveryScan}
               disabled={isScanning}
-              className="inline-flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-xl font-bold text-xs shadow-xs transition-all cursor-pointer disabled:opacity-60"
+              className="inline-flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-xl font-bold text-xs shadow-xs transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <RotateCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin' : ''}`} />
               <span>{isScanning ? 'Découverte...' : 'Lancer un scan'}</span>
@@ -689,8 +800,18 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
                 </button>
               </div>
 
-              {/* Toggles: Circles & Inactive Venues */}
-              <div className="flex items-center gap-3">
+              {/* Toggles: Circles, CompSet & Inactive Venues */}
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showCompetitors}
+                    onChange={(e) => setShowCompetitors(e.target.checked)}
+                    className="rounded text-violet-600 dark:text-violet-400 focus:ring-violet-500 cursor-pointer"
+                  />
+                  <span>Concurrents CompSet ({compsetSnapshot.competitors.length})</span>
+                </label>
+
                 <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
                   <input
                     type="checkbox"
@@ -714,7 +835,7 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
             </div>
           </div>
 
-          {/* Main Visual Layout (PRD Section 10): 75-80% Google Maps + 20-25% Side List */}
+          {/* Main Visual Layout (PRD Section 10): 75% Google Maps + 25% Side List */}
           <div className="grid grid-cols-1 lg:grid-cols-4 gap-4 items-start">
             {/* Map Area (3 cols = 75%) */}
             <div className="lg:col-span-3 space-y-2">
@@ -723,6 +844,10 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
                 otherHotels={otherHotels}
                 venues={calculatedVenues}
                 events={filteredEventsForMonth}
+                competitors={compsetSnapshot.competitors}
+                myCurrentRate={compsetSnapshot.myRate}
+                showCompetitors={showCompetitors}
+                hoveredCompetitorId={hoveredCompetitorId}
                 territory={currentTerritory}
                 territoryScope={currentSettings.territoryScope || 'metropole_standard'}
                 selectedMonthIndex={selectedMonthIndex}
@@ -737,39 +862,104 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
                   setInspectedVenue(venue);
                   setInspectedVenueEvents(vEvents);
                 }}
+                onRelocateHotel={async (newLat, newLng) => {
+                  const rev = await reverseGeocodeCoordinates(newLat, newLng);
+                  const nextAddress = rev?.formattedAddress || currentHotel.address;
+                  onUpdateHotel?.({
+                    ...currentHotel,
+                    lat: newLat,
+                    lng: newLng,
+                    address: nextAddress,
+                  });
+                  onShowToast(
+                    `Position de ${currentHotel.name} mise à jour (${newLat.toFixed(5)}, ${newLng.toFixed(5)})`
+                  );
+                }}
                 hoveredEventId={hoveredEventId}
               />
-              <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 px-1">
                 <span className="flex items-center gap-1.5">
-                  <Info className="w-3.5 h-3.5 text-slate-400" />
+                  <Info className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                   <span>
-                    Survolez un marqueur pour afficher l’infobulle détaillée, ou cliquez pour inspecter le calendrier complet.
+                    Cliquez sur un marqueur pour inspecter le détail, ou glissez le marqueur de votre hôtel pour affiner sa longitude/latitude.
                   </span>
                 </span>
-                <span className="font-semibold text-violet-700 dark:text-violet-300">
-                  {currentHotel.name} • {currentHotel.city}
+                <span className="font-semibold text-violet-700 dark:text-violet-300 font-mono tabular-nums">
+                  {currentHotel.name} · {currentHotel.lat.toFixed(5)}, {currentHotel.lng.toFixed(5)}
                 </span>
               </div>
             </div>
 
-            {/* Side Events Panel (1 col = 25%) */}
+            {/* Side Panel (1 col = 25%): Événements / Concurrents CompSet */}
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-2xs p-4 flex flex-col h-[620px] overflow-hidden">
-              <div className="space-y-2 border-b border-slate-100 dark:border-slate-800/80 pb-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 dark:text-slate-100">
-                    Événements du Mois ({sideListEvents.length})
-                  </h3>
-                  <span className="text-[11px] font-semibold text-violet-700 dark:text-violet-300 bg-violet-50 dark:bg-violet-950/40 px-2 py-0.5 rounded-md">
-                    {selectedMonthIndex === -1 ? 'Année ' + selectedYear : `${MONTH_NAMES[selectedMonthIndex]} ${selectedYear}`}
-                  </span>
+              <div className="space-y-2.5 border-b border-slate-100 dark:border-slate-800/80 pb-3">
+                {/* Segmented Switch: Événements vs Concurrents CompSet */}
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() => setSidePanelTab('events')}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                      sidePanelTab === 'events'
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    Événements ({sideListEvents.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSidePanelTab('compset')}
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                      sidePanelTab === 'compset'
+                        ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    CompSet ({sideListCompetitors.length})
+                  </button>
                 </div>
+
+                {/* CompSet Summary Strip when CompSet tab active */}
+                {sidePanelTab === 'compset' && (
+                  <div className="grid grid-cols-3 gap-1.5 text-center bg-slate-50 dark:bg-slate-800/60 p-2 rounded-xl border border-slate-200 dark:border-slate-800 tabular-nums">
+                    <div>
+                      <div className="text-[10px] text-slate-500">Mon BAR</div>
+                      <div className="text-xs font-extrabold text-violet-700 dark:text-violet-300">
+                        {compsetSnapshot.myRate}€
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Médiane</div>
+                      <div className="text-xs font-extrabold text-slate-900 dark:text-slate-100">
+                        {compsetSnapshot.compsetMedian}€
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500">Écart</div>
+                      <div
+                        className={`text-xs font-extrabold ${
+                          compsetSnapshot.rateSpreadVsCompset >= 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {compsetSnapshot.rateSpreadVsCompset >= 0 ? '+' : ''}
+                        {compsetSnapshot.rateSpreadVsCompset}€
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* Side Search */}
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
                     type="text"
-                    placeholder="Filtrer un salon ou une salle..."
+                    placeholder={
+                      sidePanelTab === 'events'
+                        ? 'Filtrer un salon ou une salle...'
+                        : 'Filtrer un concurrent ou adresse...'
+                    }
                     value={sideListSearch}
                     onChange={(e) => setSideListSearch(e.target.value)}
                     className="w-full bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 rounded-lg pl-8 pr-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200 placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-violet-500"
@@ -777,69 +967,123 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
                 </div>
               </div>
 
-              {/* Scrollable Event List */}
-              <div className="flex-1 overflow-y-auto space-y-2.5 pt-3 pr-1">
-                {sideListEvents.length === 0 ? (
-                  <div className="text-center py-12 px-3 space-y-2 text-slate-400">
-                    <Calendar className="w-8 h-8 mx-auto text-slate-300" />
-                    <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">Aucun événement ne correspond aux filtres</p>
-                    <p className="text-[11px] text-slate-400">
-                      Essayez de sélectionner un autre mois ou d’élargir les critères d’impact.
-                    </p>
-                  </div>
-                ) : (
-                  sideListEvents.map((ev) => {
-                    const score = ev.scoreBreakdown.finalRMScore;
-                    const scoreStyles = getRMScoreColorClasses(score);
-                    const matchingVenue = calculatedVenues.find((v) => v.id === ev.venueId);
+              {/* Scrollable List Body */}
+              {sidePanelTab === 'events' ? (
+                <div className="flex-1 overflow-y-auto space-y-2.5 pt-3 pr-1">
+                  {sideListEvents.length === 0 ? (
+                    <div className="text-center py-12 px-3 space-y-2 text-slate-400">
+                      <Calendar className="w-8 h-8 mx-auto text-slate-300" />
+                      <p className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                        Aucun événement ne correspond aux filtres
+                      </p>
+                      <p className="text-[11px] text-slate-400">
+                        Essayez de sélectionner un autre mois ou d’élargir les critères d’impact.
+                      </p>
+                    </div>
+                  ) : (
+                    sideListEvents.map((ev) => {
+                      const score = ev.scoreBreakdown.finalRMScore;
+                      const scoreStyles = getRMScoreColorClasses(score);
+                      const matchingVenue = calculatedVenues.find((v) => v.id === ev.venueId);
 
+                      return (
+                        <div
+                          key={ev.id}
+                          onMouseEnter={() => setHoveredEventId(ev.id)}
+                          onMouseLeave={() => setHoveredEventId(null)}
+                          onClick={() => {
+                            if (matchingVenue) {
+                              setInspectedVenue(matchingVenue);
+                              setInspectedVenueEvents(
+                                events.filter((x) => x.venueId === matchingVenue.id)
+                              );
+                            }
+                            if (onSelectEvent) onSelectEvent(ev);
+                          }}
+                          className="p-3 bg-slate-50/70 dark:bg-slate-800/50 hover:bg-violet-50/50 rounded-xl border border-slate-200/80 dark:border-slate-800/80 hover:border-violet-300 dark:hover:border-violet-600/70 transition-all cursor-pointer group space-y-2"
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <div>
+                              <div className="text-xs font-bold text-slate-900 dark:text-slate-100 group-hover:text-violet-700 transition-colors line-clamp-1">
+                                {ev.title}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium line-clamp-1">
+                                {ev.venueName} ({ev.city})
+                              </div>
+                            </div>
+                            <span
+                              className={`inline-flex items-center justify-center px-2 py-0.5 rounded-md font-bold text-[10.5px] border shrink-0 tabular-nums ${scoreStyles.badge}`}
+                            >
+                              {score}/100
+                            </span>
+                          </div>
+
+                          <div className="flex items-center justify-between text-[10.5px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-200/60 dark:border-slate-800/70">
+                            <span className="tabular-nums">
+                              {ev.startDate.slice(5)} → {ev.endDate.slice(5)}
+                            </span>
+                            {matchingVenue && (
+                              <span className="font-semibold text-violet-700 dark:text-violet-300 tabular-nums">
+                                {matchingVenue.distanceKm} km (~{matchingVenue.driveTimeMins}m)
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              ) : (
+                <div className="flex-1 overflow-y-auto space-y-2.5 pt-3 pr-1">
+                  {sideListCompetitors.map((comp) => {
+                    const diff = comp.currentRate - compsetSnapshot.myRate;
                     return (
                       <div
-                        key={ev.id}
-                        onMouseEnter={() => setHoveredEventId(ev.id)}
-                        onMouseLeave={() => setHoveredEventId(null)}
-                        onClick={() => {
-                          if (matchingVenue) {
-                            setInspectedVenue(matchingVenue);
-                            setInspectedVenueEvents(
-                              events.filter((x) => x.venueId === matchingVenue.id)
-                            );
-                          }
-                          if (onSelectEvent) onSelectEvent(ev);
-                        }}
-                        className="p-3 bg-slate-50/70 dark:bg-slate-800/50 hover:bg-violet-50/50 rounded-xl border border-slate-200/80 dark:border-slate-800/80 hover:border-violet-300 dark:hover:border-violet-600/70 transition-all cursor-pointer group space-y-2"
+                        key={comp.id}
+                        onMouseEnter={() => setHoveredCompetitorId(comp.id)}
+                        onMouseLeave={() => setHoveredCompetitorId(null)}
+                        className="p-3 bg-slate-50/70 dark:bg-slate-800/50 hover:bg-violet-50/50 rounded-xl border border-slate-200/80 dark:border-slate-800/80 hover:border-violet-300 transition-all space-y-1.5"
                       >
-                        <div className="flex items-start justify-between gap-1.5">
-                          <div>
-                            <div className="text-xs font-bold text-slate-900 dark:text-slate-100 group-hover:text-violet-700 transition-colors line-clamp-1">
-                              {ev.title}
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900 dark:text-slate-100 line-clamp-1">
+                              {comp.name}
                             </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 font-medium line-clamp-1">
-                              {ev.venueName} ({ev.city})
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-1">
+                              {comp.address}
                             </div>
                           </div>
                           <span
-                            className={`inline-flex items-center justify-center px-2 py-0.5 rounded-md font-bold text-[10.5px] border shrink-0 ${scoreStyles.badge}`}
+                            className={`px-2 py-0.5 rounded-md font-mono font-bold text-[11px] shrink-0 tabular-nums ${
+                              comp.isSoldOut
+                                ? 'bg-slate-800 text-white'
+                                : diff < 0
+                                ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                                : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                            }`}
                           >
-                            Score {score}
+                            {comp.isSoldOut ? 'Complet' : `${comp.currentRate}€`}
                           </span>
                         </div>
-
-                        <div className="flex items-center justify-between text-[10.5px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-200/60 dark:border-slate-800/70">
-                          <span className="tabular-nums">
-                            {ev.startDate.slice(5)} → {ev.endDate.slice(5)}
+                        <div className="flex items-center justify-between text-[10.5px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-200/60 dark:border-slate-800/70 tabular-nums">
+                          <span>
+                            {comp.stars}★ · {(comp.distanceMeters / 1000).toFixed(2)} km
                           </span>
-                          {matchingVenue && (
-                            <span className="font-semibold text-violet-700 dark:text-violet-300">
-                              {matchingVenue.distanceKm} km (~{matchingVenue.driveTimeMins}m)
-                            </span>
-                          )}
+                          <span
+                            className={`font-semibold ${
+                              diff >= 0
+                                ? 'text-emerald-700 dark:text-emerald-300'
+                                : 'text-rose-700 dark:text-rose-300'
+                            }`}
+                          >
+                            {diff >= 0 ? `+${diff}€` : `${diff}€`} vs vous
+                          </span>
                         </div>
                       </div>
                     );
-                  })
-                )}
-              </div>
+                  })}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1347,40 +1591,109 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
 
             <div className="space-y-4 text-xs">
               <div>
-                <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Adresse de l&apos;établissement
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-bold text-slate-700 dark:text-slate-300">
+                    Adresse exacte de l&apos;établissement
+                  </label>
+                  <button
+                    type="button"
+                    disabled={isGeocoding}
+                    onClick={async () => {
+                      setIsGeocoding(true);
+                      setGeocodeStatus(null);
+                      try {
+                        const res = await geocodeHotelAddress(
+                          tempAddress,
+                          currentHotel.city,
+                          currentHotel.country
+                        );
+                        setTempAddress(res.formattedAddress);
+                        setTempLat(res.lat.toFixed(6));
+                        setTempLng(res.lng.toFixed(6));
+                        setGeocodeStatus(
+                          `Adresse géocodée (${res.provider === 'google_maps_geocoder' ? 'Google Maps Geocoder' : 'OpenStreetMap'}) : ${res.lat.toFixed(6)}, ${res.lng.toFixed(6)}`
+                        );
+                      } catch (err: any) {
+                        setGeocodeStatus(err?.message || 'Erreur lors du géocodage.');
+                      } finally {
+                        setIsGeocoding(false);
+                      }
+                    }}
+                    className="text-[11px] font-bold text-violet-700 dark:text-violet-300 hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    {isGeocoding ? 'Géocodage...' : 'Calculer GPS depuis l’adresse →'}
+                  </button>
+                </div>
                 <input
                   type="text"
-                  defaultValue={currentHotel.address}
-                  onChange={(e) => {
-                    currentHotel.address = e.target.value;
-                  }}
-                  className="w-full px-3 py-2 border border-slate-200 dark:border-slate-800 rounded-xl"
-                  placeholder="Ex: 14 Rue de Castellane, 75008 Paris"
+                  value={tempAddress}
+                  onChange={(e) => setTempAddress(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800/60 text-slate-900 dark:text-slate-100 rounded-xl"
+                  placeholder="Ex: 9 Rue de Castellane, 75008 Paris"
                 />
               </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Latitude</label>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Latitude (WGS84)
+                  </label>
                   <input
                     type="text"
                     value={tempLat}
                     onChange={(e) => setTempLat(e.target.value)}
-                    className="w-full px-3 py-2 font-mono border border-slate-200 dark:border-slate-800 rounded-xl"
+                    className="w-full px-3 py-2 font-mono tabular-nums border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800/60 text-slate-900 dark:text-slate-100 rounded-xl"
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Longitude</label>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Longitude (WGS84)
+                  </label>
                   <input
                     type="text"
                     value={tempLng}
                     onChange={(e) => setTempLng(e.target.value)}
-                    className="w-full px-3 py-2 font-mono border border-slate-200 dark:border-slate-800 rounded-xl"
+                    className="w-full px-3 py-2 font-mono tabular-nums border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800/60 text-slate-900 dark:text-slate-100 rounded-xl"
                   />
                 </div>
               </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={isGeocoding}
+                  onClick={async () => {
+                    const lat = parseFloat(tempLat.replace(',', '.'));
+                    const lng = parseFloat(tempLng.replace(',', '.'));
+                    const v = validateCoordinates(lat, lng);
+                    if (!v.valid) {
+                      setGeocodeStatus(v.reason || 'Coordonnées invalides.');
+                      return;
+                    }
+                    setIsGeocoding(true);
+                    try {
+                      const rev = await reverseGeocodeCoordinates(lat, lng);
+                      if (rev) {
+                        setTempAddress(rev.formattedAddress);
+                        setGeocodeStatus(`Adresse détectée : ${rev.formattedAddress}`);
+                      } else {
+                        setGeocodeStatus('Aucune adresse trouvée pour ces coordonnées.');
+                      }
+                    } finally {
+                      setIsGeocoding(false);
+                    }
+                  }}
+                  className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-violet-700 underline cursor-pointer"
+                >
+                  Vérifier l&apos;adresse correspondant à Latitude / Longitude
+                </button>
+              </div>
+
+              {geocodeStatus && (
+                <div className="p-2.5 rounded-xl bg-violet-50 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800 text-[11px] text-violet-900 dark:text-violet-200">
+                  {geocodeStatus}
+                </div>
+              )}
 
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -1423,21 +1736,33 @@ export const GeoIntelligenceView: React.FC<GeoIntelligenceViewProps> = ({
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800/80">
               <button
+                type="button"
                 onClick={() => setIsEditingGPS(false)}
                 className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl cursor-pointer"
               >
                 Annuler
               </button>
               <button
+                type="button"
                 onClick={() => {
-                  const lat = parseFloat(tempLat);
-                  const lng = parseFloat(tempLng);
-                  if (!isNaN(lat) && !isNaN(lng)) {
-                    currentHotel.lat = lat;
-                    currentHotel.lng = lng;
+                  const lat = parseFloat(tempLat.replace(',', '.'));
+                  const lng = parseFloat(tempLng.replace(',', '.'));
+                  const v = validateCoordinates(lat, lng);
+                  if (!v.valid) {
+                    setGeocodeStatus(v.reason || 'Coordonnées invalides.');
+                    onShowToast(v.reason || 'Coordonnées GPS invalides.');
+                    return;
                   }
+                  onUpdateHotel?.({
+                    ...currentHotel,
+                    address: tempAddress.trim() || currentHotel.address,
+                    lat: Number(lat.toFixed(6)),
+                    lng: Number(lng.toFixed(6)),
+                  });
                   setIsEditingGPS(false);
-                  onShowToast(`Paramètres géographiques enregistrés pour ${currentHotel.name}`);
+                  onShowToast(
+                    `Géolocalisation enregistrée (${lat.toFixed(5)}, ${lng.toFixed(5)}) pour ${currentHotel.name}`
+                  );
                 }}
                 className="px-4 py-2 text-xs font-bold bg-violet-600 hover:bg-violet-700 text-white rounded-xl shadow-xs cursor-pointer"
               >
