@@ -6,10 +6,13 @@
  * hérité du temps moyen de Paris). Lue telle quelle, chaque date d'arrivée et de séjour recule
  * d'un jour. Constaté sur l'export réel D-EDGE (BookingExport) et sur l'export Lighthouse.
  *
- * Correctif : lire le classeur sans `cellDates`, puis convertir chaque cellule numérique au
- * format date à partir de son numéro de série exact (composantes année, mois, jour, heure),
- * en une date locale « heure murale ». La date civile est alors exacte quel que soit le
- * fuseau de la machine ; l'heure murale est celle affichée dans Excel.
+ * Correctif : lire le classeur sans `cellDates`, puis remplacer chaque cellule numérique au
+ * format date par une CHAÎNE ISO calculée à partir de son numéro de série exact :
+ *  - format sans heure : « AAAA-MM-JJ » (date civile, indépendante du fuseau) ;
+ *  - format avec heure : instant UTC « …Z » de l'heure murale lue dans le fuseau de la machine
+ *    (le navigateur de l'hôtel), comme le faisait la date JavaScript, sans la dérive.
+ * Pas d'objet Date dans la feuille : SheetJS 0.20 réinterprète les dates à la lecture
+ * (`sheet_to_json`), ce qui recréait le décalage d'un jour vu en CI.
  */
 import * as XLSX from "xlsx";
 
@@ -50,7 +53,13 @@ export function readWorkbookWithExactDates(bytes: Uint8Array | ArrayBuffer): XLS
       if (cell.t !== "n" || typeof cell.v !== "number" || !isDateFormat(typeof cell.z === "string" ? cell.z : undefined)) continue;
       const parts = excelSerialParts(cell.v, date1904);
       if (!parts) continue;
-      sheet[address] = { t: "d", v: new Date(parts.y, parts.m - 1, parts.d, 0, 0, parts.seconds), z: cell.z, w: cell.w };
+      const format = String(cell.z).replace(/"[^"]*"/g, "").replace(/\[[^\]]*\]/g, "");
+      const hasTime = /[hs]/i.test(format) || /:m/i.test(format);
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const text = hasTime
+        ? new Date(parts.y, parts.m - 1, parts.d, 0, 0, parts.seconds).toISOString()
+        : `${parts.y}-${pad(parts.m)}-${pad(parts.d)}`;
+      sheet[address] = { t: "s", v: text, w: text };
     }
   }
   return workbook;
