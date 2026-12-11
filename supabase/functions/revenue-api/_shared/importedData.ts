@@ -610,6 +610,8 @@ export interface DailyBookingMetrics {
   occupancyPct: NullableMetric;
   cancelledRoomNights: number;
   tentativeRoomNights: number;
+  /** Carnet supérieur à la capacité : donnée impossible, l'occupation reste inconnue (null) et le jour est signalé. */
+  exceedsCapacity: boolean;
 }
 
 export interface ReservationPerformance {
@@ -628,6 +630,8 @@ export interface ReservationPerformance {
     cancellationRatePct: NullableMetric;
     leadTimeDays: NullableMetric;
     leadTimeMissingReason: "booked_at_missing" | null;
+    /** Nuits dont le carnet dépasse la capacité déclarée (source partielle ou erronée) : l'occupation de la période est alors inconnue. */
+    nightsOverCapacity: number;
   } | null;
 }
 
@@ -705,6 +709,7 @@ export function summarizeReservationPerformance(
       occupancyPct: capacity === null ? null : calculateOccupancyPct(v.otb, capacity),
       cancelledRoomNights: v.cancelled,
       tentativeRoomNights: v.tentative,
+      exceedsCapacity: capacity !== null && v.otb > capacity,
     };
   });
   const totalOtb = dailyOut.reduce((s, d) => s + d.roomNightsOtb, 0);
@@ -717,11 +722,12 @@ export function summarizeReservationPerformance(
       roomNightsOtb: totalOtb,
       roomRevenueNet: totalRevenue === null ? null : Math.round(totalRevenue * 100) / 100,
       adr: totalRevenue === null ? null : calculateAdr(totalRevenue, totalOtb),
-      occupancyPct: capacity === null ? null : calculateOccupancyPct(totalOtb, capacity * dates.length),
+      occupancyPct: capacity === null || dailyOut.some((d) => d.exceedsCapacity) ? null : calculateOccupancyPct(totalOtb, capacity * dates.length),
       alosNights: calculateAlos(stayNights, stays),
       cancellationRatePct: calculateCancellationRatePct(cancelledNights, grossNights),
       leadTimeDays: leadMissing ? null : calculateWeightedLeadTimeDays(lead),
       leadTimeMissingReason: leadMissing ? "booked_at_missing" : null,
+      nightsOverCapacity: dailyOut.filter((d) => d.exceedsCapacity).length,
     },
   };
 }

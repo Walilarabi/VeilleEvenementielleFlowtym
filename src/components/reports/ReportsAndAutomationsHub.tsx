@@ -203,6 +203,11 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
                     <Kpi label="Taux d’annulation" value={fmtPct(bookingPeriod.cancellationRatePct)} />
                     <Kpi label="Délai moyen de réservation" value={bookingPeriod.leadTimeDays == null ? '—' : `${bookingPeriod.leadTimeDays.toLocaleString('fr-FR', { maximumFractionDigits: 1 })} j`} />
                     <Kpi label="Durée moyenne de séjour" value={bookingPeriod.alosNights == null ? '—' : `${bookingPeriod.alosNights.toLocaleString('fr-FR', { maximumFractionDigits: 1 })} nuit(s)`} />
+                    {(bookingPeriod.nightsOverCapacity ?? 0) > 0 && (
+                      <p role="alert" className="col-span-full rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
+                        {bookingPeriod.nightsOverCapacity} nuit(s) avec plus de chambres réservées que la capacité de l’hôtel : donnée impossible (source partielle, doublons ou réservations non honorées). L’occupation n’est pas calculée et le moteur maintient les tarifs de ces nuits.
+                      </p>
+                    )}
                   </div>
                 )}
               {bookings && bookings.budget.length > 0 && (

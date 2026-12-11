@@ -375,3 +375,19 @@ test("S25 isolation entre deux hôtels : la preuve SQL existe et est branchée s
   const ci = readFileSync(".github/workflows/revenue-backend-ci.yml", "utf8");
   assert.match(ci, /run_sql_tests\.sh/);
 });
+
+test("S20-bis carnet supérieur à la capacité (export D-EDGE réel, 207 chambres pour 45) : maintien, jamais de baisse", () => {
+  // Le carnet baisse (annulations) et la demande est faible : sans garde-fou, le moteur proposait -5 %
+  // en ignorant en silence l'occupation impossible.
+  const result = run({
+    reservationSnapshots: book(STD, [90, 80, 75, 70]),
+    competitorRates: comps([80, 80, 80]),
+    marketObservations: [{ stay_date: NIGHT, observed_at: "2026-03-10T05:00:00Z", source_status: "imported", demand_index: 10 }],
+  }, { weights: { occupancy: 40, pickup: 30, event: 0, compset: 15, market_demand: 15 } });
+  const std = cell(result);
+  assert.equal(std.decision.sufficient, false);
+  assert.equal(std.decision.deltaAmount, 0);
+  assert.equal(std.signals.occupancy.missingReason, "otb_exceeds_capacity");
+  assert.match(std.explanation, /dépasse la capacité/);
+  assert.equal((std.evidence as Record<string, unknown>).otbExceedsCapacity, true);
+});

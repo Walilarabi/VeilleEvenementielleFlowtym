@@ -398,3 +398,17 @@ test("synthetic property: engine decisions are identical from reservations or fr
   assert.equal(report.partialUnmatched, 0);
   assert.ok(report.partialMatched > 0);
 });
+
+test("nights with more rooms on the books than the hotel has are flagged, and occupancy stays unknown", () => {
+  // Cas réel (export D-EDGE du 11/12/2026, configuré comme source de référence) : 207 chambres une nuit pour 45.
+  const events = [res({ rooms_count: 30 }), res({ key: "2", rooms_count: 20 }), res({ key: "3", arrival_date: "2026-03-13", departure_date: "2026-03-14", rooms_count: 5 })];
+  const perf = summarizeReservationPerformance(events, { asOf: ASOF, startDate: "2026-03-12", endDate: "2026-03-13", configuredReference: null, hotelRoomCount: 25, hotelCurrency: "EUR" });
+  const [d12, d13] = perf.daily;
+  assert.equal(d12.roomNightsOtb, 50);
+  assert.equal(d12.exceedsCapacity, true);
+  assert.equal(d12.occupancyPct, null);
+  assert.equal(d13.exceedsCapacity, false);
+  assert.equal(d13.occupancyPct, 20);
+  assert.equal(perf.period!.nightsOverCapacity, 1);
+  assert.equal(perf.period!.occupancyPct, null);
+});

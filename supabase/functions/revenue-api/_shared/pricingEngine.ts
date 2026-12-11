@@ -1,5 +1,5 @@
 /**
- * FLOWTYM RMS — moteur de recommandation tarifaire (pricing_v3_3_room_type).
+ * FLOWTYM RMS — moteur de recommandation tarifaire (pricing_v3_4_room_type).
  *
  * Fonction pure : elle ne lit ni la base ni l'horloge. L'Edge Function charge
  * les données, appelle `generateRoomTypeRecommendations` avec un instant
@@ -28,7 +28,7 @@ import { buildEventSignals, parseEventSignalConfig, type EventImpactInput, type 
 import { calendarContextFor, type SchoolZone } from "./frenchCalendar.ts";
 
 /** v3.2 : signal événementiel recalé (jamais baissier), fenêtre d'impact, exclusions datées, contexte calendaire. */
-export const ENGINE_VERSION = "pricing_v3_3_room_type";
+export const ENGINE_VERSION = "pricing_v3_4_room_type";
 export const SIGNAL_KEYS: RoomTypeSignalKey[] = ["occupancy", "pickup", "event", "compset", "market_demand"];
 export type PickupWindowKey = "24h" | "3d" | "7d";
 const PICKUP_WINDOWS: PickupWindowKey[] = ["24h", "3d", "7d"];
@@ -604,7 +604,13 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
       const roomsOtb = latestOtb?.roomsOtb ?? null;
       const remainingFromOtb = roomCount !== null && roomsOtb !== null ? roomCount - roomsOtb : null;
 
-      const conflict = capacityMismatch || (roomCount !== null && roomsAvailablePms !== null && remainingFromOtb !== null &&
+      // Carnet supérieur à la capacité : donnée impossible (constaté sur l'export D-EDGE réel du
+      // 11/12/2026 : 207 chambres réservées une nuit pour un hôtel de 45). Avant ce garde-fou, le
+      // signal d'occupation disparaissait en silence et le moteur proposait une BAISSE sur ces nuits.
+      const hotelLevelForOtb = hotelSeries.get(stayDate) ?? null;
+      const otbOverCapacity = (roomCount !== null && roomsOtb !== null && roomsOtb > roomCount) ||
+        (input.hotelRoomCount !== null && input.hotelRoomCount > 0 && hotelLevelForOtb?.latest != null && hotelLevelForOtb.latest.roomsOtb > input.hotelRoomCount);
+      const conflict = capacityMismatch || otbOverCapacity || (roomCount !== null && roomsAvailablePms !== null && remainingFromOtb !== null &&
         (roomsAvailablePms < 0 || roomsAvailablePms > roomCount ||
           Math.abs(roomsAvailablePms - remainingFromOtb) > config.reconciliationToleranceRooms));
       const occFromOtb = roomCount !== null && roomCount > 0 && roomsOtb !== null && roomsOtb <= roomCount ? roomsOtb / roomCount * 100 : null;
@@ -632,7 +638,7 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
 
       // Signal occupation, rapporté au délai.
       if (occupancy === null) {
-        signals.occupancy.missingReason = conflict ? "inventory_reservation_conflict" : "no_fresh_occupancy";
+        signals.occupancy.missingReason = otbOverCapacity ? "otb_exceeds_capacity" : conflict ? "inventory_reservation_conflict" : "no_fresh_occupancy";
       } else if (leadDays === null || leadDays < 0) {
         signals.occupancy.missingReason = "stay_date_in_past";
       } else if (config.occupancy.paceCurve) {
@@ -818,6 +824,9 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
           " Validation humaine obligatoire.";
       } else if (capacityMismatch) {
         explanation = "MAINTENIR : la somme des capacités des typologies ne correspond pas à la capacité totale de l'hôtel ; aucune variation tarifaire autorisée.";
+      } else if (otbOverCapacity) {
+        explanation = "MAINTENIR : le carnet de réservations dépasse la capacité de l'hôtel ou de la typologie " +
+          "(source partielle traitée comme complète, doublons ou réservations non honorées ?) ; aucune variation tarifaire autorisée tant que la donnée n'est pas corrigée.";
       } else if (conflict) {
         explanation = "MAINTENIR : divergence entre l'inventaire PMS et les chambres OTB du PMS réservation ; aucune variation tarifaire autorisée.";
       } else {
@@ -849,6 +858,7 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         occupancyFromOtb: occFromOtb,
         occupancyFromPms: occFromPms,
         inventoryReservationConflict: conflict,
+        otbExceedsCapacity: otbOverCapacity,
         reconciliationToleranceRooms: config.reconciliationToleranceRooms,
         leadTimeDays: latestOtb?.leadTimeDays ?? null,
         bookedAdr: latestOtb?.bookedAdr ?? null,
