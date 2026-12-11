@@ -98,8 +98,8 @@ Les exports réels **ne doivent pas être commités** (dépôt public). Les test
 ## 9. Limites connues
 
 1. Dates-heures sans fuseau dans un fichier : lues comme UTC (documenté dans `valueParsers.ts`). Pour un export Topsys en heure de Paris, décalage d'une à deux heures sur `booked_at` ; sans effet sur les dates de séjour.
-2. **Le moteur et les KPI ne lisent pas encore les nouvelles tables** (réservations détaillées, tarifs concurrents saisis, demande, budget). Ils lisent les snapshots de réservation et d'inventaire, que la performance journalière alimente. Brancher le reste est un chantier du moteur et du référentiel KPI.
-3. Rapprochement PMS ↔ D-EDGE d'une même réservation : seule la référence canal le permet ; aucune déduplication inter-systèmes n'est faite à l'import.
+2. ~~Le moteur et les KPI ne lisent pas les nouvelles tables~~ : **branchés le 11/12/2026**, voir `IMPORTED_DATA_IN_ENGINE.md`. (La performance journalière, enregistrée au niveau hôtel, n'atteignait pas non plus le moteur ; elle l'atteint désormais par un repli étiqueté « hôtel entier ».)
+3. Rapprochement PMS ↔ D-EDGE d'une même réservation : seule la référence canal le permet ; aucune déduplication à l'import, elle est faite à la lecture (une seule source de référence additionnée, `IMPORTED_DATA_IN_ENGINE.md` §2).
 4. Typologie ou plan inconnu : le libellé est conservé, l'identifiant reste vide ; l'aperçu ne le signale pas encore explicitement.
 5. Les index uniques « niveau hôtel » ajoutés sur les snapshots existants échoueront à la migration si la base réelle contient déjà des doublons : vérifier avant d'appliquer (`select hotel_id, snapshot_date, stay_date, count(*) … having count(*) > 1`).
 6. Taille : 25 Mo par fichier, 100 000 lignes par feuille, 5 000 lignes par appel RPC.

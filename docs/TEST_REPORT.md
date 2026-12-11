@@ -125,3 +125,27 @@ Exécuté localement le 11/12/2026 sur données **synthétiques** uniquement (`d
 
 Non vérifié : formats d'export réels Topsys (réservations) et D-EDGE (jamais fournis), comportement sur le projet Supabase réel, interface en rôle lecteur (la RLS lecteur est testée en SQL, pas l'écran). Aucun test n'a été supprimé ni désactivé.
 
+
+## 6. Données importées branchées sur le moteur et les indicateurs (11/12/2026)
+
+Exécuté localement le 11/12/2026, données **synthétiques** uniquement (tests `src/domain/importedData.test.ts`, hôtel fictif 25 chambres). Aucune migration nouvelle.
+
+| Contrôle | Résultat |
+|---|---|
+| `npm test` | **110/110** réussis (92 avant + 18 nouveaux) |
+| `tsc --noEmit`, `npm run build` | OK |
+| `deno check supabase/functions/revenue-api/index.ts` (Deno 2.9.9) | OK |
+| Backtest synthétique (`npx tsx scripts/backtest.ts --synthetic`) | Identique à avant le lot : 252 cellules, 73 hausses (16 justes), 45 baisses (40 justes), 2 nuitées pleines sans hausse, 0 changement de sens |
+| Propriété d'équivalence (60 séjours, graine 42, 4 exports, ~20 % d'annulations) | Décisions du moteur identiques entre carnet reconstitué des réservations et carnet compté directement ; inchangées après duplication de la moitié des séjours côté D-EDGE (rapprochés, aucun non retrouvé) |
+
+Ce que couvrent les 18 tests : choix de la source de référence (PMS, D-EDGE seul, deux PMS, source configurée, source future invisible) ; carnet par export, zéro seulement dans la couverture, export postérieur ignoré ; annulation tardive ; typologie non reconnue ; CA réparti par nuit, inconnu si TTC ou autre devise ; dédoublonnage PMS/D-EDGE par référence canal, jamais par numéro interne ; source partielle seule = aucun indicateur ni budget ; taux d'annulation, durée de séjour, délai pondéré, délai inconnu si date de réservation absente ; budget (dernière version, jour, mois complet seulement) ; tarifs concurrents saisis (dimensions vides comptées, écarts et hors compset exclus) ; demande qualitative non convertie ; une origine de carnet par cellule ; moteur nourri par les réservations avec source dans la preuve ; repli hôtel entier et sa désactivation ; nuitée hors export inconnue et non 0 % ; fusion Lighthouse + saisie par concurrent.
+
+### Défauts corrigés dans ce lot
+
+1. **Les imports ne changeaient aucune recommandation** : nouvelles tables non lues, et performance journalière (niveau hôtel) ignorée par un moteur qui ne lisait que des lignes par typologie.
+2. **Routes GET `recommendations-v2`, `recommendations-v2-status`, `historical-import-v2-status` toujours en 404** (placées après la garde POST) : l'écran Pricing annonçait l'Edge Function « non déployée » et n'affichait jamais les recommandations enregistrées. Signalé par le fil d'audit produit (vérifié par lui sur PostgREST local) ; corrigé ici.
+3. **Génération en échec sur PostgREST** : jointure `event_occurrences` ambiguë (deux clés étrangères depuis la migration `20261113000400`). Signalé par le fil d'audit ; corrigé en nommant la relation. Le filtre de dates excluait aussi les événements chevauchant le début ou la fin de la période : corrigé.
+4. **`generated` comptait les cellules ignorées** (90 « générées » pour 0 enregistrée) : `generated` = enregistrées, `cells` = total.
+5. **ADR = 0 sans chambre vendue** dans l'import historique : désormais inconnu.
+
+Non vérifié ici : exécution des nouvelles lectures et de `performance-summary` contre PostgREST (pas de PostgREST dans cette session ; demandé au fil d'audit qui dispose d'un harnais), formats réels Topsys et D-EDGE, projet Supabase réel. Aucun test supprimé ni désactivé.

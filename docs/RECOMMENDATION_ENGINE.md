@@ -1,6 +1,6 @@
 # FLOWTYM RMS — Moteur de recommandation tarifaire
 
-Version : `pricing_v3_room_type` (11/12/2026). Remplace `pricing_v2_room_type`.
+Version : `pricing_v3_1_room_type` (11/12/2026). Remplace `pricing_v3_room_type` (ajout du repli « hôtel entier » et des données importées, voir `IMPORTED_DATA_IN_ENGINE.md`), lui-même successeur de `pricing_v2_room_type`.
 Code : `supabase/functions/revenue-api/_shared/pricingEngine.ts` (moteur pur) et `roomTypeRecommendationEngine.ts` (score et garde-fous), appelés par la route `POST /hotels/{id}/recommendations-v2-generate` de l'Edge Function `revenue-api`.
 Indicateurs utilisés : `docs/KPI_DICTIONARY.md`.
 
@@ -18,7 +18,7 @@ Il ne fait pas :
 ## 2. Pipeline
 
 1. **Configuration** (`parsePricingConfig`) : lecture de `hotel_parameters_profiles.demand_thresholds.pricing_v1` et des bornes (plancher, plafond, variation maximale). Configuration incomplète ou incohérente = génération refusée (422), jamais complétée par des valeurs inventées.
-2. **Chargement** (Edge Function) : tarifs BAR observés, inventaire PMS, photos du carnet, tarifs concurrents, demande marché, événements validés, décisions passées. Une lecture qui atteint la limite de 10 000 lignes est **refusée (413)** plutôt que tronquée en silence.
+2. **Chargement** (Edge Function) : tarifs BAR observés, inventaire PMS, photos du carnet, tarifs concurrents, demande marché, événements validés, décisions passées ; depuis le 11/12/2026 aussi les réservations détaillées (carnet reconstitué depuis la source PMS de référence), les tarifs concurrents et la demande marché saisis ou importés (`IMPORTED_DATA_IN_ENGINE.md`). L'origine de chaque apport est renvoyée dans `dataProvenance` et recopiée dans la preuve. Une lecture qui atteint la limite de 10 000 lignes est **refusée (413)** plutôt que tronquée en silence.
 3. **Moteur pur** (`generateRoomTypeRecommendations(input, config)`) : un instant `asOf` unique pour tout le lot ; aucune observation postérieure à `asOf` n'est lue ; seules les sources `live` et `imported` sont admises en production (`simulation` et `fixture` exclues).
 4. **Persistance** : RPC `persist_rm_recommendation_v2`, une ligne en attente par cellule et version.
 
@@ -38,7 +38,7 @@ Un signal absent, périmé ou incohérent vaut **inconnu** (`null`) avec une rai
 
 | Signal | Calcul | Raisons d'absence |
 |---|---|---|
-| **Occupation** | Avec courbe de montée en charge (`occupancy_pace_curve`) : 50 + 50 × (TO − TO attendu au délai) / `occupancy_pace_scale_points` (20 pts par défaut). Sans courbe : TO brut, **seulement à J-7 ou moins** (`raw_occupancy_max_lead_days`). TO = OTB / capacité de la typologie (sinon dérivé de l'inventaire PMS). | `inventory_reservation_conflict`, `no_fresh_occupancy`, `stay_date_in_past`, `lead_time_beyond_pace_curve`, `occupancy_not_lead_time_adjusted` |
+| **Occupation** | Repli « hôtel entier » sans carnet ni inventaire par typologie (`level: "hotel"`, désactivable par `occupancy_hotel_level_fallback: false`). Avec courbe de montée en charge (`occupancy_pace_curve`) : 50 + 50 × (TO − TO attendu au délai) / `occupancy_pace_scale_points` (20 pts par défaut). Sans courbe : TO brut, **seulement à J-7 ou moins** (`raw_occupancy_max_lead_days`). TO = OTB / capacité de la typologie (sinon dérivé de l'inventaire PMS). | `inventory_reservation_conflict`, `no_fresh_occupancy`, `stay_date_in_past`, `lead_time_beyond_pace_curve`, `occupancy_not_lead_time_adjusted` |
 | **Pickup** | Pickup net J-1/J-3/J-7 par **différence de photos horodatées** du carnet ; à défaut, lignes de pickup importées (fenêtres 24/72/168 h, niveau total). Exprimé en % de la capacité de la typologie, comparé au pickup que la courbe de montée en charge prévoit déjà sur la fenêtre ; score = 50 + 50 × (pickup % − attendu %) / échelle de la fenêtre ; moyenne pondérée des fenêtres. | `no_fresh_pickup` |
 | **Événements** | Score RM maximal des événements **validés** couvrant la nuitée (le nombre d'événements simultanés est conservé dans la preuve). | `no_validated_event` |
 | **Concurrence** | Médiane des derniers tarifs frais par concurrent (au moins `minimum_compset_hotels`), comparée au tarif de la **typologie de référence** (`compset_reference_room_type_code`, sinon le plus bas BAR de la date) : 50 + 50 × écart % / `compset_gap_scale_pct`. Le même signal s'applique à toutes les typologies. | `no_fresh_competitor_rates`, `not_enough_competitors`, `no_reference_room_type_rate` |
@@ -103,6 +103,8 @@ Clés existantes inchangées (`weights`, `thresholds`, `rate_adjustments_pct`, f
 | `pickup_scale_pct_of_capacity` | `{ "24h": 5, "3d": 10, "7d": 20 }` : pickup en % de la capacité de la typologie qui sature le signal ; prioritaire sur `pickup_scale_rooms` | absente |
 | `compset_reference_room_type_code` | typologie comparée aux tarifs concurrents | plus bas BAR de la date |
 | `max_rate_age_hours` | fraîcheur du tarif BAR observé | `max_inventory_age_hours` |
+| `occupancy_hotel_level_fallback` | utiliser le carnet de l'hôtel entier quand la typologie n'en a pas | `true` |
+| `reservation_reference_source_system` | source de réservations qui fait foi (ex. `topsys`) ; nécessaire si deux PMS sont importés | l'unique PMS présent |
 
 Rétrocompatibilité : `pickup_scale_rooms` (ancienne échelle en chambres, pensée pour l'hôtel entier) est ramenée à la part de capacité de chaque typologie.
 

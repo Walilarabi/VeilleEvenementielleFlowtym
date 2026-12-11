@@ -51,7 +51,7 @@ export interface HistoricalDailyRecord {
   guestsCount?: number; // AE : absent si non renseigné
 
   // D. Performance financière
-  adrNetEur: number; // AF : réel ou calculé depuis CA hébergement / chambres vendues
+  adrNetEur: number | null; // AF : réel ou calculé depuis CA hébergement / chambres vendues ; null sans chambre vendue (référentiel KPI)
   revparEur: number; // AG : calculé depuis CA hébergement / stock commercialisable
   accommodationRevenueEur: number; // AH : réel ou calculé depuis ADR net / chambres vendues
   avgSoldRoomPrice?: number; // AI : absent si non renseigné

@@ -91,6 +91,30 @@ export const generatePricingRecommendations = (supabase: SupabaseClient, hotelId
     { method: "POST", body: { startDate, endDate } },
   );
 
+/**
+ * Indicateurs de réservation et écart au budget, calculés côté serveur par le référentiel KPI
+ * sur la source de réservations de référence (PMS). `performance.partial === true` : aucune
+ * source complète, ne rien afficher comme performance de l'hôtel. Contrat : docs/IMPORTED_DATA_IN_ENGINE.md §5.
+ */
+export type PerformanceSummaryResponse = {
+  ok: true;
+  hotelId: string;
+  from: string;
+  to: string;
+  asOf: string;
+  importedTables: "available" | "table_absent_migration_not_applied";
+  sources: import("../../supabase/functions/revenue-api/_shared/importedData").ReservationSourceReport;
+  performance: import("../../supabase/functions/revenue-api/_shared/importedData").ReservationPerformance;
+  budget: import("../../supabase/functions/revenue-api/_shared/importedData").BudgetComparison[];
+};
+
+export const getPerformanceSummary = (supabase: SupabaseClient, hotelId: string, from: string, to: string, referenceSource?: string) =>
+  revenueApiRequest<PerformanceSummaryResponse>(
+    supabase,
+    `/hotels/${encodeURIComponent(hotelId)}/performance-summary?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}` +
+      (referenceSource ? `&referenceSource=${encodeURIComponent(referenceSource)}` : ""),
+  );
+
 export const saveHotelRevenueParameters = (supabase: SupabaseClient, hotelId: string, parameters: Record<string, unknown>) =>
   revenueApiRequest<{ ok: true; data: unknown }>(
     supabase, `/hotels/${encodeURIComponent(hotelId)}/parameters`, { method: "POST", body: parameters },

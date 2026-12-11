@@ -14,6 +14,7 @@
  */
 
 import * as XLSX from 'xlsx';
+import { calculateAdr, calculateRevpar } from '../domain/revenueMetrics';
 import {
   HistoricalDailyRecord,
   HistoricalDemandSnapshot,
@@ -342,10 +343,10 @@ export function parseAndValidateHistoricalExcel(
       if (adrNet !== null && (!Number.isFinite(adrNet) || adrNet < 0)) adrNet = null;
 
       if (caHeberg === null && adrNet !== null) caHeberg = roomsSold * adrNet;
-      if (adrNet === null && caHeberg !== null && roomsSold > 0) adrNet = caHeberg / roomsSold;
+      // Référentiel KPI : ADR = CA / chambres vendues, inconnu (null) sans chambre vendue — jamais 0.
+      if (adrNet === null && caHeberg !== null) adrNet = calculateAdr(caHeberg, roomsSold);
       if (caHeberg === null && roomsSold === 0) caHeberg = 0;
-      if (adrNet === null && roomsSold === 0 && caHeberg === 0) adrNet = 0;
-      if (caHeberg === null || adrNet === null) {
+      if (caHeberg === null || (adrNet === null && roomsSold > 0)) {
         errorsList.push({
           rowNumber,
           column: 'ADR net / CA hébergement',
@@ -365,7 +366,7 @@ export function parseAndValidateHistoricalExcel(
         continue;
       }
 
-      const calculatedRevpar = Math.round((caHeberg / totalRooms) * 100) / 100;
+      const calculatedRevpar = Math.round((calculateRevpar(caHeberg, totalRooms) as number) * 100) / 100;
       const declaredRevparRaw = getVal('revparEur');
       const declaredRevpar = declaredRevparRaw == null ? null : Number(declaredRevparRaw);
       if (declaredRevpar !== null && Number.isFinite(declaredRevpar) && Math.abs(calculatedRevpar - declaredRevpar) > 2.5) {
@@ -429,7 +430,7 @@ export function parseAndValidateHistoricalExcel(
         reservationsCount: getVal('reservationsCount') == null ? undefined : Number(getVal('reservationsCount')),
         guestsCount: getVal('guestsCount') == null ? undefined : Number(getVal('guestsCount')),
 
-        adrNetEur: adrNet ?? undefined,
+        adrNetEur: adrNet,
         revparEur: calculatedRevpar,
         accommodationRevenueEur: caHeberg,
         avgSoldRoomPrice: getVal('avgSoldRoomPrice') == null ? undefined : Number(getVal('avgSoldRoomPrice')),

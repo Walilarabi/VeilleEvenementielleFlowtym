@@ -260,114 +260,6 @@ export function calculateFlowtymMedian(competitors: CompetitorRateRecord[]): num
 }
 
 /**
- * Générateur de recommandations IA selon les 5 cas définis par les règles de Revenue Management
- */
-export function generateLighthouseAIAlerts(
-  dateStr: string,
-  demandIndex: number,
-  demandLevel: MarketDemandLevelCategory,
-  folkestoneRate: number | null,
-  folkestoneStatus: HotelAvailabilityStatus,
-  lighthouseMedian: number,
-  flowtymMedian: number,
-  competitors: CompetitorRateRecord[],
-  increasedCount1d: number,
-  decreasedCount1d: number,
-  soldOutCount: number
-): LighthouseAIRecoveryAlert[] {
-  const alerts: LighthouseAIRecoveryAlert[] = [];
-
-  if (folkestoneStatus !== 'disponible' || !folkestoneRate) {
-    return alerts;
-  }
-
-  const effectiveMedian = flowtymMedian > 0 ? flowtymMedian : lighthouseMedian;
-  const gapVsMedianEur = folkestoneRate - effectiveMedian;
-  const gapVsMedianPct = effectiveMedian > 0 ? (gapVsMedianEur / effectiveMedian) * 100 : 0;
-
-  // CAS 1 : Demande forte et concurrents qui augmentent leurs tarifs
-  if ((demandLevel === 'forte' || demandLevel === 'tres_forte') && increasedCount1d >= 2) {
-    const suggestedRate = Math.max(folkestoneRate + 25, effectiveMedian);
-    alerts.push({
-      id: `ai-cas1-${dateStr}`,
-      caseType: 'CAS_1',
-      title: 'Forte traction marché & hausse tarifaire compset',
-      dateStr,
-      triggerData: `Demande indice ${demandIndex}/100 (${demandLevel.toUpperCase()}) · ${increasedCount1d} concurrents en hausse sur 24h`,
-      constat: `La demande du marché s'accélère vigoureusement et au moins ${increasedCount1d} établissements du compset ont relevé leurs prix. Votre tarif actuel (${folkestoneRate}€) risque d'être capté trop rapidement.`,
-      recommandation: `Étudier une augmentation tarifaire de +${suggestedRate - folkestoneRate}€ pour porter le tarif BAR à ${suggestedRate}€ et imposer un Min Stay 2 nuits.`,
-      priority: demandLevel === 'tres_forte' ? 'critique' : 'haute',
-      suggestedActionRate: suggestedRate,
-    });
-  }
-
-  // CAS 2 : Demande faible et concurrents qui diminuent leurs tarifs
-  if (demandLevel === 'faible' && decreasedCount1d >= 2) {
-    const suggestedRate = Math.max(180, Math.min(folkestoneRate - 15, effectiveMedian));
-    alerts.push({
-      id: `ai-cas2-${dateStr}`,
-      caseType: 'CAS_2',
-      title: 'Ralentissement de la demande & baisse compset',
-      dateStr,
-      triggerData: `Demande faible (${demandIndex}/100) · ${decreasedCount1d} concurrents en baisse tarifaire`,
-      constat: `Le compset applique des remises tarifaires face à un essoufflement de la demande. Risque avéré de perte de compétitivité et de décrochage sur le canal Booking.com.`,
-      recommandation: `Ajuster tactiquement le BAR à ${suggestedRate}€ (${suggestedRate - folkestoneRate}€) pour stimuler le volume et préserver votre part de marché.`,
-      priority: 'moyenne',
-      suggestedActionRate: suggestedRate,
-    });
-  }
-
-  // CAS 3 : Folkestone Opéra significativement moins cher que la médiane
-  if (gapVsMedianPct <= -8) {
-    const suggestedRate = Math.round(effectiveMedian - 5);
-    alerts.push({
-      id: `ai-cas3-${dateStr}`,
-      caseType: 'CAS_3',
-      title: 'Sous-valorisation tarifaire détectée',
-      dateStr,
-      triggerData: `Folkestone à ${folkestoneRate}€ vs Médiane compset à ${effectiveMedian}€ (écart de ${gapVsMedianEur}€, soit ${gapVsMedianPct.toFixed(1)}%)`,
-      constat: `Votre établissement se positionne nettement en dessous de la médiane recalculée du compset direct (${effectiveMedian}€). Risque de manque à gagner (RevPAR sous-optimal).`,
-      recommandation: `Revaloriser le tarif vers ${suggestedRate}€ (+${suggestedRate - folkestoneRate}€) pour capter la prime de marché tout en restant attractif.`,
-      priority: gapVsMedianPct <= -15 ? 'critique' : 'haute',
-      suggestedActionRate: suggestedRate,
-    });
-  }
-
-  // CAS 4 : Folkestone Opéra significativement plus cher que la médiane
-  if (gapVsMedianPct >= 12 && demandLevel !== 'tres_forte') {
-    alerts.push({
-      id: `ai-cas4-${dateStr}`,
-      caseType: 'CAS_4',
-      title: 'Sur-tarification vs. Médiane du compset',
-      dateStr,
-      triggerData: `Folkestone à ${folkestoneRate}€ vs Médiane à ${effectiveMedian}€ (+${gapVsMedianEur}€ / +${gapVsMedianPct.toFixed(1)}%) avec demande ${demandLevel}`,
-      constat: `Votre tarif dépasse la médiane compset de +${gapVsMedianPct.toFixed(1)}% alors que la pression de marché n'est pas exceptionnelle. Risque de ralentissement brutal du pickup.`,
-      recommandation: `Vérifier si le taux d'occupation On The Books justifie cette prime ou réaligner à ${effectiveMedian + 10}€ pour sécuriser les réservations.`,
-      priority: 'moyenne',
-      suggestedActionRate: effectiveMedian + 10,
-    });
-  }
-
-  // CAS 5 : Plusieurs concurrents affichent "Épuisé"
-  if (soldOutCount >= 2) {
-    const suggestedRate = folkestoneRate + 45;
-    alerts.push({
-      id: `ai-cas5-${dateStr}`,
-      caseType: 'CAS_5',
-      title: 'Tension sur l’offre : multiples concurrents complets',
-      dateStr,
-      triggerData: `${soldOutCount} hôtels concurrents complets ("Épuisé") sur la date`,
-      constat: `Forte compression de l'offre d'hébergement dans le quartier Opéra (${soldOutCount} concurrents sold out). L'élasticité-prix devient très faible.`,
-      recommandation: `Action immédiate : Augmenter le tarif BAR de +45€ (${suggestedRate}€), fermer les tarifs remisés non annulables et imposer un Min Stay 2 ou 3 nuits.`,
-      priority: 'critique',
-      suggestedActionRate: suggestedRate,
-    });
-  }
-
-  return alerts;
-}
-
-/**
  * Création du jeu de données déterministe et réaliste pour Grand Hôtel Folkestone Opéra
  * Couvre 60 dates consécutives (du 10 novembre 2026 au 8 janvier 2027)
  */
@@ -602,20 +494,9 @@ export function createDefaultLighthouseDataset(): LighthouseExtractionDataset {
 
     const soldOutCount = competitors.filter((c) => c.status === 'epuise').length;
 
-    // Recommandations IA (CAS 1 à 5)
-    const aiAlerts = generateLighthouseAIAlerts(
-      dateStr,
-      demandIndex,
-      demandLevel as MarketDemandLevelCategory,
-      folkestoneRateVal,
-      folkestoneStatus,
-      lighthouseMedianEur,
-      flowtymMedianEur,
-      competitors,
-      increasedCount1d,
-      decreasedCount1d,
-      soldOutCount
-    );
+    // Plus de tarif « suggéré » ici : ces règles codées en dur (ex. BAR + 25 €, + 45 €) formaient
+    // un troisième moteur de prix hors du moteur unique de l'Edge Function (supprimé le 11/12/2026).
+    const aiAlerts: LighthouseAIRecoveryAlert[] = [];
 
     records.push({
       id: `lh-${dateStr}`,
@@ -1119,19 +1000,9 @@ export function parseLighthouseExcelFile(
 
     const soldOutCount = competitors.filter((c) => c.status === 'epuise').length;
 
-    const aiAlerts = demandIndex === null || flowtymMedianEur === null ? [] : generateLighthouseAIAlerts(
-      dateStr,
-      demandIndex,
-      demandLevel as MarketDemandLevelCategory,
-      folkRate,
-      folkStatus,
-      lighthouseMedianEur,
-      flowtymMedianEur,
-      competitors,
-      increasedCount1d,
-      decreasedCount1d,
-      soldOutCount
-    );
+    // Plus de tarif « suggéré » ici : ces règles codées en dur (ex. BAR + 25 €, + 45 €) formaient
+    // un troisième moteur de prix hors du moteur unique de l'Edge Function (supprimé le 11/12/2026).
+    const aiAlerts: LighthouseAIRecoveryAlert[] = [];
 
     records.push({
       id: `lh-import-${dateStr}`,

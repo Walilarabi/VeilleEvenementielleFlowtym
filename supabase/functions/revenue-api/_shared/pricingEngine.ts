@@ -1,5 +1,5 @@
 /**
- * FLOWTYM RMS — moteur de recommandation tarifaire (pricing_v3_room_type).
+ * FLOWTYM RMS — moteur de recommandation tarifaire (pricing_v3_1_room_type).
  *
  * Fonction pure : elle ne lit ni la base ni l'horloge. L'Edge Function charge
  * les données, appelle `generateRoomTypeRecommendations` avec un instant
@@ -25,7 +25,7 @@ import {
 } from "./roomTypeRecommendationEngine.ts";
 import { calculateLeadDays, calculateMedian, calculatePickupWindow, otbAsOf, type OtbSnapshot } from "./kpi.ts";
 
-export const ENGINE_VERSION = "pricing_v3_room_type";
+export const ENGINE_VERSION = "pricing_v3_1_room_type";
 export const SIGNAL_KEYS: RoomTypeSignalKey[] = ["occupancy", "pickup", "event", "compset", "market_demand"];
 export type PickupWindowKey = "24h" | "3d" | "7d";
 const PICKUP_WINDOWS: PickupWindowKey[] = ["24h", "3d", "7d"];
@@ -62,6 +62,8 @@ export interface PricingConfig {
     paceCurve: PacePoint[] | null;
     paceScalePoints: number;
     rawMaxLeadDays: number;
+    /** Sans carnet par typologie, utiliser le carnet de l'hôtel entier (signal étiqueté « niveau hôtel »). */
+    hotelLevelFallback: boolean;
   };
   pickup: {
     windowWeights: Record<PickupWindowKey, number> | null;
@@ -186,6 +188,10 @@ export function parsePricingConfig(
   }
   const paceScalePoints = cfg.occupancy_pace_scale_points == null ? 20 : num(cfg.occupancy_pace_scale_points);
   const rawMaxLeadDays = cfg.raw_occupancy_max_lead_days == null ? 7 : num(cfg.raw_occupancy_max_lead_days);
+  if (cfg.occupancy_hotel_level_fallback != null && typeof cfg.occupancy_hotel_level_fallback !== "boolean") {
+    return { ok: false, error: "occupancy_hotel_level_fallback doit valoir true ou false" };
+  }
+  const hotelLevelFallback = cfg.occupancy_hotel_level_fallback !== false;
   const tolerance = cfg.inventory_reservation_tolerance_rooms == null ? 1 : num(cfg.inventory_reservation_tolerance_rooms);
   const maxInventoryAgeHours = num(cfg.max_inventory_age_hours);
   const maxRateAgeHours = cfg.max_rate_age_hours == null ? maxInventoryAgeHours : num(cfg.max_rate_age_hours);
@@ -203,7 +209,7 @@ export function parsePricingConfig(
     maxRateAgeHours,
     maxPickupSnapshotAgeHours: num(cfg.max_pickup_snapshot_age_hours),
     reconciliationToleranceRooms: tolerance,
-    occupancy: { paceCurve, paceScalePoints, rawMaxLeadDays },
+    occupancy: { paceCurve, paceScalePoints, rawMaxLeadDays, hotelLevelFallback },
     pickup: {
       windowWeights: windowRecord(cfg.pickup_window_weights, (n) => Number.isFinite(n) && n >= 0),
       scalePctOfCapacity: scalePct,
@@ -251,10 +257,12 @@ export interface ReservationSnapshotRow {
   pickup_window_hours?: number | string | null; net_pickup_rooms?: number | string | null;
   new_rooms_booked?: number | string | null; cancelled_rooms?: number | string | null;
   lead_time_days?: number | string | null; booked_adr?: number | string | null; cancellation_count?: number | string | null;
+  /** Outil d'origine (Topsys, D-EDGE…) et chemin de calcul (`reservation_events` = carnet reconstitué des réservations). */
+  source_system?: string | null; origin?: string | null;
 }
 export interface CompetitorRateRow {
   stay_date: string; competitor_id: string | null; rate_amount: number | string | null;
-  observed_at: string; source_status: string;
+  observed_at: string; source_status: string; source_system?: string | null;
 }
 export interface MarketObservationRow {
   stay_date: string; observed_at: string; source_status: string;
@@ -280,6 +288,8 @@ export interface EngineInput {
   decisions?: DecisionRow[];
   /** Production : ["live","imported"]. Le backtest synthétique passe ["simulation"] explicitement. */
   allowedSourceStatuses: string[];
+  /** Origine des données chargées (sources de réservations, exclusions…), recopiée dans chaque preuve. */
+  provenance?: Record<string, unknown>;
 }
 
 export type SkipReason =
@@ -386,13 +396,18 @@ function groupBy<T>(rows: T[], keyOf: (row: T) => string | null): Map<string, T[
  * Avant ce correctif, le moteur prenait une ligne de segment au hasard comme
  * carnet total.
  */
+export type TotalSnapshot = OtbSnapshot & {
+  leadTimeDays: number | null; bookedAdr: number | null; cancellationCount: number | null;
+  sourceSystem: string | null; origin: string;
+};
+
 export function reservationTotalsBySnapshot(rows: ReservationSnapshotRow[]): {
-  snapshots: Array<OtbSnapshot & { leadTimeDays: number | null; bookedAdr: number | null; cancellationCount: number | null }>;
+  snapshots: TotalSnapshot[];
   ambiguousSnapshots: number;
 } {
   const otbRows = rows.filter((r) => r.pickup_window_hours == null);
   const bySnapshot = groupBy(otbRows, (r) => r.snapshot_at);
-  const snapshots: Array<OtbSnapshot & { leadTimeDays: number | null; bookedAdr: number | null; cancellationCount: number | null }> = [];
+  const snapshots: TotalSnapshot[] = [];
   let ambiguousSnapshots = 0;
   for (const [snapshotAt, list] of bySnapshot) {
     const total = list.find((r) => !r.segment && !r.channel);
@@ -423,7 +438,12 @@ export function reservationTotalsBySnapshot(rows: ReservationSnapshotRow[]): {
       bookedAdr = revenue !== null && rooms > 0 ? revenue / rooms : null;
     }
     if (rooms === null || !Number.isInteger(rooms) || rooms < 0) { ambiguousSnapshots++; continue; }
-    snapshots.push({ snapshotAt, roomsOtb: rooms, revenueOtb: revenue, leadTimeDays, bookedAdr, cancellationCount });
+    const sources = new Set(list.map((r) => r.source_system ?? null));
+    snapshots.push({
+      snapshotAt, roomsOtb: rooms, revenueOtb: revenue, leadTimeDays, bookedAdr, cancellationCount,
+      sourceSystem: sources.size === 1 ? [...sources][0] : null,
+      origin: list[0].origin ?? "reservation_snapshots",
+    });
   }
   return { snapshots, ambiguousSnapshots };
 }
@@ -476,6 +496,12 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
     isAllowed(r) && r.availability_status === "available" && (toNumber(r.rate_amount) ?? 0) > 0), (r) => cellKey(r.room_type_id, r.stay_date));
   const inventoryByCell = groupBy(input.inventorySnapshots.filter(isAllowed), (r) => cellKey(r.room_type_id, r.stay_date));
   const reservationsByCell = groupBy(input.reservationSnapshots.filter(isAllowed), (r) => cellKey(r.room_type_id, r.stay_date));
+  // Carnet de l'hôtel entier (lignes sans typologie) : sert de repli étiqueté « niveau hôtel ».
+  const hotelSeries = new Map<string, { rows: ReservationSnapshotRow[]; snapshots: TotalSnapshot[]; latest: TotalSnapshot | null; ambiguousSnapshots: number }>();
+  for (const [date, rows] of groupBy(input.reservationSnapshots.filter((r) => isAllowed(r) && !r.room_type_id), (r) => r.stay_date)) {
+    const { snapshots, ambiguousSnapshots } = reservationTotalsBySnapshot(rows);
+    hotelSeries.set(date, { rows, snapshots, latest: otbAsOf(snapshots, input.asOf, config.maxInventoryAgeHours) as TotalSnapshot | null, ambiguousSnapshots });
+  }
   const decisionsByCell = groupBy((input.decisions ?? []).filter((d) => d.recommendation_status !== "pending" && d.decision_at),
     (d) => cellKey(d.room_type_id, d.stay_date));
 
@@ -485,18 +511,18 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
   const capacityMismatch = input.hotelRoomCount !== null && allCapacitiesKnown && totalRoomTypeCapacity !== input.hotelRoomCount;
 
   // Concurrence : dernier tarif connu et frais par concurrent et par date.
-  const compByDate = new Map<string, number[]>();
+  const compByDate = new Map<string, Array<{ rate: number; sourceSystem: string | null }>>();
   if (config.compset) {
     const byDate = groupBy(input.competitorRates.filter(isAllowed), (r) => r.stay_date);
     for (const [date, rows] of byDate) {
       const byCompetitor = groupBy(rows, (r) => r.competitor_id);
-      const rates: number[] = [];
+      const rates: Array<{ rate: number; sourceSystem: string | null }> = [];
       for (const list of byCompetitor.values()) {
         const latest = latestKnown(list, (r) => r.observed_at, asOfMs);
         if (!latest) continue;
         const age = ageHours(asOfMs, latest.observed_at);
         const rate = toNumber(latest.rate_amount);
-        if (age !== null && age <= config.maxObservationAgeHours && rate !== null && rate > 0) rates.push(rate);
+        if (age !== null && age <= config.maxObservationAgeHours && rate !== null && rate > 0) rates.push({ rate, sourceSystem: latest.source_system ?? null });
       }
       compByDate.set(date, rates);
     }
@@ -566,10 +592,10 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
       const inventoryFresh = inventoryAge !== null && inventoryAge <= config.maxInventoryAgeHours;
       const roomsAvailablePms = inventoryFresh ? toNumber(inventory!.rooms_available) : null;
 
-      // Carnet
+      // Carnet de la typologie
       const reservationRows = reservationsByCell.get(key) ?? [];
       const { snapshots: otbSnapshots, ambiguousSnapshots } = reservationTotalsBySnapshot(reservationRows);
-      const latestOtb = otbAsOf(otbSnapshots, input.asOf, config.maxInventoryAgeHours) as (typeof otbSnapshots)[number] | null;
+      const latestOtb = otbAsOf(otbSnapshots, input.asOf, config.maxInventoryAgeHours) as TotalSnapshot | null;
       const roomsOtb = latestOtb?.roomsOtb ?? null;
       const remainingFromOtb = roomCount !== null && roomsOtb !== null ? roomCount - roomsOtb : null;
 
@@ -579,8 +605,21 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
       const occFromOtb = roomCount !== null && roomCount > 0 && roomsOtb !== null && roomsOtb <= roomCount ? roomsOtb / roomCount * 100 : null;
       const occFromPms = roomCount !== null && roomCount > 0 && roomsAvailablePms !== null && roomsAvailablePms >= 0 && roomsAvailablePms <= roomCount
         ? (roomCount - roomsAvailablePms) / roomCount * 100 : null;
-      const occupancy = conflict ? null : occFromOtb ?? occFromPms;
+      let occupancy = conflict ? null : occFromOtb ?? occFromPms;
       const roomsRemaining = conflict ? null : roomsAvailablePms ?? remainingFromOtb;
+
+      // Repli « niveau hôtel » : sans carnet ni inventaire par typologie, le carnet de
+      // l'hôtel entier (performance journalière, réservations sans typologie reconnue)
+      // reste un signal de demande. Il est étiqueté comme tel, jamais présenté comme
+      // l'occupation de la typologie.
+      const hotelLevel = hotelSeries.get(stayDate) ?? null;
+      let occupancyLevel: "room_type" | "hotel" | null = occupancy === null ? null : "room_type";
+      let occupancySnapshot: TotalSnapshot | null = occFromOtb !== null ? latestOtb : null;
+      if (occupancy === null && !conflict && config.occupancy.hotelLevelFallback && hotelLevel?.latest && input.hotelRoomCount) {
+        const hotelOcc = hotelLevel.latest.roomsOtb <= input.hotelRoomCount ? hotelLevel.latest.roomsOtb / input.hotelRoomCount * 100 : null;
+        if (hotelOcc !== null) { occupancy = hotelOcc; occupancyLevel = "hotel"; occupancySnapshot = hotelLevel.latest; }
+      }
+      const levelLabel = occupancyLevel === "hotel" ? " (hôtel entier, pas de carnet par typologie)" : "";
 
       const signals = {} as Record<RoomTypeSignalKey, SignalDetail>;
       for (const k of SIGNAL_KEYS) signals[k] = { value: null, weight: config.weights[k], contributionPoints: null, missingReason: null, detail: {} };
@@ -597,71 +636,95 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
           signals.occupancy.missingReason = "lead_time_beyond_pace_curve";
         } else {
           signals.occupancy.value = clamp(50 + 50 * (occupancy - expected) / config.occupancy.paceScalePoints, 0, 100);
-          signals.occupancy.detail = { mode: "pace", occupancyPct: round(occupancy), expectedOccupancyPct: round(expected), leadDays };
-          reasons.push(`Occupation ${round(occupancy, 1)} % à J-${leadDays} pour ${round(expected, 1)} % attendus`);
+          signals.occupancy.detail = { mode: "pace", level: occupancyLevel, occupancyPct: round(occupancy), expectedOccupancyPct: round(expected), leadDays };
+          reasons.push(`Occupation ${round(occupancy, 1)} % à J-${leadDays} pour ${round(expected, 1)} % attendus${levelLabel}`);
         }
       } else if (leadDays <= config.occupancy.rawMaxLeadDays) {
         signals.occupancy.value = clamp(occupancy, 0, 100);
-        signals.occupancy.detail = { mode: "raw_short_lead", occupancyPct: round(occupancy), leadDays };
-        reasons.push(`Occupation ${round(occupancy, 1)} % à J-${leadDays}`);
+        signals.occupancy.detail = { mode: "raw_short_lead", level: occupancyLevel, occupancyPct: round(occupancy), leadDays };
+        reasons.push(`Occupation ${round(occupancy, 1)} % à J-${leadDays}${levelLabel}`);
       } else {
         // Une occupation brute de 30 % à J-60 n'est pas un signal de demande faible :
         // sans courbe de montée en charge, le moteur refuse de l'interpréter.
         signals.occupancy.missingReason = "occupancy_not_lead_time_adjusted";
-        signals.occupancy.detail = { occupancyPct: round(occupancy), leadDays };
+        signals.occupancy.detail = { level: occupancyLevel, occupancyPct: round(occupancy), leadDays };
+      }
+      if (signals.occupancy.value !== null || occupancy !== null) {
+        signals.occupancy.detail = {
+          ...signals.occupancy.detail,
+          source: occupancySnapshot
+            ? { origin: occupancySnapshot.origin, sourceSystem: occupancySnapshot.sourceSystem, snapshotAt: occupancySnapshot.snapshotAt }
+            : { origin: "inventory_snapshots", sourceSystem: null, snapshotAt: inventory?.snapshot_at ?? null },
+        };
       }
 
-      // Signal pickup : différence de photos horodatées, sinon lignes pré-calculées.
-      const pickups: Record<PickupWindowKey, number | null> = { "24h": null, "3d": null, "7d": null };
-      const pickupScores: Record<PickupWindowKey, number | null> = { "24h": null, "3d": null, "7d": null };
-      const pickupSources: Record<PickupWindowKey, string | null> = { "24h": null, "3d": null, "7d": null };
-      let pickupScaleMode: string | null = null;
-      let pickupNeutral: "pace_curve" | "zero_pickup" = "zero_pickup";
-      const expectedPickupPct: Record<PickupWindowKey, number | null> = { "24h": null, "3d": null, "7d": null };
-      for (const window of PICKUP_WINDOWS) {
-        const fromSnapshots = calculatePickupWindow(otbSnapshots, input.asOf, PICKUP_WINDOW_DAYS[window], config.maxPickupSnapshotAgeHours);
-        if (fromSnapshots.netPickupRooms !== null) {
-          pickups[window] = fromSnapshots.netPickupRooms;
-          pickupSources[window] = "otb_snapshot_difference";
-        } else {
-          const pre = precomputedPickup(reservationRows, window, asOfMs, config.maxPickupSnapshotAgeHours);
-          if (pre) { pickups[window] = pre.value; pickupSources[window] = "imported_window"; }
+      // Signal pickup : différence de photos horodatées, sinon lignes pré-calculées ;
+      // au niveau de la typologie, sinon (repli) au niveau de l'hôtel.
+      const computePickups = (snapshots: TotalSnapshot[], rows: ReservationSnapshotRow[], capacity: number | null, level: "room_type" | "hotel") => {
+        const pickups: Record<PickupWindowKey, number | null> = { "24h": null, "3d": null, "7d": null };
+        const pickupScores: Record<PickupWindowKey, number | null> = { "24h": null, "3d": null, "7d": null };
+        const pickupSources: Record<PickupWindowKey, string | null> = { "24h": null, "3d": null, "7d": null };
+        const expectedPickupPct: Record<PickupWindowKey, number | null> = { "24h": null, "3d": null, "7d": null };
+        let scaleMode: string | null = null;
+        let neutral: "pace_curve" | "zero_pickup" = "zero_pickup";
+        for (const window of PICKUP_WINDOWS) {
+          const fromSnapshots = calculatePickupWindow(snapshots, input.asOf, PICKUP_WINDOW_DAYS[window], config.maxPickupSnapshotAgeHours);
+          if (fromSnapshots.netPickupRooms !== null) {
+            pickups[window] = fromSnapshots.netPickupRooms;
+            const ref = snapshots.find((s) => s.snapshotAt === fromSnapshots.currentSnapshotAt);
+            pickupSources[window] = ref?.origin === "reservation_events" ? "reservation_events_snapshot_difference" : "otb_snapshot_difference";
+          } else {
+            const pre = precomputedPickup(rows, window, asOfMs, config.maxPickupSnapshotAgeHours);
+            if (pre) { pickups[window] = pre.value; pickupSources[window] = "imported_window"; }
+          }
+          const value = pickups[window];
+          if (value === null || capacity === null || capacity <= 0) continue;
+          // Pickup attendu sur la fenêtre, déduit de la courbe de montée en charge :
+          // sans lui, un pickup positif « normal » pousse mécaniquement les prix à la hausse.
+          let expectedPct = 0;
+          if (config.occupancy.paceCurve && leadDays !== null && leadDays >= 0) {
+            const now = expectedOccupancy(config.occupancy.paceCurve, leadDays);
+            const before = expectedOccupancy(config.occupancy.paceCurve, leadDays + PICKUP_WINDOW_DAYS[window]);
+            if (now === null || before === null) continue;
+            expectedPct = Math.max(0, now - before);
+            expectedPickupPct[window] = round(expectedPct);
+            neutral = "pace_curve";
+          }
+          if (config.pickup.scalePctOfCapacity) {
+            pickupScores[window] = clamp(50 + 50 * (value / capacity * 100 - expectedPct) / config.pickup.scalePctOfCapacity[window], 0, 100);
+            scaleMode = level === "hotel" ? "pct_of_hotel_capacity" : "pct_of_room_type_capacity";
+          } else if (config.pickup.legacyScaleRooms) {
+            // Ancienne échelle en chambres, pensée pour l'hôtel entier : ramenée à la part de la capacité considérée.
+            const share = input.hotelRoomCount && input.hotelRoomCount > 0 ? capacity / input.hotelRoomCount : 1;
+            const scale = config.pickup.legacyScaleRooms[window] * share;
+            if (scale > 0) pickupScores[window] = clamp(50 + 50 * (value - expectedPct / 100 * capacity) / scale, 0, 100);
+            scaleMode = level === "hotel" ? "legacy_rooms_hotel" : "legacy_rooms_scaled_to_room_type_share";
+          }
         }
-        const value = pickups[window];
-        if (value === null || roomCount === null || roomCount <= 0) continue;
-        // Pickup attendu sur la fenêtre, déduit de la courbe de montée en charge :
-        // sans lui, un pickup positif « normal » pousse mécaniquement les prix à la hausse.
-        let expectedPct = 0;
-        if (config.occupancy.paceCurve && leadDays !== null && leadDays >= 0) {
-          const now = expectedOccupancy(config.occupancy.paceCurve, leadDays);
-          const before = expectedOccupancy(config.occupancy.paceCurve, leadDays + PICKUP_WINDOW_DAYS[window]);
-          if (now === null || before === null) continue;
-          expectedPct = Math.max(0, now - before);
-          expectedPickupPct[window] = round(expectedPct);
-          pickupNeutral = "pace_curve";
-        }
-        if (config.pickup.scalePctOfCapacity) {
-          pickupScores[window] = clamp(50 + 50 * (value / roomCount * 100 - expectedPct) / config.pickup.scalePctOfCapacity[window], 0, 100);
-          pickupScaleMode = "pct_of_room_type_capacity";
-        } else if (config.pickup.legacyScaleRooms) {
-          // Ancienne échelle en chambres, pensée pour l'hôtel entier : ramenée à la part de la typologie.
-          const share = input.hotelRoomCount && input.hotelRoomCount > 0 ? roomCount / input.hotelRoomCount : 1;
-          const scale = config.pickup.legacyScaleRooms[window] * share;
-          if (scale > 0) pickupScores[window] = clamp(50 + 50 * (value - expectedPct / 100 * roomCount) / scale, 0, 100);
-          pickupScaleMode = "legacy_rooms_scaled_to_room_type_share";
-        }
+        return { pickups, pickupScores, pickupSources, expectedPickupPct, scaleMode, neutral };
+      };
+      let pickupLevel: "room_type" | "hotel" = "room_type";
+      let pk = computePickups(otbSnapshots, reservationRows, roomCount, "room_type");
+      const noRoomTypePickup = PICKUP_WINDOWS.every((w) => pk.pickups[w] === null);
+      if (noRoomTypePickup && !conflict && config.occupancy.hotelLevelFallback && hotelLevel && input.hotelRoomCount) {
+        const hotelPk = computePickups(hotelLevel.snapshots, hotelLevel.rows, input.hotelRoomCount, "hotel");
+        if (PICKUP_WINDOWS.some((w) => hotelPk.pickups[w] !== null)) { pk = hotelPk; pickupLevel = "hotel"; }
       }
+      const { pickups, pickupScores, pickupSources, expectedPickupPct } = pk;
       if (config.pickup.windowWeights) {
         const ww = config.pickup.windowWeights;
         const used = PICKUP_WINDOWS.filter((w) => pickupScores[w] !== null && ww[w] > 0);
         const wsum = used.reduce((s, w) => s + ww[w], 0);
         if (wsum > 0) {
           signals.pickup.value = used.reduce((s, w) => s + ww[w] * (pickupScores[w] as number), 0) / wsum;
-          reasons.push(`Pickup net ${used.map((w) => `${w} ${pickups[w]! >= 0 ? "+" : ""}${pickups[w]}`).join(", ")} chambre(s)`);
+          reasons.push(`Pickup net ${used.map((w) => `${w} ${pickups[w]! >= 0 ? "+" : ""}${pickups[w]}`).join(", ")} chambre(s)${pickupLevel === "hotel" ? " (hôtel entier)" : ""}`);
         }
       }
       if (signals.pickup.value === null && config.weights.pickup > 0) signals.pickup.missingReason = "no_fresh_pickup";
-      signals.pickup.detail = { pickups, pickupScores, pickupSources, scaleMode: pickupScaleMode, neutral: pickupNeutral, expectedPickupPct, ambiguousSnapshots };
+      signals.pickup.detail = {
+        level: pickupLevel, pickups, pickupScores, pickupSources, scaleMode: pk.scaleMode, neutral: pk.neutral, expectedPickupPct,
+        ambiguousSnapshots: ambiguousSnapshots + (pickupLevel === "hotel" ? hotelLevel?.ambiguousSnapshots ?? 0 : 0),
+      };
 
       // Événements : score maximal des événements validés couvrant la nuitée.
       const eventScores = eventsByDate.get(stayDate) ?? [];
@@ -676,7 +739,8 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
       // Concurrence : comparée au tarif de la typologie de référence, appliquée à toutes les typologies.
       let compsetMedian: number | null = null;
       if (config.compset) {
-        const rates = compByDate.get(stayDate) ?? [];
+        const compEntries = compByDate.get(stayDate) ?? [];
+        const rates = compEntries.map((e) => e.rate);
         compsetMedian = rates.length >= config.compset.minimumHotels ? calculateMedian(rates) : null;
         let referenceRoomType: RoomTypeRow | null = null;
         let referenceRate: number | null = null;
@@ -699,7 +763,8 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
           reasons.push(`Médiane concurrente ${round(compsetMedian)} ${input.currency} vs ${round(referenceRate)} ${input.currency} (${referenceRoomType?.code}), écart ${gapPct >= 0 ? "+" : ""}${round(gapPct, 1)} %`);
         }
         signals.compset.detail = {
-          competitorCount: rates.length, median: compsetMedian, referenceRoomTypeCode: referenceRoomType?.code ?? null,
+          competitorCount: rates.length, median: compsetMedian,
+          ratesBySource: compEntries.reduce<Record<string, number>>((acc, e) => { const k = e.sourceSystem ?? "lighthouse"; acc[k] = (acc[k] ?? 0) + 1; return acc; }, {}), referenceRoomTypeCode: referenceRoomType?.code ?? null,
           referenceRate, referenceMode: config.compset.referenceRoomTypeCode ? "configured" : "lowest_room_type_rate",
         };
       }
@@ -714,7 +779,7 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         } else {
           signals.market_demand.missingReason = "no_fresh_market_demand";
         }
-        signals.market_demand.detail = market ? { observedAt: market.observed_at, index: marketIndex } : {};
+        signals.market_demand.detail = market ? { observedAt: market.observed_at, index: marketIndex, sourceSystem: (market.source_system as string | undefined) ?? "lighthouse" } : {};
       }
 
       const decision = buildRoomTypeRecommendation({
@@ -770,6 +835,9 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         inventoryFresh,
         roomsAvailablePms,
         reservationSnapshotAt: latestOtb?.snapshotAt ?? null,
+        reservationSnapshotOrigin: latestOtb ? { origin: latestOtb.origin, sourceSystem: latestOtb.sourceSystem } : null,
+        occupancyLevel,
+        dataProvenance: input.provenance ?? null,
         roomsOtb,
         remainingFromOtb,
         occupancyFromOtb: occFromOtb,

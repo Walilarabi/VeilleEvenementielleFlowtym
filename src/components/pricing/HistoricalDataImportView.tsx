@@ -659,7 +659,7 @@ export const HistoricalDataImportView: React.FC<HistoricalDataImportViewProps> =
                     </td>
                     <td className="py-2.5 px-2 text-center font-bold text-slate-800">{r.occupancyPercent}%</td>
                     <td className="py-2.5 px-2 text-right">{r.roomsSold} / {r.totalMarketableRooms}</td>
-                    <td className="py-2.5 px-2 text-right font-bold text-slate-900">{r.adrNetEur} €</td>
+                    <td className="py-2.5 px-2 text-right font-bold text-slate-900">{r.adrNetEur != null ? `${r.adrNetEur} €` : '—'}</td>
                     <td className="py-2.5 px-2 text-right font-black text-emerald-700">{r.revparEur} €</td>
                     <td className="py-2.5 px-2 text-right tabular-nums">{r.accommodationRevenueEur.toLocaleString('fr-FR')} €</td>
                     <td className="py-2.5 px-2 text-center">{r.otbJ30 ?? '—'}</td>

@@ -21,7 +21,7 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 | 8–9. Connectivity Hub, UI connectivité | Non commencé ; ordre d'intégration recommandé dans la matrice PMS §4 | |
 | 10. Import de fichiers et saisie manuelle | **Fait (11/12), testé sur synthétique ; formats réels Topsys réservations et D-EDGE à valider** | `docs/MANUAL_DATA_INGESTION.md` |
 | 11–12. n8n, réconciliation | Non commencé (l'ingestion fichier prépare le transport `n8n_import`) | |
-| 13. Référentiel KPI | **Référentiel unique établi (11/12)** ; calculs hors référentiel inventoriés | `docs/KPI_DICTIONARY.md` |
+| 13. Référentiel KPI | **Référentiel unique établi (11/12)** ; branché sur les réservations importées et le budget (`performance-summary`) ; second moteur et KPI fabriqués sans appelant supprimés | `docs/KPI_DICTIONARY.md`, `docs/IMPORTED_DATA_IN_ENGINE.md` |
 | 14–19 | Non commencé | |
 
 ## Journal
@@ -59,6 +59,14 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Colonnes de données personnelles détectées et jamais stockées.
 - Défaut préexistant corrigé : portefeuille hôtelier non rechargé après connexion.
 - Limite : le moteur et les KPI ne lisent pas encore les réservations détaillées, tarifs concurrents saisis, demande et budget.
+
+### 11/12/2026 — Données importées branchées sur le moteur et les KPI (phases 4, 12, 13)
+- Constat : un import ne changeait aucune recommandation. Les tables d'import n'étaient pas lues, et la performance journalière (niveau hôtel) était ignorée par le moteur, qui ne lisait que des lignes par typologie.
+- Moteur `pricing_v3_1_room_type` : carnet et pickup reconstitués des réservations détaillées, lus dans une seule source PMS de référence (D-EDGE jamais additionné, seulement rapproché par référence canal) ; repli « hôtel entier » étiqueté ; tarifs concurrents et demande marché saisis fusionnés avec Lighthouse par concurrent. Origine de chaque apport dans `dataProvenance` et dans la preuve.
+- Nouvelle route `GET performance-summary` : indicateurs de réservation et écart au budget via le référentiel KPI ; rien de global sans source complète. Aucun écran ne la consomme encore.
+- Supprimés : second moteur `predictiveRevenueEngine.ts` (et son bouton), troisième générateur de prix dans l'import Lighthouse (`generateLighthouseAIAlerts`, BAR + 25 € codé en dur), générateurs D-EDGE/Lighthouse fictifs, deux graphiques non montés à données inventées.
+- Corrigés (signalés par le fil d'audit produit) : 3 routes GET toujours en 404, génération en échec sur jointure ambiguë, compteur `generated` faux.
+- Aucune migration. Détail : `docs/IMPORTED_DATA_IN_ENGINE.md`, tests `docs/TEST_REPORT.md` §6.
 
 ## Prochains chantiers recommandés (par priorité)
 

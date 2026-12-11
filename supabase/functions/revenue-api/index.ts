@@ -2,6 +2,10 @@ import { withSupabase } from "npm:@supabase/server@1";
 import { calculateForecastMetrics, calculateHaversineKm, selectForecastTrainingRows, summarizeForecastSamples } from "./_shared/forecast.ts";
 import { estimatePairedPriceElasticity } from "./_shared/priceElasticity.ts";
 import { ENGINE_VERSION, generateRoomTypeRecommendations, parsePricingConfig } from "./_shared/pricingEngine.ts";
+import {
+  buildReservationSourceReport, compareWithBudget, deriveReservationSnapshots, selectComparableCompetitorRates,
+  selectMarketDemandObservations, selectReservationSnapshotOrigin, summarizeReservationPerformance,
+} from "./_shared/importedData.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -73,8 +77,71 @@ async function getHotel(supabase: any, hotelId: string): Promise<Hotel | null> {
   return data as Hotel;
 }
 
+/**
+ * Les tables de la migration 20261211170000 (import et saisie manuelle) peuvent ne pas
+ * exister sur un environnement où elle n'est pas encore appliquée : la lecture est alors
+ * signalée comme indisponible, sans faire échouer le calcul.
+ */
+function isMissingRelation(error: { code?: string; message?: string } | null): boolean {
+  return !!error && (error.code === "42P01" || error.code === "PGRST205" || /does not exist|schema cache/i.test(error.message ?? ""));
+}
+
+const IMPORTED_SOURCE_LIMIT = 10000;
+const RESERVATION_EVENT_COLUMNS = "source_system,reservation_key,external_reservation_id,channel_reference,status,booked_at,source_updated_at,cancelled_at,arrival_date,departure_date,rooms_count,room_type_id,room_revenue,revenue_basis,currency,channel,segment,observed_at,created_at";
+
+/** Observations de réservation des séjours qui touchent la période [start, end]. */
+async function loadReservationEvents(supabase: any, hotelId: string, start: string, end: string, asOf: string) {
+  const { data, error } = await supabase.from("hotel_reservation_events")
+    .select(RESERVATION_EVENT_COLUMNS)
+    .eq("hotel_id", hotelId).lte("arrival_date", end).gt("departure_date", start).lte("observed_at", asOf)
+    .order("observed_at", { ascending: false }).limit(IMPORTED_SOURCE_LIMIT);
+  if (isMissingRelation(error)) return { rows: [] as any[], status: "table_absent_migration_not_applied" as const, error: null };
+  if (error) return { rows: [] as any[], status: "error" as const, error };
+  if ((data?.length ?? 0) >= IMPORTED_SOURCE_LIMIT) return { rows: [] as any[], status: "truncated" as const, error: null };
+  return { rows: (data ?? []) as any[], status: "ok" as const, error: null };
+}
+
 function requireManager(profile: Profile) {
   return ["super_admin", "admin", "revenue_manager"].includes(profile.role);
+}
+
+/**
+ * GET /hotels/{id}/performance-summary?from=&to=[&referenceSource=]
+ * Carnet, CA, ADR, TO, durée de séjour, annulations, délai et écart au budget,
+ * calculés par le référentiel KPI sur les réservations importées, à l'état
+ * connu maintenant. Lu dans une seule source complète (PMS) ; sans elle, rien
+ * n'est présenté comme performance globale.
+ */
+async function performanceSummary(supabase: any, hotel: Hotel, url: URL): Promise<Response> {
+  const range = dateRange(url);
+  if (!range || eachDate(range.from, range.to).length > 186) return fail("Les paramètres from et to sont obligatoires (maximum 186 jours)");
+  const asOf = new Date().toISOString();
+  const { data: params } = await supabase.from("hotel_parameters_profiles").select("demand_thresholds").eq("hotel_id", hotel.id).maybeSingle();
+  const configuredReference = url.searchParams.get("referenceSource")
+    || (typeof params?.demand_thresholds?.pricing_v1?.reservation_reference_source_system === "string"
+      ? params.demand_thresholds.pricing_v1.reservation_reference_source_system : null);
+  const events = await loadReservationEvents(supabase, hotel.id, range.from, range.to, asOf);
+  if (events.status === "error") return fail("Lecture des réservations importées impossible", 400, events.error?.message);
+  if (events.status === "truncated") return fail("Trop de réservations pour la période : réduire l'intervalle", 413);
+  const budgetResult = await supabase.from("hotel_budget_targets")
+    .select("granularity,period_start,rooms_sold_target,occupancy_target_pct,adr_target,room_revenue_target,currency,source_system,created_at")
+    .eq("hotel_id", hotel.id).gte("period_start", range.from.slice(0, 8) + "01").lte("period_start", range.to)
+    .order("created_at", { ascending: false }).limit(IMPORTED_SOURCE_LIMIT);
+  if (budgetResult.error && !isMissingRelation(budgetResult.error)) return fail("Lecture du budget impossible", 400, budgetResult.error.message);
+  const roomCount = numberOrNull(hotel.room_count);
+  const performance = summarizeReservationPerformance(events.rows, {
+    asOf, startDate: range.from, endDate: range.to, configuredReference, hotelRoomCount: roomCount, hotelCurrency: hotel.currency,
+  });
+  return json({
+    ok: true,
+    hotelId: hotel.id,
+    ...range,
+    asOf,
+    importedTables: events.status === "ok" ? "available" : events.status,
+    sources: buildReservationSourceReport(events.rows, asOf, configuredReference),
+    performance,
+    budget: compareWithBudget(performance, (budgetResult.data ?? []) as any[], roomCount),
+  });
 }
 
 async function handle(req: Request, supabase: any, userId: string): Promise<Response> {
@@ -118,9 +185,11 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
     const range = dateRange(url);
     if (!range) return fail("Les paramètres from et to sont obligatoires (maximum 365 jours)");
     const { data, error } = await supabase.from("event_hotel_impacts")
-      .select("*,events(id,title,category,status,official_url),event_occurrences(id,start_date,end_date,date_status)")
-      .eq("hotel_id", hotelId).gte("event_occurrences.start_date", range.from)
-      .lte("event_occurrences.end_date", range.to).order("final_rm_score", { ascending: false });
+      // Deux clés étrangères relient event_hotel_impacts à event_occurrences (simple et composite,
+      // migration 20261113000400) : l'embed doit nommer la relation, sinon PostgREST refuse la requête.
+      .select("*,events(id,title,category,status,official_url),event_occurrences!event_hotel_impacts_occurrence_id_fkey!inner(id,start_date,end_date,date_status)")
+      .eq("hotel_id", hotelId).lte("event_occurrences.start_date", range.to)
+      .gte("event_occurrences.end_date", range.from).order("final_rm_score", { ascending: false });
     if (error) return fail("Lecture des impacts événementiels impossible", 400, error.message);
     return json({ ok: true, hotelId, ...range, data });
   }
@@ -151,6 +220,40 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       .order("stay_date");
     if (error) return fail("Lecture des prévisions impossible", 400, error.message);
     return json({ ok: true, hotelId, ...range, data });
+  }
+
+  // Lectures GET : elles doivent précéder la garde POST ci-dessous (avant le 11/12/2026,
+  // ces trois routes étaient placées après et répondaient toujours 404).
+  if (req.method === "GET" && actionPath === "historical-import-v2-status") {
+    return json({ ok: true, version: 2 });
+  }
+
+  if (req.method === "GET" && actionPath === "recommendations-v2-status") {
+    return json({ ok: true, version: 2 });
+  }
+
+  if (req.method === "GET" && actionPath === "recommendations-v2") {
+    const requestUrl = new URL(req.url);
+    const start = requestUrl.searchParams.get("from");
+    const end = requestUrl.searchParams.get("to");
+    if (!start || !end || !isDate(start) || !isDate(end) || start > end || eachDate(start, end).length > 120) {
+      return fail("Période de recommandations invalide (maximum 120 jours)");
+    }
+    const { data, error } = await supabase.from("daily_rate_intelligence")
+      .select("id,stay_date,room_type_id,rate_plan_id,engine_version,currency,current_bar,suggested_bar,delta_amount,delta_pct,demand_index,demand_level,occupancy_pct,rooms_remaining,pickup_24h,pickup_3d,pickup_7d,lighthouse_median,flowtym_compset_median,strategy_code,explanation,evidence,confidence_score,data_quality_status,recommendation_status,updated_at")
+      .eq("hotel_id", hotelId)
+      .gte("stay_date", start)
+      .lte("stay_date", end)
+      .order("stay_date", { ascending: true })
+      .limit(5001);
+    if (error) return fail("Lecture des recommandations Revenue impossible", 400, error.message);
+    const rows = data ?? [];
+    // Plusieurs typologies par date : signaler explicitement une lecture tronquée.
+    return json({ ok: true, truncated: rows.length > 5000, data: rows.slice(0, 5000) });
+  }
+
+  if (req.method === "GET" && actionPath === "performance-summary") {
+    return await performanceSummary(supabase, hotel, url);
   }
 
   if (req.method !== "POST") return fail("Route inconnue", 404);
@@ -412,10 +515,6 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
     const {data,error}=await supabase.from("hotel_reservation_snapshots").insert(rows).select("id,stay_date,snapshot_at,pickup_window_hours,net_pickup_rooms");
     if (error) return fail("Import des snapshots de réservations impossible",400,error.message);
     return json({ok:true,inserted:data?.length??0,data},201);
-  }
-
-  if (actionPath === "historical-import-v2-status") {
-    return json({ ok: true, version: 2 });
   }
 
   if (actionPath === "historical-import-v2") {
@@ -819,30 +918,6 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
     return json({ok:true,data:evaluation},201);
   }
 
-  if (actionPath === "recommendations-v2-status") {
-    return json({ ok: true, version: 2 });
-  }
-
-  if (actionPath === "recommendations-v2") {
-    const requestUrl = new URL(req.url);
-    const start = requestUrl.searchParams.get("from");
-    const end = requestUrl.searchParams.get("to");
-    if (!start || !end || !isDate(start) || !isDate(end) || start > end || eachDate(start, end).length > 120) {
-      return fail("Période de recommandations invalide (maximum 120 jours)");
-    }
-    const { data, error } = await supabase.from("daily_rate_intelligence")
-      .select("id,stay_date,room_type_id,rate_plan_id,engine_version,currency,current_bar,suggested_bar,delta_amount,delta_pct,demand_index,demand_level,occupancy_pct,rooms_remaining,pickup_24h,pickup_3d,pickup_7d,lighthouse_median,flowtym_compset_median,strategy_code,explanation,evidence,confidence_score,data_quality_status,recommendation_status,updated_at")
-      .eq("hotel_id", hotelId)
-      .gte("stay_date", start)
-      .lte("stay_date", end)
-      .order("stay_date", { ascending: true })
-      .limit(5001);
-    if (error) return fail("Lecture des recommandations Revenue impossible", 400, error.message);
-    const rows = data ?? [];
-    // Plusieurs typologies par date : signaler explicitement une lecture tronquée.
-    return json({ ok: true, truncated: rows.length > 5000, data: rows.slice(0, 5000) });
-  }
-
   if (actionPath === "recommendations-v2-generate") {
     const start = body.startDate, end = body.endDate;
     if (!isDate(start) || !isDate(end) || start > end || eachDate(start,end).length > 90) {
@@ -909,7 +984,7 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
         .eq("hotel_id",hotelId).in("source_status",["live","imported"])
         .gte("stay_date",start).lte("stay_date",end).order("snapshot_at",{ascending:false}).limit(SOURCE_LIMIT),
       supabase.from("hotel_reservation_snapshots")
-        .select("room_type_id,stay_date,snapshot_at,source_status,segment,channel,rooms_otb,booked_revenue,pickup_window_hours,net_pickup_rooms,new_rooms_booked,cancelled_rooms,lead_time_days,booked_adr,cancellation_count")
+        .select("room_type_id,stay_date,snapshot_at,source_status,source_system,segment,channel,rooms_otb,booked_revenue,pickup_window_hours,net_pickup_rooms,new_rooms_booked,cancelled_rooms,lead_time_days,booked_adr,cancellation_count")
         .eq("hotel_id",hotelId).in("source_status",["live","imported"])
         .or("pickup_window_hours.is.null,pickup_window_hours.in.(24,72,168)")
         .gte("snapshot_at",oldestSnapshot)
@@ -918,9 +993,10 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       compRatesPromise,
       marketDemandPromise,
       supabase.from("event_hotel_impacts")
-        .select("final_rm_score,occurrence_id,event_occurrences(start_date,end_date)")
+        .select("final_rm_score,occurrence_id,event_occurrences!event_hotel_impacts_occurrence_id_fkey(start_date,end_date)")
         .eq("hotel_id",hotelId).eq("impact_status","validated")
-        .gte("event_occurrences.start_date",start).lte("event_occurrences.end_date",end)
+        // Événement qui chevauche la période (pas seulement contenu dedans).
+        .lte("event_occurrences.start_date",end).gte("event_occurrences.end_date",start)
         .not("final_rm_score","is",null),
       supabase.from("daily_rate_intelligence")
         .select("room_type_id,stay_date,decision_at,recommendation_status")
@@ -947,6 +1023,70 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
         : [];
     });
 
+    // Données importées ou saisies (migration 20261211170000) : réservations détaillées,
+    // tarifs concurrents et demande marché. Chaque apport est tracé dans la preuve.
+    const configuredReference = typeof params.demand_thresholds?.pricing_v1?.reservation_reference_source_system === "string"
+      ? params.demand_thresholds.pricing_v1.reservation_reference_source_system : null;
+    const [eventsLoad, manualCompResult, manualMarketResult] = await Promise.all([
+      loadReservationEvents(supabase, hotelId, start, end, asOf),
+      config.compset
+        ? supabase.from("hotel_competitor_rate_observations")
+            .select("competitor_id,competitor_name,stay_date,observed_at,source_system,rate_amount,availability_status,room_type_label,rate_plan_label,los_nights,guests_count,channel,currency")
+            .eq("hotel_id",hotelId).gte("stay_date",start).lte("stay_date",end).lte("observed_at",asOf)
+            .order("observed_at",{ascending:false}).limit(IMPORTED_SOURCE_LIMIT)
+        : Promise.resolve({data:[],error:null}),
+      config.marketDemand
+        ? supabase.from("hotel_market_demand_observations")
+            .select("stay_date,observed_at,source_system,demand_index,demand_level,market_occupancy_pct")
+            .eq("hotel_id",hotelId).gte("stay_date",start).lte("stay_date",end).lte("observed_at",asOf)
+            .order("observed_at",{ascending:false}).limit(IMPORTED_SOURCE_LIMIT)
+        : Promise.resolve({data:[],error:null}),
+    ]);
+    const importedError = eventsLoad.error ??
+      (isMissingRelation(manualCompResult.error) ? null : manualCompResult.error) ??
+      (isMissingRelation(manualMarketResult.error) ? null : manualMarketResult.error);
+    if (importedError) return fail("Lecture des données importées impossible",400,importedError.message);
+    const importedTruncated = [
+      eventsLoad.status === "truncated" ? "reservation_events" : null,
+      (manualCompResult.data?.length ?? 0) >= IMPORTED_SOURCE_LIMIT ? "imported_competitor_rates" : null,
+      (manualMarketResult.data?.length ?? 0) >= IMPORTED_SOURCE_LIMIT ? "imported_market_demand" : null,
+    ].filter(Boolean);
+    if (importedTruncated.length) {
+      return fail("Volume de données sources trop important pour la période : réduire l'intervalle de dates", 413, importedTruncated.join(","));
+    }
+    const reservationReport = buildReservationSourceReport(eventsLoad.rows, asOf, configuredReference);
+    const derived = reservationReport.referenceSource
+      ? deriveReservationSnapshots(eventsLoad.rows, {
+          asOf, referenceSource: reservationReport.referenceSource, dates: eachDate(start,end),
+          roomTypeIds: (roomTypes as any[]).map((rt) => rt.id), hotelCurrency: hotel.currency, sinceIso: oldestSnapshot,
+        })
+      : null;
+    const reservationSelection = selectReservationSnapshotOrigin((reservationResult.data ?? []) as any[], (derived?.rows ?? []) as any[]);
+    const manualComp = config.compset
+      ? selectComparableCompetitorRates((manualCompResult.data ?? []) as any[], config.compset, hotel.currency)
+      : null;
+    const manualMarket = selectMarketDemandObservations((manualMarketResult.data ?? []) as any[]);
+    const provenance = {
+      importedTables: isMissingRelation(manualCompResult.error) || eventsLoad.status === "table_absent_migration_not_applied"
+        ? "absent_migration_20261211170000_not_applied" : "available",
+      reservations: {
+        referenceSource: reservationReport.referenceSource,
+        referenceStatus: reservationReport.referenceStatus,
+        sources: reservationReport.sources,
+        partialMatched: reservationReport.partialMatched,
+        partialUnmatchedNotCounted: reservationReport.partialUnmatched,
+        unmappedRoomTypeReservations: reservationReport.unmappedRoomTypeReservations,
+        exportsUsed: derived?.exportsUsed ?? [],
+        datesWithUnmappedRoomType: derived?.datesWithUnmappedRoomType ?? [],
+        cellsFromReservations: reservationSelection.cellsFromReservations,
+        cellsFromImportedSnapshots: reservationSelection.cellsFromImportedSnapshots,
+      },
+      importedCompetitorRates: manualComp
+        ? { used: manualComp.rows.length, unspecifiedDimensions: manualComp.unspecifiedDimensions, excluded: manualComp.excluded }
+        : null,
+      importedMarketDemand: config.marketDemand ? { used: manualMarket.rows.length, withoutIndexIgnored: manualMarket.withoutIndex } : null,
+    };
+
     const cells = generateRoomTypeRecommendations({
       asOf,
       dates: eachDate(start,end),
@@ -956,12 +1096,13 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       ratePlan: ratePlan as any,
       rateObservations: (rateObservationResult.data ?? []) as any,
       inventorySnapshots: (inventoryResult.data ?? []) as any,
-      reservationSnapshots: (reservationResult.data ?? []) as any,
-      competitorRates: (compRateResult.data ?? []) as any,
-      marketObservations: (marketResult.data ?? []) as any,
+      reservationSnapshots: reservationSelection.rows as any,
+      competitorRates: [...(compRateResult.data ?? []), ...(manualComp?.rows ?? [])] as any,
+      marketObservations: [...(marketResult.data ?? []), ...(config.marketDemand ? manualMarket.rows : [])] as any,
       eventImpacts,
       decisions: (decisionResult.data ?? []) as any,
       allowedSourceStatuses: ["live","imported"],
+      provenance,
     }, config);
 
     const output:any[] = [];
@@ -1045,10 +1186,13 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       asOf,
       engineVersion:ENGINE_VERSION,
       baseRatePlanCode:ratePlan.code,
-      generated:output.length,
+      // generated = recommandations réellement enregistrées ; les cellules ignorées sont comptées à part.
+      generated:output.length - skipped,
+      cells:output.length,
       skipped,
       requiresHumanApproval:true,
       automaticPublication:false,
+      dataProvenance:provenance,
       data:output,
     },201);
   }

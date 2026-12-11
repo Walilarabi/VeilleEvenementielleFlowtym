@@ -101,6 +101,10 @@ Indicateurs **non calculables aujourd'hui**, et donc à ne jamais afficher :
 | MAE | moyenne des écarts absolus | `calculateMae` |
 | RMSE | racine de la moyenne des écarts au carré | `calculateRmse` |
 
+## 6 bis. Indicateurs tirés des réservations importées
+
+Carnet, CA net, ADR, TO, durée moyenne de séjour, taux d'annulation, délai moyen et écart au budget, calculés par les fonctions de ce référentiel sur la source de réservations de référence (le PMS), jamais sur une source partielle : `GET /hotels/{id}/performance-summary`. Règles détaillées : `IMPORTED_DATA_IN_ENGINE.md` §2 et §5.
+
 ## 7. Calculs hors référentiel encore présents dans le code (inventaire du 11/12/2026)
 
 | Emplacement | Constat | Statut |
@@ -108,9 +112,10 @@ Indicateurs **non calculables aujourd'hui**, et donc à ne jamais afficher :
 | `src/components/reports/ReportsAndAutomationsHub.tsx` | Tableaux et exports figés (novembre 2026) présentés comme « données réelles en base » | **Corrigé** : bandeau « Démonstration : données fictives », toasts et libellés honnêtes. Page à reconstruire sur les données importées (phase 2). |
 | `src/components/market/MarketCalendarView.tsx` | ADR « suggéré » = ADR de base × multiplicateur d'intensité, ADR compset = ce montant × 1,06 : valeurs inventées | **Corrigé** : supprimés, renvoi au RM Decision Center |
 | `src/utils/marketDemand.ts` (TO « prévisionnel ») | TO dérivé de l'intensité événementielle par paliers codés en dur | **Requalifié** en « TO indicatif (heuristique) » partout où il s'affiche. Ce n'est pas une prévision ; à remplacer par la prévision baseline quand l'historique existera. |
-| `src/services/predictiveRevenueEngine.ts` (+ bouton de `RateIntelligenceView`) | Second moteur de prix, poids 50/30/20 et valeurs par défaut inventées (`|| 36` chambres, `|| 6` pickup, ADR projeté × 0,94) | Inactif aujourd'hui (aucun enregistrement source : `getRateIntelligenceRecords` renvoie `[]`). **À supprimer** en phase 2 : un seul moteur, celui de l'Edge Function. |
-| `src/services/rateIntelligenceService.ts` (`computeDEdgeReservations`, `computeDEdgePickup`) | Indicateurs « D-EDGE » fabriqués (taux d'annulation 4,5/8/11,2 %, 65 % prépayé, délai 28 j) | Sans appelant actif. À supprimer avec le chantier Connectivity Hub. |
-| `src/components/intelligence/RMPerformanceTrendChart.tsx` | Moyenne des ADR et RevPAR journaliers (faux) | Composant non monté. À réécrire avec `summarizePerformance` s'il est réutilisé. |
-| `src/components/forecast/ActualVsForecastRoomTypeChart.tsx` | Réalisé et prévision entièrement générés (sinus, bonus d'événement +55 €) | Composant non monté. À supprimer. |
+| `src/services/predictiveRevenueEngine.ts` (+ bouton de `RateIntelligenceView`) | Second moteur de prix, poids 50/30/20 et valeurs par défaut inventées (`|| 36` chambres, `|| 6` pickup, ADR projeté × 0,94) | **Supprimé** le 11/12/2026 avec son tiroir et son bouton : un seul moteur, celui de l'Edge Function. |
+| `src/services/rateIntelligenceService.ts` (`computeDEdgeReservations`, `computeDEdgePickup`), `lighthouseApiService.getLighthouseRatesForDate`, `dedgeConnectivityService.getDEdgeInventoryForDate` | Indicateurs « D-EDGE » et tarifs « Lighthouse » fabriqués à partir d'une graine de date | **Supprimés** le 11/12/2026 (aucun appelant). Les vrais indicateurs de réservation viennent de `GET performance-summary` (`IMPORTED_DATA_IN_ENGINE.md` §5). |
+| `src/components/intelligence/RMPerformanceTrendChart.tsx` | Moyenne des ADR et RevPAR journaliers (faux) | **Supprimé** (non monté). |
+| `src/components/forecast/ActualVsForecastRoomTypeChart.tsx` | Réalisé et prévision entièrement générés (sinus, bonus d'événement +55 €) | **Supprimé** (non monté). |
+| `src/services/lighthouseAnalysisEngine.ts` (`generateLighthouseAIAlerts`) | Troisième générateur de prix : règles codées en dur (BAR + 25 €, + 45 €, médiane − 5 €), avec un bouton « appliquer au RMS » dans la vue Lighthouse | **Supprimé** le 11/12/2026 : l'import Lighthouse ne produit plus d'alerte tarifaire. Le panneau d'alertes de la vue Lighthouse est désormais vide (retrait de l'écran par le fil d'audit produit). |
 | `src/components/intelligence/RevPARImpactSimulator.tsx` | ADR et scénario recalculés localement | Simulateur explicite ; à brancher sur `calculateAdr` / `calculateRevpar` lors de l'audit de page. |
-| `src/services/historicalDataService.ts` | ADR et RevPAR recalculés à l'import | Formules conformes ; à remplacer par les fonctions du référentiel lors du chantier import (autre fil en cours). |
+| `src/services/historicalDataService.ts` | ADR et RevPAR recalculés à l'import ; ADR mis à 0 quand aucune chambre n'est vendue | **Corrigé** : `calculateAdr` / `calculateRevpar` du référentiel ; ADR inconnu (affiché « — ») sans chambre vendue. |
