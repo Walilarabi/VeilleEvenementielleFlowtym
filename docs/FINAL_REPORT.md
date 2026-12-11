@@ -302,7 +302,7 @@ Commits de la mission sur `feat/flowtym-rms-next-generation` (du plus récent au
 
 | Commit | Objet |
 |---|---|
-| (ce lot) | docs : rapport final, GO/NO GO, guide utilisateur, rapport de tests §12 |
+| `4bb1f54` | docs : rapport final, GO/NO GO, guide utilisateur, rapport de tests §12 |
 | `2f7c871` | docs : architecture, déploiement, rollback ; guide intégré |
 | `b10134b` | perf : bancs reproductibles, carnet en un passage |
 | `5619273` | tests : 25 scénarios ; correctifs hiérarchie et réservation fantôme |
@@ -318,7 +318,7 @@ Commits de la mission sur `feat/flowtym-rms-next-generation` (du plus récent au
 | `34ec6ba` | recherche connectivité |
 | `0c5fa49`, `1792127`, `558fddb`, `64299e2` | phase 1 |
 
-Historique complet : `git log --oneline a849c3c..feat/flowtym-rms-next-generation`. Pull Request de revue : voir le message de livraison (brouillon vers `main`, à ne pas fusionner sans votre décision).
+Historique complet : `git log --oneline a849c3c..feat/flowtym-rms-next-generation`. Pull Request de revue : [PR #15](https://github.com/Walilarabi/VeilleEvenementielleFlowtym/pull/15), brouillon vers `main`, à ne pas fusionner sans votre décision. Version partageable de ce rapport : document Claude « FLOWTYM RMS — Rapport final et décision GO / NO GO ».
 
 ## 29. Procédure de déploiement
 
