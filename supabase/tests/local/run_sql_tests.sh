@@ -15,3 +15,6 @@ for f in supabase/migrations/*.sql; do echo "migration: $f"; run "$f"; done
 out=$(psql -v ON_ERROR_STOP=1 -q -At -d "${DB}" -f supabase/tests/rate_planning_rls.sql)
 echo "$out"
 echo "$out" | grep -q "RATE_PLANNING_RLS_OK"
+out=$(psql -v ON_ERROR_STOP=1 -q -At -d "${DB}" -f supabase/tests/recommendation_reproposal.sql)
+echo "$out"
+echo "$out" | grep -q "RECOMMENDATION_REPROPOSAL_OK"
