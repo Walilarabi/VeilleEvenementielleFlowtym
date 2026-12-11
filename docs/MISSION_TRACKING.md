@@ -22,7 +22,7 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 | 10. Import de fichiers et saisie manuelle | **Fait (11/12), testé sur synthétique ; formats réels Topsys réservations et D-EDGE à valider** | `docs/MANUAL_DATA_INGESTION.md` |
 | 11–12. n8n, réconciliation | **Préparé (11/12)** : 3 workflows n8n importables jamais exécutés dans n8n ; réconciliation réservations / carnet / tarifs concurrents testée sur synthétique | `docs/N8N_WORKFLOWS.md`, `docs/DATA_RECONCILIATION.md` |
 | 13. Référentiel KPI | **Référentiel unique établi (11/12)** ; branché sur les réservations importées et le budget (`performance-summary`) ; second moteur et KPI fabriqués sans appelant supprimés | `docs/KPI_DICTIONARY.md`, `docs/IMPORTED_DATA_IN_ENGINE.md` |
-| 14 | Non commencé | |
+| 14. Veille événementielle et intelligence de marché | **Fait (11/12), synthétique uniquement** : origine réelle des événements établie, vérification de source simulée et agent Gemini supprimés, calendrier scolaire officiel (plus d'extrapolation), chaîne de propositions sourcées + publication super_admin, signal v3.2, tension sur le carnet. Migration `20261211213000` **non appliquée** | `docs/EVENT_INTELLIGENCE.md` |
 | 15. Revenue Cockpit | **Flowboard transformé en cockpit (11/12)** | `docs/REVENUE_COCKPIT.md` |
 | 16 | Non commencé | |
 | 17. Sécurité et architecture multi-hôtels | **Audit fait et correctifs écrits (11/12)** : 1 défaut critique dans les migrations (journal des décisions sans RLS), rôle `integration`, garde des décisions, limitation de débit, secrets ; scénario 25 prouvé en local. Migration `20261211230000` **non appliquée** ; base réelle non vérifiée | `docs/SECURITY_AUDIT.md` |
@@ -100,6 +100,11 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Preuve du scénario 25 : `supabase/tests/multi_hotel_isolation.sql` (dans la CI).
 - Ouvert : droits par hôtel pour les revenue managers de groupes, journal des changements de rôles, CSP, limites de lecture, sauvegardes non vérifiées.
 
+### 11/12/2026 — Phase 14 (veille événementielle et intelligence de marché)
+- Constat : aucun chemin d'entrée des événements dans l'application (boutons factices), vérification de source simulée (« HTTP 200, 99 % »), agent Gemini et événements Paris 2027 en code mort, vacances 2027-28 extrapolées et dates 2026 zone C fausses, tension de marché inventée, signal événement qui pouvait baisser la demande. Détail : `docs/EVENT_INTELLIGENCE.md` §1.
+- Fait : calendrier officiel FR sourcé, propositions d'événements avec preuves obligatoires (liens d'IA générative refusés), publication par `super_admin` (RPC, migration `20261211213000`), signal événement `pricing_v3_2_room_type` avec fenêtre d'impact et exclusions, écrans de veille regroupés avec une file de validation, tension calculée sur prévision/carnet.
+- Non validé : aucune donnée réelle, échelles conventionnelles, effet vacances non mesuré, temps de trajet non calculé, import Excel d'événements non reconstruit.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
@@ -126,3 +131,4 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - **Sécurité (phase 17)** : exécuter `scripts/security/live_security_check.sql` dans le SQL Editor (lecture seule) et transmettre le résultat ; si la requête 2 renvoie une ligne, appliquer le correctif minimal de `docs/SECURITY_AUDIT.md` §1. Appliquer `20261211230000` après les autres migrations, sur branche ou préproduction d'abord. Vérifier l'inscription publique désactivée, l'offre de sauvegarde, et décider des droits par hôtel pour les groupes (`SECURITY_AUDIT.md` §8).
 - Fournir l'export D-EDGE réservations (ou un historique PMS) pour permettre pickup, prévisions et backtests.
 - Donner accès au projet Supabase `aliploqizujgovnlgjvg` au connecteur, ou créer une branche/preprod, pour vérifier l'état live et tester les migrations hors production.
+- **Phase 14** : appliquer `20261211213000_event_suggestion_publication.sql` après `20261211190000` (même branche/preprod) ; désigner au moins un compte `super_admin` pour publier les événements ; configurer `event_impact_v1` et, si souhaité, `pricing_v1.event_signal` pour Folkestone Opéra.

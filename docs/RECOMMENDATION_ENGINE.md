@@ -1,6 +1,6 @@
 # FLOWTYM RMS — Moteur de recommandation tarifaire
 
-Version : `pricing_v3_1_room_type` (11/12/2026). Remplace `pricing_v3_room_type` (ajout du repli « hôtel entier » et des données importées, voir `IMPORTED_DATA_IN_ENGINE.md`), lui-même successeur de `pricing_v2_room_type`.
+Version : `pricing_v3_2_room_type` (11/12/2026) : signal événement revu, voir `EVENT_INTELLIGENCE.md` §4 (un événement ne baisse jamais la demande, fenêtre d'impact, exclusions, veille périmée) et contexte calendrier officiel en preuve, de poids 0. Précédente : `pricing_v3_1_room_type`, qui remplaçait `pricing_v3_room_type` (ajout du repli « hôtel entier » et des données importées, voir `IMPORTED_DATA_IN_ENGINE.md`), lui-même successeur de `pricing_v2_room_type`.
 Code : `supabase/functions/revenue-api/_shared/pricingEngine.ts` (moteur pur) et `roomTypeRecommendationEngine.ts` (score et garde-fous), appelés par la route `POST /hotels/{id}/recommendations-v2-generate` de l'Edge Function `revenue-api`.
 Indicateurs utilisés : `docs/KPI_DICTIONARY.md`.
 
@@ -40,7 +40,7 @@ Un signal absent, périmé ou incohérent vaut **inconnu** (`null`) avec une rai
 |---|---|---|
 | **Occupation** | Repli « hôtel entier » sans carnet ni inventaire par typologie (`level: "hotel"`, désactivable par `occupancy_hotel_level_fallback: false`). Avec courbe de montée en charge (`occupancy_pace_curve`) : 50 + 50 × (TO − TO attendu au délai) / `occupancy_pace_scale_points` (20 pts par défaut). Sans courbe : TO brut, **seulement à J-7 ou moins** (`raw_occupancy_max_lead_days`). TO = OTB / capacité de la typologie (sinon dérivé de l'inventaire PMS). | `inventory_reservation_conflict`, `no_fresh_occupancy`, `stay_date_in_past`, `lead_time_beyond_pace_curve`, `occupancy_not_lead_time_adjusted` |
 | **Pickup** | Pickup net J-1/J-3/J-7 par **différence de photos horodatées** du carnet ; à défaut, lignes de pickup importées (fenêtres 24/72/168 h, niveau total). Exprimé en % de la capacité de la typologie, comparé au pickup que la courbe de montée en charge prévoit déjà sur la fenêtre ; score = 50 + 50 × (pickup % − attendu %) / échelle de la fenêtre ; moyenne pondérée des fenêtres. | `no_fresh_pickup` |
-| **Événements** | Score RM maximal des événements **validés** couvrant la nuitée (le nombre d'événements simultanés est conservé dans la preuve). | `no_validated_event` |
+| **Événements** | 50 + score RM × facteur / 2, maximum des impacts **validés** (avant `asOf`, non annulés, dates confirmées, confiance suffisante) dont la fenêtre d'impact couvre la nuitée ; détail et exclusions dans la preuve. Absence = 50 seulement si la veille est récente et `absence_is_neutral`. Paramètres : `pricing_v1.event_signal` (`EVENT_INTELLIGENCE.md` §4). | `no_validated_event`, `event_watch_stale` |
 | **Concurrence** | Médiane des derniers tarifs frais par concurrent (au moins `minimum_compset_hotels`), comparée au tarif de la **typologie de référence** (`compset_reference_room_type_code`, sinon le plus bas BAR de la date) : 50 + 50 × écart % / `compset_gap_scale_pct`. Le même signal s'applique à toutes les typologies. | `no_fresh_competitor_rates`, `not_enough_competitors`, `no_reference_room_type_rate` |
 | **Demande marché** | Indice de demande Lighthouse (0–100), dernière observation fraîche pour le canal, la durée et le nombre d'occupants configurés. | `no_fresh_market_demand` |
 

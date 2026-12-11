@@ -34,4 +34,4 @@ Horizon 30 jours, propositions en attente seulement. Une nuit est signalée si :
 
 - Aucune valeur par défaut n'est pré-remplie dans le formulaire : l'audit demandait des « valeurs par défaut justifiées », mais la doctrine du moteur refuse toute valeur inventée tant qu'aucun historique réel ne la justifie. Les seuls défauts sont ceux déjà documentés par le moteur.
 - Sur les données synthétiques, le moteur signale beaucoup de dates (180 propositions en attente sur 90 jours) : le cockpit les trie, il ne les filtre pas.
-- Non traités : regroupement des trois entrées « veille » en une seule, tension de marché sans carnet, compteurs de la Veille événementielle (`holidaysCount` codé en dur), file des impacts d'événements à valider, Veille géographique toujours vide, vue carte mobile de Décisions RM, grille 21 colonnes à migrer.
+- Traités ensuite en phase 14 (`EVENT_INTELLIGENCE.md`) : tension sur le carnet, compteurs, file de validation, Veille géographique retirée. Non traités : vue carte mobile de Décisions RM, grille 21 colonnes à migrer.

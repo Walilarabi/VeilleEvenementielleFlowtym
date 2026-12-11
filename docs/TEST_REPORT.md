@@ -205,3 +205,15 @@ Base PostgreSQL 16 locale jetable (fondation + 31 migrations), données synthét
 - `scripts/security/live_security_check.sql` exécuté sur la base locale corrigée : aucune anomalie.
 - `npm test` : 161 tests, 161 réussis (+2 : rôle `integration` sur l'API v1, 429). `npm run lint` : aucune erreur. `deno check` (Deno 2.9.9) : réussi. `npx vite build` : réussi. Spec OpenAPI régénérée (429 sur le dépôt, 403 sur la réconciliation).
 - Non testé : Edge Function contre PostgREST avec un compte `integration`, en-têtes `vercel.json` sur une preview, base réelle.
+
+## 11. Veille événementielle et intelligence de marché, phase 14 (11/12/2026)
+
+Données synthétiques uniquement ; rien n'a été exécuté contre la base Supabase réelle. Exécuté après fusion avec le lot sécurité (`3a602b6`).
+
+- `npm test` : 178 tests, 178 réussis (dont 17 dans `src/domain/eventIntelligence.test.ts` : calendrier officiel, ponts et veilles, signal événement, exclusions, veille périmée, intégration moteur, validation des propositions, tension de marché).
+- `npm run lint` (tsc) : aucune erreur. `npx vite build` : réussi. `deno check supabase/functions/revenue-api/index.ts` : réussi.
+- Suite SQL locale (PostgreSQL 16, fondation + migrations dont `20261211213000` et `20261211230000`) : `RATE_PLANNING_RLS_OK`, `RECOMMENDATION_REPROPOSAL_OK`, `MANUAL_INGESTION_RLS_OK`, `SUPERSEDED_VERSIONS_OK`, `EVENT_SUGGESTION_PUBLICATION_OK`, `MULTI_HOTEL_ISOLATION_OK`.
+- Défaut trouvé par le test SQL et corrigé : une proposition sans preuve était publiée (`jsonb_typeof(NULL)` renvoie NULL).
+- Backtest synthétique (`npx tsx scripts/backtest.ts --synthetic`) avant / après le signal v3.2 : identique (252 cellules ; hausses 73 dont 16 justes, baisses 45 dont 40 justes, 2 fortes demandes manquées, 0 inversion). Les événements synthétiques ont des scores de 80 à 95 : ce backtest ne teste pas le cas des événements faibles, couvert par les tests unitaires.
+- Non testé : parcours navigateur de la file de validation et du formulaire de proposition, Edge Function contre PostgREST, base réelle.
+
