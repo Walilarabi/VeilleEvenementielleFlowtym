@@ -16,11 +16,11 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 | 1. Récupération Google AI Studio et consolidation | **Socle établi, récupération partielle** | `docs/GOOGLE_AI_STUDIO_RECOVERY.md` |
 | 2. Audit produit exhaustif | Non commencé | |
 | 3. Design premium | Non commencé | |
-| 4. Moteur de recommandation | Analysé partiellement (audit du 15/11) | `docs/RMS_INTEGRAL_CTO_AUDIT.md` §6 |
+| 4. Moteur de recommandation | **Refondu (pricing_v3_room_type, 11/12), validé sur synthétique uniquement** | `docs/RECOMMENDATION_ENGINE.md` |
 | 5–7. Recherche connectivité Lighthouse, D-EDGE, PMS | **Fait (documentaire, 11/12)** | `docs/LIGHTHOUSE_INTEGRATION.md`, `docs/DEDGE_INTEGRATION.md`, `docs/PMS_INTEGRATION_MATRIX.md` |
 | 8–9. Connectivity Hub, UI connectivité | Non commencé ; ordre d'intégration recommandé dans la matrice PMS §4 | |
 | 10–12. Mode manuel, n8n, réconciliation | Imports Lighthouse et planning PMS existants dans le socle | |
-| 13. Référentiel KPI | `src/domain/revenueMetrics.ts` testé, à étendre | |
+| 13. Référentiel KPI | **Référentiel unique établi (11/12)** ; calculs hors référentiel inventoriés | `docs/KPI_DICTIONARY.md` |
 | 14–19 | Non commencé | |
 
 ## Journal
@@ -44,11 +44,18 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Aucun envoi vers PMS ou channel manager ; la décision sur les recommandations reste dans le RM Decision Center.
 - Tests : 50/50, test SQL RLS + contre-tests, parcours navigateur (voir `docs/TEST_REPORT.md` §3).
 
+### 11/12/2026 — Phases 4 et 13 (moteur de recommandation, référentiel KPI)
+- Référentiel KPI unique `supabase/functions/revenue-api/_shared/kpi.ts`, partagé Edge Function et frontend : pickup J-1/J-3/J-7 par photos horodatées, brut/net, agrégats sans moyenne de ratios.
+- Moteur extrait en fonction pure rejouable (`pricingEngine.ts`), 9 défauts corrigés dont 3 à fort impact métier : concurrence comparée au tarif de chaque typologie (baisse systématique des suites), TO brut lointain lu comme demande faible, génération bloquée après la première décision.
+- Migration additive `20261211150000_recommendation_reproposal_after_decision.sql` : **écrite et testée en local, non appliquée**.
+- Harnais de backtest en boucle ouverte + jeu synthétique étiqueté ; aucun backtest réel possible (aucune réservation en base).
+- KPI fabriqués retirés ou requalifiés : page Rapports (données figées présentées comme réelles), calendrier marché (ADR et ADR compset inventés, TO heuristique).
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
 2. **Ingestion des données réelles** de Folkestone Opéra (planning Topsys, Lighthouse, puis D-EDGE réservations) dans un environnement Supabase isolé (branche ou preprod), pour disposer enfin de données exploitables.
-3. **Moteur de recommandation** : corriger la granularité date × typologie × plan identifiée le 15/11, séparer score de couverture et confiance.
+3. ~~Moteur de recommandation~~ : **refondu le 11/12**. Restent : calibrage sur l'historique réel (courbe de montée en charge, échelles), suppression du second moteur `predictiveRevenueEngine.ts`, reconstruction de la page Rapports sur les données importées.
 4. **Audit produit page par page** (phase 2) avec captures, en partant de ce socle.
 5. **Connectivity Hub** et page connectivité : reprendre l'UI des connecteurs de `main` sans leurs états simulés.
 
@@ -58,6 +65,7 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 
 - Connectivité (détail dans `docs/PMS_INTEGRATION_MATRIX.md` §5) : savoir si le Topsys du pilote est la version « My apaleo » ; demander l'accord écrit d'affichage et le prix de l'add-on API à Lighthouse ; ouvrir une demande de partenariat RMS D-EDGE ; contacter Medialog, THAÏS et Septeo.
 
+- Appliquer `20261211150000_recommendation_reproposal_after_decision.sql` sur la même branche Supabase/preprod, puis renseigner dans `pricing_v1` une courbe `occupancy_pace_curve` et `pickup_scale_pct_of_capacity` (voir `docs/RECOMMENDATION_ENGINE.md` §8).
 - Restreindre ou régénérer la clé Google Maps exposée dans l'historique public, puis la fournir via `VITE_GOOGLE_MAPS_API_KEY` dans Vercel.
 - Vérifier dans Vercel quelle branche est configurée comme production pour `mon-flowtym-rms`.
 - Activer la protection contre les mots de passe compromis dans Supabase Auth.

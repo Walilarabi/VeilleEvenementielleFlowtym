@@ -70,3 +70,23 @@ Toutes les vérifications ci-dessous ont été exécutées localement le 11/12/2
 CI GitHub verte sur `228a389` (run 48846372785) : jobs `validate` et `sql-migrations` réussis, le log affiche `RATE_PLANNING_RLS_OK`.
 
 Non vérifié : comportement sur le projet Supabase réel, données réelles.
+
+## 4. Moteur de recommandation `pricing_v3_room_type` et référentiel KPI (11/12/2026)
+
+Vérifications exécutées localement le 11/12/2026, uniquement sur données **synthétiques** clairement étiquetées. Aucune donnée hôtelière réelle, aucun appel au Supabase réel.
+
+| Contrôle | Résultat |
+|---|---|
+| `npm test` | **78/78** réussis (50 existants + 10 référentiel KPI + 15 moteur + 3 backtest) |
+| `tsc --noEmit` | OK |
+| `npm run build` | OK |
+| `deno check supabase/functions/revenue-api/index.ts` (Deno 2.9.9, exécuté localement pour la première fois) | OK |
+| Base vierge PostgreSQL 16 + 28 migrations | Appliquées sans erreur ; `20261211150000` rejouée une seconde fois : idempotente |
+| `supabase/tests/rate_planning_rls.sql` | `RATE_PLANNING_RLS_OK` (non régression) |
+| `supabase/tests/recommendation_reproposal.sql` | `RECOMMENDATION_REPROPOSAL_OK` |
+| Contre-test : même test SQL sans la migration `20261211150000` | Échec attendu : « A recommendation for this room type, rate plan and date has already been decided » (le défaut corrigé est bien reproduit) |
+| Contre-test : index partiel, second insert direct en attente pour une même cellule | Refusé (`unique_violation`) |
+| Backtest synthétique `npx tsx scripts/backtest.ts --synthetic` | 252 cellules ; voir les chiffres et leur limite dans `docs/RECOMMENDATION_ENGINE.md` §7.2 |
+| CI GitHub, run 48850090239 sur `a447b10` | **Succès** : `validate` (78 tests, tsc, deno check, build, audit) et `sql-migrations` (`RATE_PLANNING_RLS_OK`, `RECOMMENDATION_REPROPOSAL_OK`) |
+
+Non vérifié : génération réelle via l'Edge Function déployée (la route n'a été exercée qu'au travers du moteur pur et de `deno check`), comportement sur le projet Supabase réel, backtest sur données réelles (inexistantes à ce jour). Aucun test n'a été supprimé ni désactivé.
