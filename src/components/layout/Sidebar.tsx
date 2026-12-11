@@ -12,7 +12,6 @@ import {
   Users,
   LogOut,
   Sparkles,
-  MapPin,
   CalendarRange,
   ClipboardCheck,
 } from 'lucide-react';
@@ -74,7 +73,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'forecast', label: 'Prévisions de demande', icon: TrendingUp },
     { id: 'market', label: 'Analyse du marché', icon: Gauge },
     { id: 'calendar', label: 'Veille Événementielle', icon: Calendar },
-    { id: 'geo', label: 'Veille géographique', icon: MapPin },
+    // « Veille géographique » retirée du menu le 11/12/2026 : écran vide (placeholder). Distance et périmètre
+    // sont calculés par événement dans la Veille événementielle (score de proximité).
     { id: 'sources', label: 'Données & Inventaire', icon: Database },
     { id: 'connectivity', label: 'Connectivité', icon: Zap },
     { id: 'reports', label: 'Rapports', icon: FileText },

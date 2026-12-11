@@ -4,6 +4,8 @@ import {
 } from "./_shared/forecast.ts";
 import { estimatePairedPriceElasticity } from "./_shared/priceElasticity.ts";
 import { ENGINE_VERSION, generateRoomTypeRecommendations, parsePricingConfig } from "./_shared/pricingEngine.ts";
+import { schoolZoneForCity } from "./_shared/frenchCalendar.ts";
+import { normalizeCountry, normalizeEventTitle, validateEventSuggestion } from "./_shared/eventSuggestion.ts";
 import {
   buildDailyActuals, buildReservationSourceReport, compareWithBudget, deriveReservationSnapshots, selectComparableCompetitorRates,
   selectMarketDemandObservations, selectReservationSnapshotOrigin, summarizeRealisedHistory, summarizeReservationPerformance,
@@ -19,7 +21,7 @@ const cors = {
 };
 
 type Profile = { id: string; organization_id: string | null; role: string; email: string | null };
-type Hotel = { id: string; organization_id: string; name: string; room_count: number | null; timezone: string; currency: string; rate_floor: number | null; rate_ceiling: number | null; max_rate_change_pct: number | null; lat: number | null; lng: number | null; segment: string | null };
+type Hotel = { id: string; organization_id: string; name: string; room_count: number | null; timezone: string; currency: string; rate_floor: number | null; rate_ceiling: number | null; max_rate_change_pct: number | null; lat: number | null; lng: number | null; segment: string | null; city?: string | null; country?: string | null };
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: cors });
@@ -75,7 +77,7 @@ async function getProfile(supabase: any, userId: string): Promise<Profile | null
 async function getHotel(supabase: any, hotelId: string): Promise<Hotel | null> {
   const { data, error } = await supabase
     .from("hotels")
-    .select("id,organization_id,name,room_count,timezone,currency,rate_floor,rate_ceiling,max_rate_change_pct,lat,lng,segment")
+    .select("id,organization_id,name,room_count,timezone,currency,rate_floor,rate_ceiling,max_rate_change_pct,lat,lng,segment,city,country")
     .eq("id", hotelId).maybeSingle();
   if (error || !data) return null;
   return data as Hotel;
@@ -333,6 +335,19 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
 
   if (req.method === "GET" && actionPath === "performance-summary") {
     return await performanceSummary(supabase, hotel, url);
+  }
+
+  // Veille événementielle : propositions sourcées de l'hôtel (docs/EVENT_INTELLIGENCE.md).
+  if (req.method === "GET" && actionPath === "events/suggestions") {
+    const status = url.searchParams.get("status") ?? "pending";
+    if (!["pending","approved","dismissed","all"].includes(status)) return fail("status : pending, approved, dismissed ou all");
+    let query = supabase.from("event_suggestions")
+      .select("id,proposed_event,source_url,review_status,review_reason,reviewed_at,published_occurrence_id,created_at")
+      .eq("hotel_id",hotelId).order("created_at",{ascending:false}).limit(200);
+    if (status !== "all") query = query.eq("review_status",status);
+    const { data, error } = await query;
+    if (error) return fail("Lecture des propositions d'événements impossible",400,error.message);
+    return json({ ok: true, hotelId, canPublish: profile.role === "super_admin", data });
   }
 
   if (req.method !== "POST") return fail("Route inconnue", 404);
@@ -778,6 +793,43 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       onTheBooksFloor:{datesWithOtb:otbContext.byDate.size,origin:otbContext.origin,capacitySource:otbContext.capacitySource}},201);
   }
 
+  if (actionPath === "events/suggestions") {
+    const nowIso = new Date().toISOString();
+    const checked = validateEventSuggestion(body, nowIso);
+    if (!checked.ok) return json({ ok: false, error: "Proposition refusée : preuves ou champs invalides", details: checked.errors }, 422);
+    const proposal = { ...checked.value, normalized_title: normalizeEventTitle(checked.value.title), submitted_by: profile.id, submitted_at: nowIso };
+    const { data: duplicate } = await supabase.from("event_suggestions").select("id")
+      .eq("hotel_id",hotelId).eq("review_status","pending")
+      .eq("proposed_event->>normalized_title",proposal.normalized_title).eq("proposed_event->>start_date",proposal.start_date).maybeSingle();
+    if (duplicate) return fail("Une proposition identique (titre et date de début) attend déjà la publication",409,duplicate.id);
+    const { data, error } = await supabase.from("event_suggestions").insert({
+      organization_id: hotel.organization_id, hotel_id: hotelId, proposed_event: proposal,
+      source_url: proposal.evidence[0].source_url, confidence_score: null, review_status: "pending",
+    }).select("id,review_status,created_at").single();
+    if (error) return fail("Enregistrement de la proposition impossible",400,error.message);
+    return json({ ok: true, data, nextStep: "Publication au catalogue par un super-administrateur, puis score d'impact et validation humaine" },201);
+  }
+
+  if (actionPath === "events/suggestions/publish") {
+    if (typeof body.suggestionId !== "string") return fail("suggestionId obligatoire");
+    const { data: suggestion } = await supabase.from("event_suggestions").select("id").eq("id",body.suggestionId).eq("hotel_id",hotelId).maybeSingle();
+    if (!suggestion) return fail("Proposition introuvable pour cet hôtel",404);
+    const { data, error } = await supabase.rpc("publish_event_suggestion",{ p_suggestion_id: body.suggestionId });
+    if (error) return fail("Publication impossible",error.code === "42501" ? 403 : 409,error.message);
+    const row = Array.isArray(data) ? data[0] : data;
+    return json({ ok: true, data: row, nextStep: "Calculer le score d'impact (events/score) puis valider" },201);
+  }
+
+  if (actionPath === "events/suggestions/dismiss") {
+    if (typeof body.suggestionId !== "string" || typeof body.reason !== "string" || !body.reason.trim()) return fail("suggestionId et reason obligatoires");
+    const { data, error } = await supabase.from("event_suggestions")
+      .update({ review_status: "dismissed", reviewed_by: profile.id, reviewed_at: new Date().toISOString(), review_reason: body.reason.trim().slice(0,500) })
+      .eq("id",body.suggestionId).eq("hotel_id",hotelId).eq("review_status","pending").select("id,review_status").maybeSingle();
+    if (error) return fail("Rejet impossible",400,error.message);
+    if (!data) return fail("Proposition introuvable ou déjà traitée",404);
+    return json({ ok: true, data, reason: body.reason.trim() });
+  }
+
   if (actionPath === "events/decisions") {
     const occurrenceId=body.occurrenceId,action=body.action,reasonCode=body.reasonCode,reasonText=body.reasonText;
     if (typeof occurrenceId!=="string" || typeof action!=="string" || !["validate","dismiss"].includes(action) || typeof reasonCode!=="string" || !reasonCode.trim()) {
@@ -830,7 +882,10 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
     const durationDays=Math.max(1,Math.round((Date.parse(occurrence.end_date+"T00:00:00Z")-Date.parse(occurrence.start_date+"T00:00:00Z"))/86400000)+1);
     const attendance=numberOrNull(occurrence.attendance_estimate) ?? numberOrNull(event.expected_attendance);
     const evidence=(event.event_evidence??[]).filter((e:any)=>e.verified_at && numberOrNull(e.trust_score)!==null);
-    const notoriety=evidence.length ? evidence.reduce((sum:number,e:any)=>sum+Number(e.trust_score),0)/evidence.length : null;
+    // Fiabilité moyenne des preuves (barème par type de source). Ce n'est PAS la notoriété de l'événement :
+    // avant le 11/12/2026 elle alimentait la composante « notoriété », ce qui comptait deux fois les preuves.
+    const sourceTrust=evidence.length ? evidence.reduce((sum:number,e:any)=>sum+Number(e.trust_score),0)/evidence.length : null;
+    const notoriety:number|null=null;
     const recurrence=event.recurrence_frequency ? numberOrNull(cfg.recurrence_scores[event.recurrence_frequency]) : null;
     const segmentFit=hotel.segment && cfg.segment_fit_by_category
       ? numberOrNull(cfg.segment_fit_by_category[hotel.segment]?.[event.category]) : null;
@@ -876,7 +931,7 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
     const score=componentCount>=Number(cfg.minimum_components) && coverage>=Number(cfg.minimum_weight_coverage_pct)
       ? Math.round(available.reduce((sum,k)=>sum+Number(weights[k])*Number(components[k]),0)/coveredWeight)
       : null;
-    const scoreComponents={...components,weights,coveredWeight,totalWeight,componentCount,coverageScore:coverage,historicalDemandMethod:"same_weekday_within_7_days_in_prior_1_to_3_years",historicalDemandSampleCount:historicalOccupancies.length,extraNightsStatus:"not_computed_no_verified_historical_lift_model"};
+    const scoreComponents={...components,weights,coveredWeight,totalWeight,componentCount,coverageScore:coverage,historicalDemandMethod:"same_weekday_within_7_days_in_prior_1_to_3_years",historicalDemandSampleCount:historicalOccupancies.length,extraNightsStatus:"not_computed_no_verified_historical_lift_model",notorietyStatus:"not_measured_no_independent_source",sourceTrustAvg:sourceTrust===null?null:Math.round(sourceTrust),distanceKm:Math.round(distance*100)/100};
     const sourceEvidence=[...evidence.map((e:any)=>({sourceName:e.source_name,sourceUrl:e.source_url,trustScore:e.trust_score,verifiedAt:e.verified_at})),{type:"hotel_historical_demand",sampleCount:historicalOccupancies.length,method:"same weekday within ±7 days in prior 1–3 years",sourceStatus:"real_or_imported"}];
     const {data:existing,error:existingError}=await supabase.from("event_hotel_impacts")
       .select("id,impact_status").eq("hotel_id",hotelId).eq("occurrence_id",occurrenceId).maybeSingle();
@@ -890,7 +945,7 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       recurrence_score:components.recurrence,capacity_score:components.capacity,
       notoriety_score:components.notoriety,extra_nights_score:null,segment_fit_score:components.segment_fit,
       historical_demand_score:components.historical_demand,historical_demand_sample_count:historicalOccupancies.length,
-      source_confidence_score:coverage,score_components:scoreComponents,source_evidence:sourceEvidence,
+      source_confidence_score:sourceTrust===null?null:Math.round(sourceTrust),score_components:scoreComponents,source_evidence:sourceEvidence,
       final_rm_score:score,confidence_score:coverage,estimated_demand_lift_pct:null,estimated_adr_lift_pct:null,
       recommended_action:score===null?"À compléter — preuves ou composants insuffisants":"À valider par le Revenue Manager",
       impact_status:"to_review",calculated_at:new Date().toISOString(),
@@ -1086,7 +1141,7 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       compRatesPromise,
       marketDemandPromise,
       supabase.from("event_hotel_impacts")
-        .select("final_rm_score,occurrence_id,event_occurrences!event_hotel_impacts_occurrence_id_fkey(start_date,end_date)")
+        .select("final_rm_score,confidence_score,distance_km,reviewed_at,occurrence_id,event_id,source_evidence,events(title,category,status),event_occurrences!event_hotel_impacts_occurrence_id_fkey(start_date,end_date,date_status)")
         .eq("hotel_id",hotelId).eq("impact_status","validated")
         // Événement qui chevauche la période (pas seulement contenu dedans).
         .lte("event_occurrences.start_date",end).gte("event_occurrences.end_date",start)
@@ -1111,10 +1166,18 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
 
     const eventImpacts = (impactResult.data ?? []).flatMap((row:any) => {
       const occurrence = row.event_occurrences;
+      const sources = Array.isArray(row.source_evidence) ? row.source_evidence.filter((e:any)=>typeof e?.sourceUrl==="string") : [];
       return occurrence?.start_date && occurrence?.end_date
-        ? [{ final_rm_score: row.final_rm_score, start_date: occurrence.start_date, end_date: occurrence.end_date }]
+        ? [{ final_rm_score: row.final_rm_score, start_date: occurrence.start_date, end_date: occurrence.end_date,
+            occurrence_id: row.occurrence_id, event_id: row.event_id, title: row.events?.title ?? null, category: row.events?.category ?? null,
+            event_status: row.events?.status ?? null, date_status: occurrence.date_status ?? null, reviewed_at: row.reviewed_at ?? null,
+            confidence_score: row.confidence_score, distance_km: row.distance_km, source_count: sources.length }]
         : [];
     });
+    // Fraîcheur de la veille : dernière décision humaine (validation ou rejet) sur un impact de l'hôtel.
+    const {data:lastWatchReview} = await supabase.from("event_hotel_impacts").select("reviewed_at")
+      .eq("hotel_id",hotelId).not("reviewed_at","is",null).lte("reviewed_at",asOf)
+      .order("reviewed_at",{ascending:false}).limit(1).maybeSingle();
 
     // Données importées ou saisies (migration 20261211170000) : réservations détaillées,
     // tarifs concurrents et demande marché. Chaque apport est tracé dans la preuve.
@@ -1193,6 +1256,8 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       competitorRates: [...(compRateResult.data ?? []), ...(manualComp?.rows ?? [])] as any,
       marketObservations: [...(marketResult.data ?? []), ...(config.marketDemand ? manualMarket.rows : [])] as any,
       eventImpacts,
+      eventWatchReviewedAt: lastWatchReview?.reviewed_at ?? null,
+      calendar: { country: normalizeCountry(hotel.country), schoolZone: schoolZoneForCity(hotel.city) },
       decisions: (decisionResult.data ?? []) as any,
       allowedSourceStatuses: ["live","imported"],
       provenance,

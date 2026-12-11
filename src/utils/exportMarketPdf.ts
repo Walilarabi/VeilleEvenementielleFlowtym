@@ -11,7 +11,7 @@ export interface ExportMarketPdfParams {
     forteCount: number;
     moyenneCount: number;
     faibleCount: number;
-    avgOccupancy: number;
+    avgOccupancy: number | null;
   };
   catchmentZone: string;
   catchmentScope: string;
@@ -187,10 +187,10 @@ export function exportMarketDemandReportPDF({
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7);
   doc.setTextColor(76, 29, 149); // violet-900
-  doc.text('TO PRÉVISIONNEL MOYEN', kpi4X + 3, currentY + 4.5);
+  doc.text("REMPLISSAGE MOYEN (CARNET / PRÉVISION)", kpi4X + 3, currentY + 4.5);
   doc.setFontSize(12);
   doc.setTextColor(124, 58, 237); // violet-600
-  doc.text(`${stats.avgOccupancy}%`, kpi4X + 3, currentY + 10.5);
+  doc.text(stats.avgOccupancy === null ? '—' : `${stats.avgOccupancy}%`, kpi4X + 3, currentY + 10.5);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(6.5);
   doc.setTextColor(91, 33, 182);

@@ -30,8 +30,9 @@ interface CalendarControlsProps {
   viewMode: 'calendar' | 'table';
   onToggleViewMode: (mode: 'calendar' | 'table') => void;
   onOpenAddModal: () => void;
-  onOpenImportModal: () => void;
-  onDownloadTemplate: () => void;
+  /** Absent tant qu'aucun import d'événements sourcés n'existe : le bouton n'est pas affiché. */
+  onOpenImportModal?: () => void;
+  onDownloadTemplate?: () => void;
   onExportData: () => void;
   onExportPDF?: () => void;
   onResetFilters: () => void;
@@ -216,6 +217,7 @@ export const CalendarControls: React.FC<CalendarControlsProps> = ({
             <span>Ajouter un événement</span>
           </button>
 
+          {onOpenImportModal && (
           <button
             onClick={onOpenImportModal}
             className="inline-flex items-center gap-1.5 px-3 py-1.8 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors"
@@ -223,7 +225,9 @@ export const CalendarControls: React.FC<CalendarControlsProps> = ({
             <Upload className="w-3.5 h-3.5 text-slate-500" />
             <span>Importer (Excel)</span>
           </button>
+          )}
 
+          {onDownloadTemplate && (
           <button
             onClick={onDownloadTemplate}
             className="inline-flex items-center gap-1.5 px-3 py-1.8 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl transition-colors"
@@ -232,6 +236,7 @@ export const CalendarControls: React.FC<CalendarControlsProps> = ({
             <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500" />
             <span>Modèle Excel</span>
           </button>
+          )}
 
           <button
             onClick={onExportData}

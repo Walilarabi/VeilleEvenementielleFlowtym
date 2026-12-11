@@ -4,6 +4,7 @@
  */
 
 import { SchoolHolidayPeriod, CountryHolidayConfig } from '../types/schoolHolidays';
+import { OFFICIAL_SCHOOL_HOLIDAYS, frenchPublicHolidays, type OfficialSchoolHoliday } from '../../supabase/functions/revenue-api/_shared/frenchCalendar';
 
 // Configuration complète des pays avec zones scolaires et sources officielles
 export const INITIAL_COUNTRIES: CountryHolidayConfig[] = [
@@ -240,7 +241,8 @@ export const ADDITIONAL_COUNTRIES_AVAILABLE: CountryHolidayConfig[] = [
 
 // Périodes officielles des vacances scolaires (2026, 2027, 2028)
 // Correspondant EXACTEMENT au calendrier de référence présenté dans la capture
-export const INITIAL_SCHOOL_HOLIDAYS_2026: SchoolHolidayPeriod[] = [
+/** Saisie historique d'origine (Google AI Studio). France : remplacée par le calendrier officiel ; autres pays : non vérifiés. */
+const LEGACY_SCHOOL_HOLIDAYS_2026: SchoolHolidayPeriod[] = [
   // 1. FRANCE 🇫🇷
   {
     id: 'fr-hiver-2026',
@@ -1189,29 +1191,59 @@ export const INITIAL_SCHOOL_HOLIDAYS_2026: SchoolHolidayPeriod[] = [
   },
 ];
 
-// Générateur automatique pour 2027 et 2028
-export function generateSchoolHolidaysForYear(year: number): SchoolHolidayPeriod[] {
-  if (year === 2026) return INITIAL_SCHOOL_HOLIDAYS_2026;
+const SEASON_BY_KIND: Record<OfficialSchoolHoliday['kind'], SchoolHolidayPeriod['season']> = {
+  toussaint: 'automne', noel: 'hiver', hiver: 'hiver', printemps: 'printemps', ete: 'ete',
+};
 
-  const yearDiff = year - 2026;
-  return INITIAL_SCHOOL_HOLIDAYS_2026.map((h) => {
-    // Décalage calendrier annuel (+364 jours pour préserver le jour de semaine)
-    const startObj = new Date(h.startDate);
-    startObj.setFullYear(startObj.getFullYear() + yearDiff);
-    const endObj = new Date(h.endDate);
-    endObj.setFullYear(endObj.getFullYear() + yearDiff);
+function durationDays(start: string, end: string): number {
+  return Math.round((Date.parse(end + 'T00:00:00Z') - Date.parse(start + 'T00:00:00Z')) / 86400000) + 1;
+}
 
-    const startStr = startObj.toISOString().split('T')[0];
-    const endStr = endObj.toISOString().split('T')[0];
-
+/** Calendrier officiel français (supabase/functions/revenue-api/_shared/frenchCalendar.ts) au format de l'écran. */
+export function officialFrenchSchoolHolidays(): SchoolHolidayPeriod[] {
+  return OFFICIAL_SCHOOL_HOLIDAYS.map((p) => {
+    const holidays = [...frenchPublicHolidays(Number(p.startDate.slice(0, 4))), ...frenchPublicHolidays(Number(p.endDate.slice(0, 4)))]
+      .filter((h) => h.date >= p.startDate && h.date <= p.endDate).map((h) => h.name);
     return {
-      ...h,
-      id: `${h.id.replace('2026', String(year))}`,
-      year,
-      startDate: startStr,
-      endDate: endStr,
-      isOfficial: year === 2027 ? true : false,
-      notes: year === 2028 ? 'Dates prévisionnelles basées sur la récurrence officielle' : h.notes,
+      id: `fr-${p.kind}-${p.schoolYear}-${p.zones.join('').toLowerCase()}`,
+      name: p.label,
+      countryCode: 'FR',
+      countryName: 'France',
+      flag: '🇫🇷',
+      season: SEASON_BY_KIND[p.kind],
+      year: Number(p.startDate.slice(0, 4)),
+      startDate: p.startDate,
+      endDate: p.endDate,
+      durationDays: durationDays(p.startDate, p.endDate),
+      zoneId: p.zones.length === 1 ? `zone-${p.zones[0].toLowerCase()}` : undefined,
+      zoneLabel: p.zones.length === 3 ? 'Zones A, B et C' : `Zone ${p.zones[0]}`,
+      associatedHolidays: [...new Set(holidays)],
+      officialSource: p.source.title,
+      sourceUrl: p.source.url,
+      isOfficial: !p.endDateIsEstimate,
+      lastSync: p.source.verifiedAt,
+      notes: p.endDateIsEstimate ? 'Fin estimée au 31 août : rentrée suivante non publiée.' : `Année scolaire ${p.schoolYear}.`,
     };
   });
+}
+
+const NON_FR_UNVERIFIED: SchoolHolidayPeriod[] = LEGACY_SCHOOL_HOLIDAYS_2026
+  .filter((h) => h.countryCode !== 'FR')
+  .map((h) => ({ ...h, isOfficial: false, notes: `Saisie d'origine non vérifiée par FLOWTYM (source citée : ${h.officialSource}). ${h.notes ?? ''}`.trim() }));
+
+/** 2026 : France officielle + autres pays (non vérifiés, étiquetés comme tels). */
+export const INITIAL_SCHOOL_HOLIDAYS_2026: SchoolHolidayPeriod[] = [
+  ...officialFrenchSchoolHolidays().filter((h) => h.startDate <= '2026-12-31' && h.endDate >= '2026-01-01'),
+  ...NON_FR_UNVERIFIED,
+];
+
+/**
+ * Périodes touchant une année civile. Aucune extrapolation : l'ancien générateur décalait 2026
+ * d'un an et marquait 2027 « officiel » (hiver zone C 2027 annoncé du 14/02 au 01/03 au lieu du
+ * 06/02 au 21/02). France : calendrier officiel chargé ; autres pays : 2026 seulement, non vérifié.
+ */
+export function generateSchoolHolidaysForYear(year: number): SchoolHolidayPeriod[] {
+  const first = `${year}-01-01`, last = `${year}-12-31`;
+  const fr = officialFrenchSchoolHolidays().filter((h) => h.startDate <= last && h.endDate >= first);
+  return year === 2026 ? [...fr, ...NON_FR_UNVERIFIED] : fr;
 }

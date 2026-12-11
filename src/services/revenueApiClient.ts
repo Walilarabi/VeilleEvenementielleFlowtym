@@ -28,7 +28,8 @@ export async function revenueApiRequest<T>(
 
   const payload = await response.json().catch(() => null);
   if (!response.ok || !payload?.ok) {
-    const message = payload?.error || `Revenue API HTTP ${response.status}`;
+    const details = Array.isArray(payload?.details) ? ` : ${payload.details.join(" ; ")}` : "";
+    const message = (payload?.error || `Revenue API HTTP ${response.status}`) + details;
     throw new Error(message);
   }
   return payload as T;
@@ -239,3 +240,39 @@ export const reviewPriceExperiment = (
   supabase, `/hotels/${encodeURIComponent(hotelId)}/price-experiments/review`,
   { method: "POST", body: { experimentId, action, reasonCode, evidence, reasonText } },
 );
+
+// ---------------------------------------------------------------------------
+// Veille événementielle : propositions sourcées (docs/EVENT_INTELLIGENCE.md)
+// ---------------------------------------------------------------------------
+
+export type EventSuggestionStatus = "pending" | "approved" | "dismissed";
+export type EventSuggestionRow = {
+  id: string;
+  proposed_event: Record<string, any>;
+  source_url: string | null;
+  review_status: EventSuggestionStatus;
+  review_reason: string | null;
+  reviewed_at: string | null;
+  published_occurrence_id: string | null;
+  created_at: string;
+};
+
+export const listEventSuggestions = (supabase: SupabaseClient, hotelId: string, status: EventSuggestionStatus | "all" = "pending") =>
+  revenueApiRequest<{ ok: true; canPublish: boolean; data: EventSuggestionRow[] }>(
+    supabase, `/hotels/${encodeURIComponent(hotelId)}/events/suggestions?status=${status}`,
+  );
+
+export const submitEventSuggestion = (supabase: SupabaseClient, hotelId: string, proposal: Record<string, unknown>) =>
+  revenueApiRequest<{ ok: true; data: { id: string }; nextStep: string }>(
+    supabase, `/hotels/${encodeURIComponent(hotelId)}/events/suggestions`, { method: "POST", body: proposal },
+  );
+
+export const publishEventSuggestion = (supabase: SupabaseClient, hotelId: string, suggestionId: string) =>
+  revenueApiRequest<{ ok: true; data: { event_id: string; occurrence_id: string; reused_event: boolean } }>(
+    supabase, `/hotels/${encodeURIComponent(hotelId)}/events/suggestions/publish`, { method: "POST", body: { suggestionId } },
+  );
+
+export const dismissEventSuggestion = (supabase: SupabaseClient, hotelId: string, suggestionId: string, reason: string) =>
+  revenueApiRequest<{ ok: true }>(
+    supabase, `/hotels/${encodeURIComponent(hotelId)}/events/suggestions/dismiss`, { method: "POST", body: { suggestionId, reason } },
+  );

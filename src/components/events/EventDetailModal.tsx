@@ -22,7 +22,6 @@ import {
 } from 'lucide-react';
 import { EventItem, Hotel } from '../../types';
 import { formatEventDateRange, getCategoryLabel, getImpactColorClasses } from '../../utils/helpers';
-import { scrapeAndVerifyEvent, ScrapingVerificationResult } from '../../services/scraperService';
 
 interface EventDetailModalProps {
   event: EventItem | null;
@@ -45,8 +44,6 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
 }) => {
   if (!event) return null;
 
-  const [isScraping, setIsScraping] = useState(false);
-  const [scrapingResult, setScrapingResult] = useState<ScrapingVerificationResult | null>(null);
 
   const currentHotel = hotels.find((h) => h.id === selectedHotelId) || hotels[0];
   const hotelImpact = currentHotel ? event.hotelImpacts[currentHotel.id] : null;
@@ -352,97 +349,34 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                 <Globe className="w-4 h-4 text-violet-600" />
                 <span>Sources officielles & Vérification Web</span>
               </h3>
-              <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200/70 flex items-center gap-1">
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                {event.officialUrl ? 'Source 2027 Certifiée' : 'Source vérifiée'}
+              <span className="text-[11px] font-semibold text-slate-600 bg-slate-50 px-2 py-0.5 rounded-md border border-slate-200 flex items-center gap-1">
+                <ShieldCheck className="w-3.5 h-3.5 text-slate-500" />
+                {event.evidences?.length ? `${event.evidences.length} preuve${event.evidences.length > 1 ? 's' : ''} enregistrée${event.evidences.length > 1 ? 's' : ''}` : 'Aucune preuve enregistrée'}
               </span>
             </div>
 
-            {/* Official Source Link & Scraper Trigger */}
-            <div className="bg-slate-50 p-4 rounded-xl border border-slate-200/80 space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div>
-                  <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
-                    Site officiel de l&apos;événement
-                  </div>
-                  {event.officialUrl ? (
-                    <a
-                      href={event.officialUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-xs font-semibold text-violet-700 hover:text-violet-900 hover:underline flex items-center gap-1.5 mt-0.5"
-                    >
-                      <span>{event.officialUrl}</span>
-                      <ExternalLink className="w-3 h-3 shrink-0" />
-                    </a>
-                  ) : (
-                    <span className="text-xs text-slate-600">
-                      Indexé via {event.sources?.[0] || 'Agenda Ville de Paris'}
-                    </span>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isScraping}
-                  onClick={async () => {
-                    setIsScraping(true);
-                    try {
-                      const res = await scrapeAndVerifyEvent(event);
-                      setScrapingResult(res);
-                    } finally {
-                      setIsScraping(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-semibold transition-all shadow-xs disabled:opacity-50 shrink-0"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isScraping ? 'animate-spin' : ''}`} />
-                  <span>{isScraping ? 'Scraping en direct...' : 'Vérifier le site web'}</span>
-                </button>
+            {/* Site officiel : lien direct. Aucune vérification automatique n'est simulée :
+                la vérification est humaine et datée dans chaque preuve ci-dessous. */}
+            <div className="bg-slate-50 p-4 rounded-xl border border-slate-200/80 space-y-1">
+              <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                Site officiel de l&apos;événement
               </div>
-
-              {/* Live Crawler Terminal Log Output */}
-              {scrapingResult && (
-                <div className="mt-3 pt-3 border-t border-slate-200 space-y-2.5 animate-in fade-in duration-300">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-bold text-slate-700 flex items-center gap-1">
-                      <Terminal className="w-3.5 h-3.5 text-violet-600" />
-                      Journal du Scraper (Crawl live & validation DOM)
-                    </span>
-                    <span className="text-emerald-700 font-semibold bg-emerald-100/70 px-2 py-0.5 rounded text-[10px]">
-                      HTTP {scrapingResult.extractedMeta.httpStatus} OK ({scrapingResult.extractedMeta.responseTimeMs}ms)
-                    </span>
-                  </div>
-
-                  <div className="bg-slate-950 text-slate-200 p-3 rounded-lg font-mono text-[11px] space-y-1 overflow-x-auto leading-relaxed border border-slate-800">
-                    {scrapingResult.auditLogs.map((log, i) => (
-                      <div key={i} className="flex items-start gap-2">
-                        <span className="text-emerald-400 select-none">›</span>
-                        <span className={log.includes('100%') ? 'text-emerald-300 font-bold' : log.includes('Schema.org') ? 'text-amber-300' : 'text-slate-300'}>
-                          {log}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] pt-1">
-                    <div className="bg-white p-2 rounded-lg border border-slate-200">
-                      <div className="text-slate-400 text-[10px]">Domaine vérifié</div>
-                      <div className="font-semibold text-slate-800 truncate">{scrapingResult.domain}</div>
-                    </div>
-                    <div className="bg-white p-2 rounded-lg border border-slate-200">
-                      <div className="text-slate-400 text-[10px]">Certificat SSL/TLS</div>
-                      <div className="font-semibold text-emerald-600 flex items-center gap-1">
-                        <CheckCircle2 className="w-3 h-3" /> Valide
-                      </div>
-                    </div>
-                    <div className="bg-white p-2 rounded-lg border border-slate-200 col-span-2 sm:col-span-1">
-                      <div className="text-slate-400 text-[10px]">Concordance dates</div>
-                      <div className="font-semibold text-violet-700">Exacte (2027 confirmée)</div>
-                    </div>
-                  </div>
-                </div>
+              {event.officialUrl ? (
+                <a
+                  href={event.officialUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-xs font-semibold text-violet-700 hover:text-violet-900 hover:underline flex items-center gap-1.5 mt-0.5 break-all"
+                >
+                  <span>{event.officialUrl}</span>
+                  <ExternalLink className="w-3 h-3 shrink-0" />
+                </a>
+              ) : (
+                <span className="text-xs text-slate-600">Non renseigné : se fier aux preuves ci-dessous.</span>
               )}
+              <p className="text-[11px] text-slate-500 pt-1">
+                Pour revérifier, ouvrez la source : FLOWTYM n&apos;interroge pas les sites tiers automatiquement (pas de collecte non autorisée).
+              </p>
             </div>
 
             {event.evidences && event.evidences.length > 0 ? (
@@ -464,19 +398,21 @@ export const EventDetailModal: React.FC<EventDetailModalProps> = ({
                         <ExternalLink className="w-3 h-3" />
                       </a>
                     </div>
-                    <p className="text-slate-600 italic leading-relaxed">
-                      &laquo; {ev.excerpt} &raquo;
-                    </p>
+                    {ev.excerpt ? (
+                      <p className="text-slate-600 italic leading-relaxed">
+                        &laquo; {ev.excerpt} &raquo;
+                      </p>
+                    ) : null}
                     <div className="flex items-center justify-between text-[11px] text-slate-400 pt-1">
-                      <span>Vérifié le {ev.verifiedAt}</span>
-                      <span>Indice de confiance source: {ev.trustScore}%</span>
+                      <span>Vérifié le {ev.verifiedAt ? new Date(ev.verifiedAt).toLocaleDateString('fr-FR') : '—'}</span>
+                      <span title="Barème par type de source (organisateur 90, lieu 85, agenda 75, billetterie 70, presse 60) : convention, pas une mesure">Fiabilité du type de source : {ev.trustScore}/100</span>
                     </div>
                   </div>
                 ))}
               </div>
             ) : (
               <div className="text-xs text-slate-500 bg-slate-50 p-3 rounded-xl border border-slate-200/70">
-                Sources primaires indexées: {event.sources?.join(', ') || 'Organisateur officiel'}. Vérifié lors du cycle de crawling automatique.
+                Aucune preuve exploitable enregistrée pour cet événement : il ne peut pas peser sur un prix.
               </div>
             )}
           </div>

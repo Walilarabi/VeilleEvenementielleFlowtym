@@ -35,7 +35,6 @@ const SettingsView = React.lazy(() => import('./components/settings/SettingsView
 const GeoIntelligenceView = React.lazy(() => import('./components/geo/GeoIntelligenceView').then((module) => ({ default: module.GeoIntelligenceView })));
 const EventDetailModal = React.lazy(() => import('./components/events/EventDetailModal').then((module) => ({ default: module.EventDetailModal })));
 const AddEventModal = React.lazy(() => import('./components/modals/AddEventModal').then((module) => ({ default: module.AddEventModal })));
-const ImportExcelModal = React.lazy(() => import('./components/modals/ImportExcelModal').then((module) => ({ default: module.ImportExcelModal })));
 const RefreshModal = React.lazy(() => import('./components/modals/RefreshModal').then((module) => ({ default: module.RefreshModal })));
 const ProposalsModal = React.lazy(() => import('./components/proposals/ProposalsModal').then((module) => ({ default: module.ProposalsModal })));
 import { LoginPage } from './components/auth/LoginPage';
@@ -55,6 +54,7 @@ const CommandPaletteModal = React.lazy(() => import('./components/modals/Command
 const KeyboardShortcutsModal = React.lazy(() => import('./components/modals/KeyboardShortcutsModal').then((module) => ({ default: module.KeyboardShortcutsModal })));
 
 import { convertSchoolHolidaysToEventItems } from './services/schoolHolidayEventConverter';
+import { schoolZoneForCity } from '../supabase/functions/revenue-api/_shared/frenchCalendar';
 import { generateSchoolHolidaysForYear } from './data/schoolHolidaysData';
 
 import { EventItem, EventSuggestion, EventSource, FilterState, Hotel, EventProposal, Venue, EventEvidence, EventHotelImpact, EventScoreBreakdown, EventCategory, ConfirmationStatus, RMImpactLevel } from './types';
@@ -236,7 +236,6 @@ export default function App() {
   const [selectedEvent, setSelectedEvent] = useState<EventItem | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [addEventDefaultDate, setAddEventDefaultDate] = useState<string>(() => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris' }).format(new Date()));
-  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [isRefreshModalOpen, setIsRefreshModalOpen] = useState(false);
   const [isProposalsModalOpen, setIsProposalsModalOpen] = useState(false);
 
@@ -453,11 +452,29 @@ export default function App() {
   }, [supabase, currentHotel.id, currentHotel.lat, currentHotel.lng, currentHotel.city, currentHotel.country]);
 
 
-  // School holidays converted into EventItem representations
+  // Vacances scolaires officielles (France, zone de l'hôtel ; toutes zones si la ville n'est pas reconnue).
+  // Marqueurs de calendrier sans score : leur effet sur l'hôtel se lit dans Analyse du marché › Vacances scolaires.
   const schoolHolidayEvents = useMemo(() => {
-    const hList = generateSchoolHolidaysForYear(filterState.currentYear);
+    const zone = schoolZoneForCity(currentHotel.city);
+    const hList = generateSchoolHolidaysForYear(filterState.currentYear)
+      .filter((h) => h.countryCode === 'FR' && (!zone || !h.zoneId || h.zoneId === `zone-${zone.toLowerCase()}`));
     return convertSchoolHolidaysToEventItems(hList, currentHotel);
   }, [currentHotel, filterState.currentYear]);
+  const [pendingValidationCount, setPendingValidationCount] = useState<number | null>(null);
+  // Badge « File de validation » dès l'ouverture : propositions en attente + impacts hôtel à valider.
+  useEffect(() => {
+    let active = true;
+    setPendingValidationCount(null);
+    if (!supabase || !currentHotel.id) return;
+    void Promise.all([
+      supabase.from('event_suggestions').select('id', { count: 'exact', head: true }).eq('hotel_id', currentHotel.id).eq('review_status', 'pending'),
+      supabase.from('event_hotel_impacts').select('id', { count: 'exact', head: true }).eq('hotel_id', currentHotel.id).eq('impact_status', 'to_review'),
+    ]).then(([suggestions, impacts]) => {
+      if (!active || suggestions.error || impacts.error) return;
+      setPendingValidationCount((suggestions.count ?? 0) + (impacts.count ?? 0));
+    });
+    return () => { active = false; };
+  }, [supabase, currentHotel.id]);
 
   // Combined events pool (merging standard events and official school holidays)
   const allEventsWithHolidays = useMemo(() => {
@@ -549,22 +566,12 @@ export default function App() {
     showToast('Politique Yield & Stop-Sell mise à jour pour cet événement');
   };
 
-  // Add event handler
-  const handleAddEvent = (newEvent: EventItem) => {
-    void newEvent;
-    showToast("Création non enregistrée : le backend événementiel n'est pas encore raccordé. Aucun événement n'a été ajouté.");
-  };
 
   const handleOpenAddOnDate = (dateStr: string) => {
     setAddEventDefaultDate(dateStr);
     setIsAddModalOpen(true);
   };
 
-  // Excel / CSV Import handler
-  const handleImportEvents = (imported: EventItem[]) => {
-    void imported;
-    showToast("Import bloqué : aucun backend événementiel persistant n'est disponible.");
-  };
 
   // Excel / CSV Export handler
   const handleExportData = () => {
@@ -585,40 +592,6 @@ export default function App() {
     });
   };
 
-  const handleDownloadTemplate = () => {
-    const sampleEvent: EventItem = {
-      id: 'template-sample',
-      title: 'Exemple Modèle Salon',
-      category: 'salons_foires',
-      venueId: 'venue-porte-versailles',
-      venueName: 'Paris Expo Porte de Versailles',
-      city: 'Paris',
-      country: 'France',
-      startDate: '2026-11-01',
-      endDate: '2026-11-04',
-      expectedAttendance: 50000,
-      internationalRatioPercent: 40,
-      status: 'confirmed',
-      impactLevel: 'critique',
-      scoreBreakdown: {
-        attendanceScore: 18,
-        internationalScore: 12,
-        saturationScore: 15,
-        proximityScore: 15,
-        compressionScore: 12,
-        finalRMScore: 72,
-        confidenceScore: 99,
-      },
-      sources: ['Modèle Flowtym'],
-      evidences: [],
-      hotelImpacts: {},
-      isRecurring: true,
-      createdAt: '2026-10-31',
-      lastVerifiedAt: '2026-10-31',
-    };
-    exportEventsToCSV([sampleEvent], 'modele_import_flowtym.csv');
-    showToast('Modèle de fichier CSV téléchargé');
-  };
 
   // Refresh flow completion
   const handleRefreshComplete = (
@@ -777,7 +750,7 @@ export default function App() {
                 events={events}
                 filterState={filterState}
                 onFilterChange={handleFilterChange}
-                onTriggerRefresh={() => setIsRefreshModalOpen(true)}
+                onTriggerRefresh={() => setIsAddModalOpen(true)}
               />
 
               {/* Sub-navigation bar matching reference screenshot: Liste, Calendrier, Heatmap, Vacances scolaires */}
@@ -791,10 +764,22 @@ export default function App() {
                   if (tab === 'calendar') setViewMode('calendar');
                 }}
                 onOpenSources={() => setActiveTab('sources')}
-                onOpenImportHistory={() => setIsImportModalOpen(true)}
-                onOpenGeo={() => setActiveTab('geo')}
-                holidaysCount={57}
+                holidaysCount={schoolHolidayEvents.length}
+                pendingValidationCount={pendingValidationCount}
               />
+
+              {/* File de validation : propositions sourcées + impacts hôtel à valider (seule porte d'entrée vers le moteur). */}
+              {calendarSubTab === 'validation' && (
+                <EventIntelligenceView
+                  events={events}
+                  hotels={hotels}
+                  selectedHotelId={filterState.selectedHotelId}
+                  onSelectEvent={setSelectedEvent}
+                  defaultTab="suggestions"
+                  onPendingCountChange={setPendingValidationCount}
+                  onProposeEvent={() => setIsAddModalOpen(true)}
+                />
+              )}
 
               {/* View 1: Vacances Scolaires (Screenshot Layout & Deep RM Analysis) */}
               {calendarSubTab === 'school_holidays' && (
@@ -827,8 +812,6 @@ export default function App() {
                       setCalendarSubTab(mode);
                     }}
                     onOpenAddModal={() => setIsAddModalOpen(true)}
-                    onOpenImportModal={() => setIsImportModalOpen(true)}
-                    onDownloadTemplate={handleDownloadTemplate}
                     onExportData={handleExportData}
                     onExportPDF={handleExportPDF}
                     onResetFilters={handleResetFilters}
@@ -1058,18 +1041,12 @@ export default function App() {
       <AddEventModal
         isOpen={isAddModalOpen}
         onClose={() => setIsAddModalOpen(false)}
-        onAddEvent={handleAddEvent}
+        hotel={currentHotel}
         venues={venues}
-        hotels={hotels}
         defaultDate={addEventDefaultDate}
+        onSubmitted={showToast}
       />
 
-      {/* Modal: Import Excel */}
-      <ImportExcelModal
-        isOpen={isImportModalOpen}
-        onClose={() => setIsImportModalOpen(false)}
-        onImportEvents={handleImportEvents}
-      />
 
       {/* Modal: Refresh Intelligent Search */}
       <RefreshModal

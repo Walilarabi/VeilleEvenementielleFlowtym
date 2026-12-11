@@ -1,5 +1,5 @@
 /**
- * FLOWTYM RMS — moteur de recommandation tarifaire (pricing_v3_1_room_type).
+ * FLOWTYM RMS — moteur de recommandation tarifaire (pricing_v3_2_room_type).
  *
  * Fonction pure : elle ne lit ni la base ni l'horloge. L'Edge Function charge
  * les données, appelle `generateRoomTypeRecommendations` avec un instant
@@ -24,8 +24,11 @@ import {
   type RoomTypeSignalKey,
 } from "./roomTypeRecommendationEngine.ts";
 import { calculateLeadDays, calculateMedian, calculatePickupWindow, otbAsOf, type OtbSnapshot } from "./kpi.ts";
+import { buildEventSignals, parseEventSignalConfig, type EventImpactInput, type EventSignalConfig } from "./eventSignal.ts";
+import { calendarContextFor, type SchoolZone } from "./frenchCalendar.ts";
 
-export const ENGINE_VERSION = "pricing_v3_1_room_type";
+/** v3.2 : signal événementiel recalé (jamais baissier), fenêtre d'impact, exclusions datées, contexte calendaire. */
+export const ENGINE_VERSION = "pricing_v3_2_room_type";
 export const SIGNAL_KEYS: RoomTypeSignalKey[] = ["occupancy", "pickup", "event", "compset", "market_demand"];
 export type PickupWindowKey = "24h" | "3d" | "7d";
 const PICKUP_WINDOWS: PickupWindowKey[] = ["24h", "3d", "7d"];
@@ -81,6 +84,8 @@ export interface PricingConfig {
     referenceRoomTypeCode: string | null;
   } | null;
   marketDemand: { sourceChannel: string; los: number; guests: number } | null;
+  /** `pricing_v1.event_signal` (facultatif) : fenêtre d'impact, confiance minimale, absence neutre. */
+  eventSignal: EventSignalConfig;
 }
 
 export type ConfigParseResult = { ok: true; config: PricingConfig } | { ok: false; error: string };
@@ -192,6 +197,8 @@ export function parsePricingConfig(
     return { ok: false, error: "occupancy_hotel_level_fallback doit valoir true ou false" };
   }
   const hotelLevelFallback = cfg.occupancy_hotel_level_fallback !== false;
+  const eventSignalParse = parseEventSignalConfig(cfg.event_signal);
+  if (!eventSignalParse.ok) return { ok: false, error: `Configuration pricing_v1 invalide : ${eventSignalParse.error}` };
   const tolerance = cfg.inventory_reservation_tolerance_rooms == null ? 1 : num(cfg.inventory_reservation_tolerance_rooms);
   const maxInventoryAgeHours = num(cfg.max_inventory_age_hours);
   const maxRateAgeHours = cfg.max_rate_age_hours == null ? maxInventoryAgeHours : num(cfg.max_rate_age_hours);
@@ -217,6 +224,7 @@ export function parsePricingConfig(
     },
     compset,
     marketDemand,
+    eventSignal: eventSignalParse.config,
   };
 
   const totalWeight = SIGNAL_KEYS.reduce((s, k) => s + weights[k], 0);
@@ -269,7 +277,8 @@ export interface MarketObservationRow {
   demand_index?: number | string | null; market_median_rate?: number | string | null;
   [key: string]: unknown;
 }
-export interface EventImpactRow { final_rm_score: number | string | null; start_date: string; end_date: string }
+/** Impact événementiel validé, avec son identité et ses dates de validation (voir eventSignal.ts). */
+export type EventImpactRow = EventImpactInput;
 export interface DecisionRow { room_type_id: string | null; stay_date: string; decision_at: string | null; recommendation_status: string }
 
 export interface EngineInput {
@@ -285,6 +294,10 @@ export interface EngineInput {
   competitorRates: CompetitorRateRow[];
   marketObservations: MarketObservationRow[];
   eventImpacts: EventImpactRow[];
+  /** Dernière décision humaine sur un impact événementiel de l'hôtel (fraîcheur de la veille). */
+  eventWatchReviewedAt?: string | null;
+  /** Zone scolaire de l'hôtel (France) pour le contexte calendaire ; null = toutes zones affichées. */
+  calendar?: { country: string | null; schoolZone: SchoolZone | null } | null;
   decisions?: DecisionRow[];
   /** Production : ["live","imported"]. Le backtest synthétique passe ["simulation"] explicitement. */
   allowedSourceStatuses: string[];
@@ -535,16 +548,8 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
     if (latest && age !== null && age <= config.maxObservationAgeHours) marketByDate.set(date, latest);
   }
 
-  const eventsByDate = new Map<string, number[]>();
-  for (const impact of input.eventImpacts) {
-    const score = toNumber(impact.final_rm_score);
-    if (score === null) continue;
-    for (const date of input.dates) {
-      if (date >= impact.start_date && date <= impact.end_date) {
-        eventsByDate.set(date, [...(eventsByDate.get(date) ?? []), clamp(score, 0, 100)]);
-      }
-    }
-  }
+  const eventSignals = buildEventSignals(input.eventImpacts, input.dates, input.asOf, config.eventSignal, input.eventWatchReviewedAt ?? null);
+  const isFrance = (input.calendar?.country ?? "").toUpperCase() === "FR";
 
   // Première passe : tarif courant de chaque cellule (sert aussi de référence concurrentielle).
   const currentRate = new Map<string, { rate: number; snapshotAt: string } | null>();
@@ -726,14 +731,15 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         ambiguousSnapshots: ambiguousSnapshots + (pickupLevel === "hotel" ? hotelLevel?.ambiguousSnapshots ?? 0 : 0),
       };
 
-      // Événements : score maximal des événements validés couvrant la nuitée.
-      const eventScores = eventsByDate.get(stayDate) ?? [];
-      if (eventScores.length) {
-        signals.event.value = Math.max(...eventScores);
-        signals.event.detail = { combinedBy: "max", concurrentEvents: eventScores.length, scores: eventScores };
-        reasons.push(`Événement validé, score ${round(signals.event.value, 0)}/100${eventScores.length > 1 ? ` (${eventScores.length} simultanés, max retenu)` : ""}`);
+      // Événements : événement validé le plus fort couvrant la nuitée (voir eventSignal.ts).
+      const eventNight = eventSignals.byDate.get(stayDate);
+      if (eventNight && eventNight.value !== null) {
+        signals.event.value = eventNight.value;
+        signals.event.detail = eventNight.detail;
+        if (eventNight.reason) reasons.push(eventNight.reason);
       } else if (config.weights.event > 0) {
-        signals.event.missingReason = "no_validated_event";
+        signals.event.missingReason = eventNight?.missingReason ?? "no_validated_event";
+        if (eventNight?.detail && Object.keys(eventNight.detail).length) signals.event.detail = eventNight.detail;
       }
 
       // Concurrence : comparée au tarif de la typologie de référence, appliquée à toutes les typologies.
@@ -857,6 +863,10 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         guardrails: { floor: config.floor, ceiling: config.ceiling, maxChangePct: config.maxChangePct },
         reasons,
         market: market ?? null,
+        eventSignalConfig: config.eventSignal,
+        eventsExcluded: eventSignals.excluded.length ? eventSignals.excluded : undefined,
+        // Contexte calendaire officiel : informatif, sans poids tant que son effet n'est pas mesuré sur l'historique de l'hôtel.
+        calendarContext: isFrance ? { ...calendarContextFor(stayDate, input.calendar?.schoolZone ?? null), weight: 0 } : null,
       };
 
       results.push({

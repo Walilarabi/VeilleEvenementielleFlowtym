@@ -10,7 +10,12 @@ export interface DayMarketInfo {
   year: number;
   demandLevel: MarketDemandLevel;
   intensity: number; // 0-100%
-  projectedOccupancy: number; // e.g. 42 to 98%
+  /** Remplissage de l'hôtel (prévision baseline sinon carnet) ; 0 si `occupancySource` est null. */
+  projectedOccupancy: number;
+  occupancySource: 'forecast' | 'otb' | null;
+  otbOccupancyPct: number | null;
+  /** Faux : ni carnet ni événement validé, la « tension » n'est pas mesurée. */
+  dataAvailable: boolean;
   activeEvents: EventItem[];
   eventCount: number;
   maxRMScore: number;
@@ -284,118 +289,56 @@ export function getHotelCatchmentDescription(hotel?: Hotel | null): {
   };
 }
 
+/** Carnet de l'hôtel par nuitée (référentiel KPI serveur) et prévision baseline éventuelle. */
+export interface HotelBookPoint { otbOccupancyPct: number | null; forecastOccupancyPct: number | null }
+export type HotelBook = Map<string, HotelBookPoint>;
+
+/** Seuils de lecture de la tension (affichés dans l'écran) : ce ne sont pas des seuils de prix. */
+export const TENSION_THRESHOLDS = { forte: 80, moyenne: 55 } as const;
+
 /**
- * Calculate demand for a single date
+ * Tension d'une nuitée = le plus fort de deux signaux mesurés :
+ *  - le remplissage de l'hôtel (prévision baseline, elle-même jamais sous le carnet ; à défaut le carnet) ;
+ *  - le score RM du plus fort événement validé couvrant la nuitée.
+ * Les vacances scolaires sont des repères de calendrier : elles ne comptent pas dans la tension.
+ *
+ * Version précédente (retirée le 11/12/2026) : intensité inventée (18 points par événement,
+ * forfaits de fréquentation, +6 le week-end, 85 forcé du 31/10 au 02/11/2026), « TO prévisionnel »
+ * déduit des seuls événements (un hôtel rempli à 85 % voyait « faible demande ») et conseils
+ * tarifaires figés (« +25 % à +45 % ADR, 3 nuits minimum »). Le conseil tarifaire vit dans
+ * Décisions RM (moteur explicable), pas ici.
  */
 export function calculateDateDemand(
   year: number,
   month: number, // 0-indexed
   day: number,
   events: EventItem[],
-  selectedHotel?: Hotel
+  selectedHotel?: Hotel,
+  book?: HotelBook | null,
 ): DayMarketInfo {
   const dateStr = formatDateKey(year, month, day);
-  const dateObj = new Date(year, month, day);
-  // French week: 0 = Mon, 6 = Sun
-  const jsDay = dateObj.getDay();
+  const jsDay = new Date(year, month, day).getDay();
   const dayOfWeek = jsDay === 0 ? 6 : jsDay - 1;
 
-  // Filter pool by geographic relevance to selected hotel (if specified)
-  const pool = selectedHotel
-    ? events.filter((e) => isEventGeographicallyRelevant(e, selectedHotel))
-    : events;
-
-  // Find all active events covering this date
-  const activeEvents = pool.filter((e) => {
-    return e.startDate <= dateStr && e.endDate >= dateStr;
-  });
-
-  const eventCount = activeEvents.length;
-  const maxRMScore = activeEvents.length > 0
-    ? Math.max(...activeEvents.map((e) => e.scoreBreakdown?.finalRMScore ?? 50))
-    : 0;
-  const totalAttendance = activeEvents.reduce(
-    (sum, e) => sum + (e.expectedAttendance || 0),
-    0
-  );
+  const pool = selectedHotel ? events.filter((e) => isEventGeographicallyRelevant(e, selectedHotel)) : events;
+  const activeEvents = pool.filter((e) => e.startDate <= dateStr && e.endDate >= dateStr);
+  const scoredEvents = activeEvents.filter((e) => e.category !== 'vacances_scolaires' && (e.scoreBreakdown?.finalRMScore ?? 0) > 0);
+  const eventCount = scoredEvents.length;
+  const maxRMScore = eventCount ? Math.max(...scoredEvents.map((e) => e.scoreBreakdown.finalRMScore)) : 0;
+  const totalAttendance = scoredEvents.reduce((sum, e) => sum + (e.expectedAttendance || 0), 0);
   const hasWatchlist = activeEvents.some((e) => e.isWatchlist || e.isFavorite);
 
-  // Compute raw intensity index (0 - 100)
-  // Factors:
-  // 1. Event count (weight: 18 pts per event)
-  // 2. Maximum RM score (weight: 0.45 of max score)
-  // 3. Attendance compression (weight: up to 25 pts)
-  // 4. Weekend baseline demand for leisure cities like Paris (+6 pts on Fri/Sat)
-  let rawIntensity = 0;
-  if (eventCount > 0) {
-    const eventCountScore = Math.min(eventCount * 16, 40);
-    const scoreComponent = maxRMScore * 0.45;
-    const attendanceComponent =
-      totalAttendance >= 120000 ? 25 :
-      totalAttendance >= 60000 ? 18 :
-      totalAttendance >= 25000 ? 12 :
-      totalAttendance >= 8000 ? 6 : 2;
+  const point = book?.get(dateStr) ?? null;
+  const occupancy = point?.forecastOccupancyPct ?? point?.otbOccupancyPct ?? null;
+  const occupancySource: DayMarketInfo['occupancySource'] = point?.forecastOccupancyPct != null ? 'forecast' : point?.otbOccupancyPct != null ? 'otb' : null;
+  const intensity = Math.round(Math.max(occupancy ?? 0, maxRMScore));
+  const dataAvailable = occupancy !== null || eventCount > 0;
+  const demandLevel: MarketDemandLevel = intensity >= TENSION_THRESHOLDS.forte ? 'forte' : intensity >= TENSION_THRESHOLDS.moyenne ? 'moyenne' : 'faible';
 
-    rawIntensity = eventCountScore + scoreComponent + attendanceComponent;
-  } else {
-    // Baseline organic hotel demand without major recorded events
-    // Business travel mid-week (Tue-Thu) or leisure weekends (Fri-Sat)
-    rawIntensity = (dayOfWeek === 1 || dayOfWeek === 2 || dayOfWeek === 4 || dayOfWeek === 5) ? 22 : 14;
-  }
-
-  // Specific calibration for known historical dates (like late October & November 2026)
-  if (dateStr === '2026-10-31' || dateStr === '2026-11-01' || dateStr === '2026-11-02') {
-    rawIntensity = Math.max(rawIntensity, 85);
-  }
-
-  const intensity = Math.min(100, Math.max(12, Math.round(rawIntensity)));
-
-  // Categorize demand level
-  let demandLevel: MarketDemandLevel = 'faible';
-  if (intensity >= 68 || maxRMScore >= 82 || (eventCount >= 2 && totalAttendance >= 80000)) {
-    demandLevel = 'forte';
-  } else if (intensity >= 36 || eventCount >= 1 || maxRMScore >= 55) {
-    demandLevel = 'moyenne';
-  } else {
-    demandLevel = 'faible';
-  }
-
-  // Taux d'occupation prévisionnel (%)
-  let projectedOccupancy = 45;
-  if (demandLevel === 'forte') {
-    // 86% to 98%
-    projectedOccupancy = Math.min(98, 86 + Math.round((intensity - 68) * 0.38));
-  } else if (demandLevel === 'moyenne') {
-    // 66% to 85%
-    projectedOccupancy = Math.min(85, 66 + Math.round((intensity - 36) * 0.6));
-  } else {
-    // 35% to 64%
-    projectedOccupancy = Math.min(64, 35 + Math.round(intensity * 0.7));
-  }
-
-  // Specific hotel base ADR adjustment
-  let adrAdvice = '+15% ADR';
-  let minStayAdvice = '2 nuits min';
-  let yieldStrategy = 'Pilotage dynamique';
-
-  if (demandLevel === 'forte') {
-    adrAdvice = '+25% à +45% ADR';
-    minStayAdvice = '3 nuits minimum';
-    yieldStrategy =
-      'Fermeture des tarifs promos et OTA remisées. Règle CTA (Closed to Arrival) active le vendredi. Priorité aux séjours 3 nuits et clients directs.';
-  } else if (demandLevel === 'moyenne') {
-    adrAdvice = '+10% à +20% ADR';
-    minStayAdvice = '2 nuits recommandé';
-    yieldStrategy =
-      'Surveillance resserée du pickup à J-14. Maintien de la grille BAR standard sans remises agressives. Sécuriser les contingents séminaires/groupes.';
-  } else {
-    adrAdvice = 'Tarif d’appel / Base BAR';
-    minStayAdvice = 'Libre (1 nuit)';
-    yieldStrategy =
-      'Ouvrir tous les canaux de distribution (OTA, GDS, Corporate). Proposer forfaits petit-déjeuner inclus, packages weekend & annulation flexible à J-1.';
-  }
-
-  const topEventsTitles = activeEvents.slice(0, 3).map((e) => e.title);
+  const drivers: string[] = [];
+  if (occupancy !== null) drivers.push(`${occupancySource === 'forecast' ? 'Prévision' : 'Carnet'} ${Math.round(occupancy)} %${point?.otbOccupancyPct != null && occupancySource === 'forecast' ? ` (carnet ${Math.round(point.otbOccupancyPct)} %)` : ''}`);
+  else drivers.push("Carnet de l'hôtel non disponible pour cette date");
+  if (eventCount) drivers.push(`Événement validé le plus fort : score ${maxRMScore}/100`);
 
   return {
     dateStr,
@@ -405,16 +348,19 @@ export function calculateDateDemand(
     year,
     demandLevel,
     intensity,
-    projectedOccupancy,
+    projectedOccupancy: occupancy === null ? 0 : Math.round(occupancy),
+    occupancySource,
+    otbOccupancyPct: point?.otbOccupancyPct ?? null,
+    dataAvailable,
     activeEvents,
     eventCount,
     maxRMScore,
     totalAttendance,
-    adrAdvice,
-    minStayAdvice,
-    yieldStrategy,
+    adrAdvice: 'Voir Décisions RM',
+    minStayAdvice: '',
+    yieldStrategy: `${drivers.join(' · ')}. Le prix recommandé, ses sources et sa contribution chiffrée sont dans Décisions RM.`,
     hasWatchlist,
-    topEventsTitles,
+    topEventsTitles: scoredEvents.slice(0, 3).map((e) => e.title),
   };
 }
 
@@ -432,7 +378,10 @@ export interface MonthGridData {
     forteCount: number;
     moyenneCount: number;
     faibleCount: number;
-    avgOccupancy: number;
+    /** Moyenne sur les seules nuitées dont le remplissage est connu ; null sinon. */
+    avgOccupancy: number | null;
+    /** Nuitées sans carnet ni événement validé : tension non mesurée. */
+    unknownCount: number;
     peakDate?: DayMarketInfo;
   };
 }
@@ -456,7 +405,8 @@ export function getMonthMarketGrid(
   year: number,
   month: number, // 0-indexed
   events: EventItem[],
-  selectedHotel?: Hotel
+  selectedHotel?: Hotel,
+  book?: HotelBook | null,
 ): MonthGridData {
   const monthName = `${MONTH_NAMES_FR[month]} ${year}`;
   const totalDays = new Date(year, month + 1, 0).getDate();
@@ -470,25 +420,28 @@ export function getMonthMarketGrid(
   let forteCount = 0;
   let moyenneCount = 0;
   let faibleCount = 0;
+  let unknownCount = 0;
   let sumOccupancy = 0;
+  let occupancyDays = 0;
   let peakDate: DayMarketInfo | undefined;
 
   for (let d = 1; d <= totalDays; d++) {
-    const dayInfo = calculateDateDemand(year, month, d, events, selectedHotel);
+    const dayInfo = calculateDateDemand(year, month, d, events, selectedHotel, book);
     days.push(dayInfo);
 
-    if (dayInfo.demandLevel === 'forte') forteCount++;
+    if (!dayInfo.dataAvailable) unknownCount++;
+    else if (dayInfo.demandLevel === 'forte') forteCount++;
     else if (dayInfo.demandLevel === 'moyenne') moyenneCount++;
     else faibleCount++;
 
-    sumOccupancy += dayInfo.projectedOccupancy;
+    if (dayInfo.occupancySource) { sumOccupancy += dayInfo.projectedOccupancy; occupancyDays++; }
 
     if (!peakDate || dayInfo.intensity > peakDate.intensity) {
       peakDate = dayInfo;
     }
   }
 
-  const avgOccupancy = totalDays > 0 ? Math.round(sumOccupancy / totalDays) : 0;
+  const avgOccupancy = occupancyDays > 0 ? Math.round(sumOccupancy / occupancyDays) : null;
 
   return {
     year,
@@ -501,6 +454,7 @@ export function getMonthMarketGrid(
       forteCount,
       moyenneCount,
       faibleCount,
+      unknownCount,
       avgOccupancy,
       peakDate,
     },

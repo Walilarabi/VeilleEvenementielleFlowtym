@@ -6,6 +6,7 @@ import { EventCategory, EventEvidence, EventItem, EventScoreBreakdown, Hotel, Co
 import { useAuth } from '../../auth/AuthProvider';
 import { decideHotelEventImpact, scoreHotelEventImpact } from '../../services/revenueApiClient';
 import { RevPARImpactSimulator } from './RevPARImpactSimulator';
+import { EventSuggestionsPanel } from './EventSuggestionsPanel';
 
 type OccurrenceRow = { id: string; event_id: string; start_date: string; end_date: string; date_status: string; attendance_estimate: number | null; notes: string | null };
 type EventRow = { id: string; title: string; subtitle: string | null; category: string; venue_id: string | null; city: string | null; country_code: string | null; expected_attendance: number | null; international_ratio_pct: number | null; status: string; recurrence_frequency: string | null; official_url: string | null; created_at: string; last_verified_at: string | null };
@@ -21,7 +22,7 @@ type ImpactRow = {
 };
 type EvidenceRow = { id: string; event_id: string; occurrence_id: string | null; source_name: string | null; source_url: string | null; evidence_type: string | null; verified_at: string | null; captured_at: string | null; excerpt: string | null; trust_score: number | null };
 type WorkspaceEvent = { occurrence: OccurrenceRow; event: EventRow; venue: VenueRow | null; impact: ImpactRow | null; evidence: EvidenceRow[]; distanceKm: number | null };
-type ViewTab = 'compression' | 'recurrences' | 'pricing_rules' | 'revpar_simulator';
+type ViewTab = 'suggestions' | 'to_review' | 'compression' | 'recurrences' | 'pricing_rules' | 'revpar_simulator';
 type DateFilter = 'active_upcoming' | 'past' | 'all';
 
 const ALLOWED_CATEGORIES = new Set<EventCategory>(['salons_foires','congres_medical','concerts_spectacles','sport','festivals','mode_luxe','corporate_sommet','culturel','vacances_scolaires']);
@@ -47,11 +48,16 @@ interface EventIntelligenceViewProps {
   defaultTab?: ViewTab;
   onOpenProposals?: () => void;
   pendingProposalsCount?: number;
+  /** Propositions en attente + impacts à valider ou à calculer (badge « File de validation »). */
+  onPendingCountChange?: (count: number) => void;
+  onProposeEvent?: () => void;
 }
 
 export const EventIntelligenceView: React.FC<EventIntelligenceViewProps> = ({
   events, hotels, selectedHotelId, onSelectEvent, defaultTab = 'compression', onOpenProposals, pendingProposalsCount = 0,
+  onPendingCountChange, onProposeEvent,
 }) => {
+  const [pendingSuggestions, setPendingSuggestions] = useState(0);
   const { supabase } = useAuth();
   const hotel = hotels.find((item) => item.id === selectedHotelId) ?? hotels[0];
   const [rows, setRows] = useState<WorkspaceEvent[]>([]);
@@ -149,6 +155,7 @@ export const EventIntelligenceView: React.FC<EventIntelligenceViewProps> = ({
       if (dateFilter==='past' && !past) return false;
       if (tab==='recurrences' && !['annual','biennial'].includes(row.event.recurrence_frequency ?? '')) return false;
       if (tab==='pricing_rules' && !row.impact?.recommended_action) return false;
+      if (tab==='to_review' && row.impact && row.impact.impact_status!=='to_review') return false;
       if (q && ![row.event.title,row.event.city ?? '',row.venue?.name ?? '',row.event.category].join(' ').toLocaleLowerCase('fr-FR').includes(q)) return false;
       return true;
     }).sort((a,b)=>{
@@ -161,6 +168,9 @@ export const EventIntelligenceView: React.FC<EventIntelligenceViewProps> = ({
   },[rows,dateFilter,tab,search]);
 
   const pending = rows.filter((row)=>row.impact?.impact_status==='to_review');
+  const notCalculated = rows.filter((row)=>!row.impact && row.evidence.length>0);
+  const queueCount = pending.length + notCalculated.length + pendingSuggestions;
+  useEffect(()=>{ if (!loading) onPendingCountChange?.(queueCount); },[queueCount,loading,onPendingCountChange]);
   const validated = rows.filter((row)=>row.impact?.impact_status==='validated');
   const ongoingCount = rows.filter((row)=>row.occurrence.start_date<=todayISO()&&row.occurrence.end_date>=todayISO()).length;
   const upcomingCount = rows.filter((row)=>row.occurrence.start_date>todayISO()).length;
@@ -252,6 +262,8 @@ export const EventIntelligenceView: React.FC<EventIntelligenceViewProps> = ({
   };
 
   const tabItems: {id:ViewTab;label:string}[] = [
+    {id:'suggestions',label:`Propositions${pendingSuggestions?` (${pendingSuggestions})`:''}`},
+    {id:'to_review',label:`À valider${pending.length+notCalculated.length?` (${pending.length+notCalculated.length})`:''}`},
     {id:'compression',label:'Compression & événements'},
     {id:'recurrences',label:'Récurrences'},
     {id:'pricing_rules',label:'Règles tarifaires'},
@@ -273,7 +285,7 @@ export const EventIntelligenceView: React.FC<EventIntelligenceViewProps> = ({
         <div className="rounded-2xl border border-emerald-200 bg-white p-4 dark:border-emerald-900 dark:bg-slate-900"><p className="text-xs text-slate-500">Impacts validés</p><p className="mt-1 text-2xl font-bold text-emerald-700 dark:text-emerald-300">{validated.length}</p></div>
       </div>
       <nav className="flex flex-wrap gap-2">{tabItems.map((item)=><button key={item.id} type="button" onClick={()=>setTab(item.id)} className={tab===item.id?'rounded-xl bg-violet-600 px-3 py-2 text-xs font-semibold text-white':'rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'}>{item.label}</button>)}</nav>
-      {tab==='revpar_simulator' ? <RevPARImpactSimulator events={events} hotels={hotels} selectedHotelId={selectedHotelId} onSelectEvent={onSelectEvent}/> : <>
+      {tab==='suggestions' && hotel?.id ? <EventSuggestionsPanel hotelId={hotel.id} onChanged={setPendingSuggestions} onPublished={()=>void load(true)} onProposeEvent={onProposeEvent}/> : tab==='revpar_simulator' ? <RevPARImpactSimulator events={events} hotels={hotels} selectedHotelId={selectedHotelId} onSelectEvent={onSelectEvent}/> : <>
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-wrap gap-2"><button type="button" onClick={()=>setDateFilter('active_upcoming')} className={dateFilter==='active_upcoming'?'rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white dark:bg-white dark:text-slate-900':'rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold dark:border-slate-700'}>En cours + à venir</button><button type="button" onClick={()=>setDateFilter('past')} className={dateFilter==='past'?'rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white dark:bg-white dark:text-slate-900':'rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold dark:border-slate-700'}>Passés</button><button type="button" onClick={()=>setDateFilter('all')} className={dateFilter==='all'?'rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white dark:bg-white dark:text-slate-900':'rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold dark:border-slate-700'}>Tous</button></div>
           <label className="relative block w-full sm:max-w-xs"><Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"/><input value={search} onChange={(e)=>setSearch(e.target.value)} placeholder="Événement, ville, lieu…" className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm dark:border-slate-700 dark:bg-slate-900 dark:text-white"/></label>

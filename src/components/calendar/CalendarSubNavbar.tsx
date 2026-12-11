@@ -13,17 +13,20 @@ import {
   History,
   MapPin,
   Compass,
+  ClipboardCheck,
 } from 'lucide-react';
 
-export type CalendarSubTabMode = 'table' | 'calendar' | 'explorer' | 'heatmap' | 'school_holidays';
+export type CalendarSubTabMode = 'table' | 'calendar' | 'explorer' | 'heatmap' | 'school_holidays' | 'validation';
 
 interface CalendarSubNavbarProps {
   activeTab: CalendarSubTabMode;
   onChangeTab: (tab: CalendarSubTabMode) => void;
   onOpenSources: () => void;
-  onOpenImportHistory: () => void;
+  onOpenImportHistory?: () => void;
   onOpenGeo?: () => void;
-  holidaysCount?: number;
+  holidaysCount: number;
+  /** Propositions et impacts en attente de décision humaine. */
+  pendingValidationCount?: number | null;
 }
 
 export const CalendarSubNavbar: React.FC<CalendarSubNavbarProps> = ({
@@ -32,7 +35,8 @@ export const CalendarSubNavbar: React.FC<CalendarSubNavbarProps> = ({
   onOpenSources,
   onOpenImportHistory,
   onOpenGeo,
-  holidaysCount = 57,
+  holidaysCount,
+  pendingValidationCount = null,
 }) => {
   return (
     <div className="flex items-center gap-1 border-b border-slate-200/90 bg-white px-2 pt-1 pb-0 rounded-2xl shadow-2xs overflow-x-auto">
@@ -88,7 +92,23 @@ export const CalendarSubNavbar: React.FC<CalendarSubNavbarProps> = ({
         <span>Tension du marché ↗</span>
       </button>
 
-      {/* 4. Vacances scolaires - EXACT MATCH WITH USER SCREENSHOT */}
+      {/* File de validation : propositions sourcées et impacts à valider (auparavant hors menu). */}
+      <button
+        onClick={() => onChangeTab('validation')}
+        className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold transition-all relative border-b-2 cursor-pointer whitespace-nowrap ${
+          activeTab === 'validation'
+            ? 'text-violet-900 border-violet-600 font-extrabold'
+            : 'text-slate-600 hover:text-slate-900 border-transparent hover:border-slate-300'
+        }`}
+      >
+        <ClipboardCheck className={`w-4 h-4 ${activeTab === 'validation' ? 'text-violet-600' : 'text-slate-400'}`} />
+        <span>File de validation</span>
+        {pendingValidationCount ? (
+          <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">{pendingValidationCount}</span>
+        ) : null}
+      </button>
+
+      {/* 4. Vacances scolaires (calendrier officiel, zone de l'hôtel) */}
       <button
         onClick={() => onChangeTab('school_holidays')}
         className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold transition-all relative border-b-2 cursor-pointer whitespace-nowrap ${
@@ -125,6 +145,7 @@ export const CalendarSubNavbar: React.FC<CalendarSubNavbarProps> = ({
       </button>
 
       {/* 7. Import & Historique */}
+      {onOpenImportHistory && (
       <button
         onClick={onOpenImportHistory}
         className="flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-slate-600 hover:text-slate-900 border-b-2 border-transparent hover:border-slate-300 transition-all cursor-pointer whitespace-nowrap"
@@ -132,6 +153,7 @@ export const CalendarSubNavbar: React.FC<CalendarSubNavbarProps> = ({
         <History className="w-4 h-4 text-slate-400" />
         <span>Import & Historique</span>
       </button>
+      )}
     </div>
   );
 };

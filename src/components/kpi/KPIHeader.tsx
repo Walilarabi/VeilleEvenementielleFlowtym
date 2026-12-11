@@ -6,7 +6,7 @@ import {
   TrendingUp,
   Eye,
   ShieldCheck,
-  RotateCcw,
+  Plus,
 } from 'lucide-react';
 import { EventItem, FilterState } from '../../types';
 
@@ -25,7 +25,7 @@ export const KPIHeader: React.FC<KPIHeaderProps> = ({
 }) => {
   // Compute reactive counts
   const totalEvents = events.length;
-  const upcomingCount = events.filter((e) => new Date(e.startDate) >= new Date('2026-10-01')).length;
+  const upcomingCount = events.filter((e) => e.endDate >= new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Paris' }).format(new Date())).length;
   const hyperCount = events.filter((e) => e.impactLevel === 'hyper').length;
   const criticalCount = events.filter((e) => e.impactLevel === 'critique').length;
   const rmsPrioritiesCount = events.filter((e) => e.scoreBreakdown.finalRMScore >= 50).length;
@@ -57,8 +57,8 @@ export const KPIHeader: React.FC<KPIHeaderProps> = ({
           onClick={onTriggerRefresh}
           className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold text-white bg-violet-600 hover:bg-violet-700 rounded-xl shadow-xs hover:shadow-sm transition-all shrink-0 cursor-pointer active:scale-95"
         >
-          <RotateCcw className="w-3.5 h-3.5 text-white" />
-          <span>Actualiser</span>
+          <Plus className="w-3.5 h-3.5 text-white" />
+          <span>Proposer un événement</span>
         </button>
       </div>
 

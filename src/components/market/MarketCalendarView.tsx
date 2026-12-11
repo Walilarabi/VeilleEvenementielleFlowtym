@@ -55,7 +55,11 @@ import {
   formatDateKey,
   isEventGeographicallyRelevant,
   getHotelCatchmentDescription,
+  TENSION_THRESHOLDS,
+  type HotelBook,
 } from '../../utils/marketDemand';
+import { useAuth } from '../../auth/AuthProvider';
+import { getHotelForecasts, getPerformanceSummary } from '../../services/revenueApiClient';
 import { exportMarketDemandReportPDF } from '../../utils/exportMarketPdf';
 import { SchoolHolidaysImpactView } from './SchoolHolidaysImpactView';
 import { LighthouseCompetitiveIntelligenceView } from '../pricing/LighthouseCompetitiveIntelligenceView';
@@ -136,6 +140,51 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
     }
   }, [selectedDateInfo]);
 
+  // Carnet de l'hôtel (référentiel KPI serveur) et prévision baseline sur les 3 mois affichés.
+  const { supabase } = useAuth();
+  const [book, setBook] = useState<HotelBook | null>(null);
+  const [bookStatus, setBookStatus] = useState<string>('Chargement du carnet…');
+  useEffect(() => {
+    let active = true;
+    if (!supabase || !currentHotel?.id) { setBook(null); setBookStatus('Session indisponible : carnet non chargé.'); return; }
+    const from = formatDateKey(currentYear, currentMonth, 1);
+    const endMonth = new Date(currentYear, currentMonth + 3, 0);
+    const to = formatDateKey(endMonth.getFullYear(), endMonth.getMonth(), endMonth.getDate());
+    setBookStatus('Chargement du carnet…');
+    void Promise.allSettled([getPerformanceSummary(supabase, currentHotel.id, from, to), getHotelForecasts(supabase, currentHotel.id, from, to)])
+      .then(([perf, fc]) => {
+        if (!active) return;
+        const map: HotelBook = new Map();
+        let otbDays = 0, fcDays = 0;
+        if (perf.status === 'fulfilled' && !perf.value.performance.partial) {
+          for (const d of perf.value.performance.daily) {
+            if (d.occupancyPct == null) continue;
+            map.set(d.stayDate, { otbOccupancyPct: d.occupancyPct, forecastOccupancyPct: null });
+            otbDays++;
+          }
+        }
+        if (fc.status === 'fulfilled') {
+          const latest = new Map<string, any>();
+          for (const r of (fc.value.data ?? []) as any[]) {
+            const prev = latest.get(r.stay_date);
+            if (!prev || (r.revenue_forecast_runs?.as_of ?? '') > (prev.revenue_forecast_runs?.as_of ?? '')) latest.set(r.stay_date, r);
+          }
+          for (const [date, r] of latest) {
+            if (r.occupancy_p50 == null) continue;
+            map.set(date, { otbOccupancyPct: map.get(date)?.otbOccupancyPct ?? null, forecastOccupancyPct: Number(r.occupancy_p50) });
+            fcDays++;
+          }
+        }
+        setBook(map);
+        setBookStatus(otbDays || fcDays
+          ? `Carnet de l'hôtel : ${otbDays} nuitée(s) ; prévision baseline : ${fcDays} nuitée(s).`
+          : perf.status === 'fulfilled' && perf.value.performance.partial
+            ? "Carnet non pris en compte : aucune source de réservations complète (référence PMS absente)."
+            : "Aucun carnet ni prévision pour ces dates : la tension ne repose que sur les événements validés.");
+      });
+    return () => { active = false; };
+  }, [supabase, currentHotel?.id, currentYear, currentMonth]);
+
   // Calcul dynamique des 3 mois consécutifs : Mois en cours, Mois+1, Mois+2
   const getMonthYearOffset = (baseYear: number, baseMonth: number, offset: number) => {
     const totalMonths = baseYear * 12 + baseMonth + offset;
@@ -150,18 +199,18 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
 
   // Mois 1 : mois courant
   const monthData1 = useMemo(() => {
-    return getMonthMarketGrid(m1.year, m1.month, relevantEvents, currentHotel);
-  }, [m1.year, m1.month, relevantEvents, currentHotel]);
+    return getMonthMarketGrid(m1.year, m1.month, relevantEvents, currentHotel, book);
+  }, [m1.year, m1.month, relevantEvents, currentHotel, book]);
 
   // Mois 2 : mois suivant
   const monthData2 = useMemo(() => {
-    return getMonthMarketGrid(m2.year, m2.month, relevantEvents, currentHotel);
-  }, [m2.year, m2.month, relevantEvents, currentHotel]);
+    return getMonthMarketGrid(m2.year, m2.month, relevantEvents, currentHotel, book);
+  }, [m2.year, m2.month, relevantEvents, currentHotel, book]);
 
   // Mois 3 : 2ème mois suivant (ex: Janvier 2027)
   const monthData3 = useMemo(() => {
-    return getMonthMarketGrid(m3.year, m3.month, relevantEvents, currentHotel);
-  }, [m3.year, m3.month, relevantEvents, currentHotel]);
+    return getMonthMarketGrid(m3.year, m3.month, relevantEvents, currentHotel, book);
+  }, [m3.year, m3.month, relevantEvents, currentHotel, book]);
 
   // Animation state for smooth month transitions (fade-in + horizontal slide)
   const [animationClass, setAnimationClass] = useState<string>('animate-calendar-fade');
@@ -224,9 +273,9 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
   const totalForte = monthData1.stats.forteCount + monthData2.stats.forteCount + monthData3.stats.forteCount;
   const totalMoyenne = monthData1.stats.moyenneCount + monthData2.stats.moyenneCount + monthData3.stats.moyenneCount;
   const totalFaible = monthData1.stats.faibleCount + monthData2.stats.faibleCount + monthData3.stats.faibleCount;
-  const combinedAvgTO = Math.round(
-    (monthData1.stats.avgOccupancy + monthData2.stats.avgOccupancy + monthData3.stats.avgOccupancy) / 3
-  );
+  const knownMonths = [monthData1, monthData2, monthData3].map((m) => m.stats.avgOccupancy).filter((v): v is number => v !== null);
+  const combinedAvgTO = knownMonths.length ? Math.round(knownMonths.reduce((a, b) => a + b, 0) / knownMonths.length) : null;
+  const totalUnknown = monthData1.stats.unknownCount + monthData2.stats.unknownCount + monthData3.stats.unknownCount;
 
   // Configuration de la visualisation Recharts (Évolution de la demande, barres & pics sur 3 mois)
   const [chartScope, setChartScope] = useState<'month1' | 'month2' | 'month3' | 'all3'>('all3');
@@ -280,7 +329,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
           year: 'numeric',
         }),
         intensity: d.intensity,
-        occupancy: d.projectedOccupancy,
+        occupancy: d.occupancySource ? d.projectedOccupancy : null,
         maxRMScore: d.maxRMScore,
         demandLevel: d.demandLevel,
         eventCount: d.eventCount,
@@ -462,7 +511,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
               {monthData.stats.forteCount} j.
             </span>
             <span className="text-slate-300">·</span>
-            <span className="text-violet-700 font-extrabold" title="Moyenne d'un TO indicatif dérivé des événements, pas d'une prévision">{monthData.stats.avgOccupancy}% TO indicatif</span>
+            <span className="text-violet-700 font-extrabold" title="Moyenne des nuitées dont le carnet ou la prévision est connu">{monthData.stats.avgOccupancy === null ? 'remplissage inconnu' : `${monthData.stats.avgOccupancy} % remplissage`}</span>
           </div>
         </div>
 
@@ -927,15 +976,18 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-violet-800 flex items-center gap-1.5">
                 <Percent className="w-3.5 h-3.5 text-violet-600" />
-                TO indicatif (heuristique)
+                Remplissage moyen de l'hôtel
               </span>
               <span className="text-xs text-violet-600 font-semibold">{currentHotel.name}</span>
             </div>
             <div className="text-2xl font-black text-violet-950 mt-1 tabular-nums">
-              {combinedAvgTO}%
+              {combinedAvgTO === null ? '—' : `${combinedAvgTO} %`}
             </div>
             <div className="text-[11px] text-violet-700 mt-1">
-              Déduit des seuls événements, sans le carnet de l’hôtel : ce n’est pas une prévision
+              {bookStatus}
+            </div>
+            <div className="text-[10px] text-violet-600 mt-1">
+              Tension = le plus fort du remplissage (prévision, sinon carnet) et du score de l'événement validé. Forte ≥ {TENSION_THRESHOLDS.forte}, moyenne ≥ {TENSION_THRESHOLDS.moyenne}.{totalUnknown ? ` ${totalUnknown} nuitée(s) sans donnée : non classées.` : ''}
             </div>
           </div>
         </div>
@@ -1161,7 +1213,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  TO indicatif, heuristique événements (%)
+                  Remplissage hôtel, prévision sinon carnet (%)
                 </button>
                 <button
                   onClick={() => setChartMetric('both')}
@@ -1348,9 +1400,9 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                           </span>
                         </div>
                         <div className="flex justify-between items-center">
-                          <span className="text-slate-400" title="Dérivé de l'intensité événementielle, ce n'est ni une prévision ni une donnée de réservation">TO indicatif (heuristique) :</span>
+                          <span className="text-slate-400">Remplissage (prévision sinon carnet) :</span>
                           <span className="font-bold text-violet-300 tabular-nums">
-                            {data.occupancy}%
+                            {data.occupancy == null ? '—' : `${data.occupancy}%`}
                           </span>
                         </div>
                         {dInfo.maxRMScore > 0 && (
@@ -1462,7 +1514,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                     yAxisId="right"
                     type="monotone"
                     dataKey="occupancy"
-                    name="TO indicatif (heuristique)"
+                    name="Remplissage hôtel (%)"
                     stroke="#7c3aed"
                     strokeWidth={2}
                     strokeDasharray={chartViewMode === 'bars-combo' ? '4 4' : undefined}
@@ -1718,9 +1770,9 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
 
                   <div className="grid grid-cols-2 gap-2 pt-1">
                     <div className="bg-slate-800/80 p-2 rounded-xl border border-slate-700/60">
-                      <div className="text-[10px] text-slate-400" title="Dérivé de l'intensité événementielle, ce n'est ni une prévision ni une donnée de réservation">TO indicatif (heuristique)</div>
+                      <div className="text-[10px] text-slate-400">{d.occupancySource === 'forecast' ? 'Prévision de remplissage' : d.occupancySource === 'otb' ? 'Remplissage en carnet' : 'Remplissage'}</div>
                       <div className="text-sm font-extrabold text-violet-300 tabular-nums">
-                        {d.projectedOccupancy}%
+                        {d.occupancySource ? `${d.projectedOccupancy}%` : '—'}
                       </div>
                     </div>
                     <div className="bg-slate-800/80 p-2 rounded-xl border border-slate-700/60">
@@ -1765,7 +1817,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                       Recommandation RM :
                     </div>
                     <div className="text-slate-200 leading-tight">
-                      {d.adrAdvice} · {d.minStayAdvice}
+                      {d.adrAdvice}
                     </div>
                   </div>
                 </div>
@@ -1915,9 +1967,9 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
 
                   <div className="pt-3 border-t border-slate-200/70 space-y-2.5">
                     <div className="flex justify-between text-xs">
-                      <span className="text-slate-600">Taux d'occupation estimé :</span>
+                      <span className="text-slate-600">{selectedDateInfo.occupancySource === 'forecast' ? 'Prévision de remplissage :' : 'Remplissage en carnet :'}</span>
                       <span className="font-extrabold text-slate-900 tabular-nums">
-                        {selectedDateInfo.projectedOccupancy}% ({currentHotel.roomCount === null ? '—' : `${Math.round((selectedDateInfo.projectedOccupancy / 100) * currentHotel.roomCount)} ch.`})
+                        {!selectedDateInfo.occupancySource ? 'non disponible' : `${selectedDateInfo.projectedOccupancy}% (${currentHotel.roomCount === null ? '—' : `${Math.round((selectedDateInfo.projectedOccupancy / 100) * currentHotel.roomCount)} ch.`})`}
                       </span>
                     </div>
                     <div className="flex justify-between text-xs">
@@ -1927,7 +1979,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                       </span>
                     </div>
                     <div className="flex justify-between text-xs">
-                      <span className="text-slate-600">Affluence cumulée estimée :</span>
+                      <span className="text-slate-600">Fréquentation annoncée cumulée :</span>
                       <span className="font-bold text-slate-800 tabular-nums">
                         {selectedDateInfo.totalAttendance.toLocaleString('fr-FR')} pax
                       </span>
@@ -1940,22 +1992,11 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                   <div>
                     <div className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mb-3">
                       <DollarSign className="w-4 h-4 text-emerald-600" />
-                      Stratégie Tarifaire Recommandée
+                      Prix : voir Décisions RM
                     </div>
 
-                    <div className="bg-white rounded-xl p-3 border border-slate-200/60 space-y-2">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-slate-500">Ajustement ADR conseillé :</span>
-                        <span className="font-black text-emerald-700 text-sm">
-                          {selectedDateInfo.adrAdvice}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-slate-500">Restriction de séjour (MinLOS) :</span>
-                        <span className="font-bold text-slate-800">
-                          {selectedDateInfo.minStayAdvice}
-                        </span>
-                      </div>
+                    <div className="bg-white rounded-xl p-3 border border-slate-200/60 text-xs text-slate-600">
+                      Cet écran ne conseille pas de prix : le moteur de recommandation (Décisions RM) chiffre la contribution de chaque source, événements compris, et exige une validation humaine.
                     </div>
                   </div>
 
