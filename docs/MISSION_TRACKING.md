@@ -17,7 +17,8 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 | 2. Audit produit exhaustif | Non commencé | |
 | 3. Design premium | Non commencé | |
 | 4. Moteur de recommandation | Analysé partiellement (audit du 15/11) | `docs/RMS_INTEGRAL_CTO_AUDIT.md` §6 |
-| 5–9. Connectivité Lighthouse, D-EDGE, PMS, Hub, UI | Non commencé (catalogues archivés) | `docs/archive/` |
+| 5–7. Recherche connectivité Lighthouse, D-EDGE, PMS | **Fait (documentaire, 11/12)** | `docs/LIGHTHOUSE_INTEGRATION.md`, `docs/DEDGE_INTEGRATION.md`, `docs/PMS_INTEGRATION_MATRIX.md` |
+| 8–9. Connectivity Hub, UI connectivité | Non commencé ; ordre d'intégration recommandé dans la matrice PMS §4 | |
 | 10–12. Mode manuel, n8n, réconciliation | Imports Lighthouse et planning PMS existants dans le socle | |
 | 13. Référentiel KPI | `src/domain/revenueMetrics.ts` testé, à étendre | |
 | 14–19 | Non commencé | |
@@ -31,6 +32,12 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Référence de tests : socle 30/30, tsc et build OK ; `main` recette tarifaire 13/20.
 - CI GitHub verte sur la branche (run 48840965540, commit `1792127`), y compris `deno check` et `npm audit`.
 
+### 11/12/2026 — Phases 5 à 7 (recherche connectivité, aucun code de connecteur)
+- Lighthouse : API v3 publique et documentée, mais réservée au « reporting » ; affichage commercial dans FLOWTYM soumis à accord écrit de Lighthouse (bloquant). Quota 20 requêtes/endpoint/jour. L'import fichier reste le mode principal.
+- D-EDGE : aucune documentation publique ; partenariat, sandbox, certification et pilote 3–5 hôtels obligatoires. Lecture des réservations par un RMS non confirmée publiquement.
+- PMS : seuls Mews, Apaleo, Cloudbeds et OPERA Cloud (OHIP) ont une API publique. Medialog, THAÏS, Septeo : aucune doc publique, partenariat à négocier.
+- Code simulé repéré, sans appelant : `getLighthouseRatesForDate` et `getDEdgeInventoryForDate` (à supprimer dans le chantier Hub) ; l'en-tête de `dedgeConnectivityService.ts` cite des noms d'API D-EDGE non vérifiables.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. **Planning tarifaire et configuration tarifaire** (reprendre l'UI AI Studio de `main`, la persistance passe par une migration RLS et `revenue-api` ; corriger les 7 tests en échec de la recette avant reprise).
@@ -40,6 +47,8 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 5. **Connectivity Hub** et page connectivité : reprendre l'UI des connecteurs de `main` sans leurs états simulés.
 
 ## Actions humaines en attente
+
+- Connectivité (détail dans `docs/PMS_INTEGRATION_MATRIX.md` §5) : savoir si le Topsys du pilote est la version « My apaleo » ; demander l'accord écrit d'affichage et le prix de l'add-on API à Lighthouse ; ouvrir une demande de partenariat RMS D-EDGE ; contacter Medialog, THAÏS et Septeo.
 
 - Restreindre ou régénérer la clé Google Maps exposée dans l'historique public, puis la fournir via `VITE_GOOGLE_MAPS_API_KEY` dans Vercel.
 - Vérifier dans Vercel quelle branche est configurée comme production pour `mon-flowtym-rms`.
