@@ -89,6 +89,13 @@ export function contentScore(values: unknown[], field: FieldDefinition, options:
   return okCount / sample.length;
 }
 
+/** Part des lignes (200 premières) où la colonne est renseignée. */
+export function fillRate(rows: unknown[][], column: number): number {
+  const sample = rows.slice(0, 200);
+  if (sample.length === 0) return 0;
+  return sample.filter((r) => !isBlank(r[column])).length / sample.length;
+}
+
 export function isPersonalDataHeader(header: string): boolean {
   const h = normalizeToken(header);
   const tokens = h.split(" ");
@@ -114,7 +121,16 @@ export function suggestMapping(
       if (hs < 0.55) continue;
       const cs = contentScore(values, field, options);
       if (cs < 0.6) continue;
-      const score = hs * 0.75 + cs * 0.25;
+      let score = hs * 0.75 + cs * 0.25;
+      // Un champ obligatoire doit être renseigné sur presque toutes les lignes : une colonne
+      // remplie sur 3 % des lignes (« Moteur de réservation » dans l'export D-EDGE réel) ne peut
+      // pas porter le numéro de réservation, même si son intitulé ressemble.
+      // Idem pour la ligne de réservation, qui entre dans la clé naturelle.
+      if (field.required || field.key === "line_ref") {
+        const fill = fillRate(rows, column);
+        if (fill < 0.9) score *= fill;
+        if (score < 0.5) continue;
+      }
       candidates.push({ field, column, score, reason: `intitulé « ${header} » (${Math.round(hs * 100)} %), contenu conforme à ${Math.round(cs * 100)} %` });
     }
   });

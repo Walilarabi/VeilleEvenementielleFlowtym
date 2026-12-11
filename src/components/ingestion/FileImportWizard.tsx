@@ -10,6 +10,7 @@ import {
 } from '../../domain/ingestion/columnMapping';
 import { buildImportPreview, issuesToCsv, type ImportPreview, type RowStatus } from '../../domain/ingestion/importPreview';
 import { DEFAULT_PARSE_OPTIONS, isBlank, type ParseOptions } from '../../domain/ingestion/valueParsers';
+import { BUILTIN_IMPORT_TEMPLATES, isBuiltinTemplate } from '../../domain/ingestion/builtinTemplates';
 import { listImportTemplates, runIngestion, saveImportTemplate, type IngestionHotel, type IngestionRunResult } from '../../services/manualIngestionRepository';
 import { buttonPrimary, buttonSecondary, cardClass, inputClass } from '../planning/planningUi';
 import { DATASET_LABEL, downloadText, observedAtFromFileName, toLocalInput } from './ingestionUi';
@@ -48,6 +49,7 @@ export const FileImportWizard: React.FC<Props> = ({ hotel, canEdit, onImported, 
   const [wideColumns, setWideColumns] = useState<number[]>([]);
   const [templates, setTemplates] = useState<ImportTemplate[]>([]);
   const [appliedTemplate, setAppliedTemplate] = useState<string | null>(null);
+  const [appliedBuiltin, setAppliedBuiltin] = useState(false);
   const [rowFilter, setRowFilter] = useState<'all' | RowStatus>('all');
   const [saveTemplate, setSaveTemplate] = useState(false);
   const [templateName, setTemplateName] = useState('');
@@ -78,6 +80,7 @@ export const FileImportWizard: React.FC<Props> = ({ hotel, canEdit, onImported, 
       const norm = (h: string) => h.trim().toLowerCase();
       setWideColumns((tpl.parseOptions.wideCompetitorColumns ?? []).map((h) => sh.headers.findIndex((x) => norm(x) === norm(h))).filter((i) => i >= 0));
       setAppliedTemplate(tpl.name);
+      setAppliedBuiltin(isBuiltinTemplate(tpl));
       setTemplateName(tpl.name);
     } else {
       setAppliedTemplate(null);
@@ -106,7 +109,8 @@ export const FileImportWizard: React.FC<Props> = ({ hotel, canEdit, onImported, 
       const sh = t.sheets[0];
       const rank = rankDatasets(sh.headers, sh.rows, parse);
       setRanking(rank);
-      const match = findMatchingTemplate(templates, sh.headers);
+      // Modèles de l'hôtel d'abord : à égalité, ils l'emportent sur les modèles fournis.
+      const match = findMatchingTemplate([...templates, ...BUILTIN_IMPORT_TEMPLATES], sh.headers);
       applyDataset(match?.template.dataset ?? rank[0].dataset, sh, match?.template ?? null);
     } catch (e) {
       setTable(null);
@@ -247,7 +251,7 @@ export const FileImportWizard: React.FC<Props> = ({ hotel, canEdit, onImported, 
               <span className="mt-1 block font-normal text-slate-500">{def.description}</span>
             </label>
             <div className="space-y-2 text-xs">
-              {appliedTemplate && <p className="flex items-center gap-2 rounded-lg bg-violet-50 px-3 py-2 text-violet-900 dark:bg-violet-950/40 dark:text-violet-200"><Sparkles className="h-4 w-4" aria-hidden="true" />Modèle « {appliedTemplate} » appliqué automatiquement (mêmes colonnes que lors d'un import précédent).</p>}
+              {appliedTemplate && <p className="flex items-center gap-2 rounded-lg bg-violet-50 px-3 py-2 text-violet-900 dark:bg-violet-950/40 dark:text-violet-200"><Sparkles className="h-4 w-4" aria-hidden="true" />Modèle « {appliedTemplate} » appliqué automatiquement ({appliedBuiltin ? 'format reconnu, modèle fourni par FLOWTYM : vérifiez le mapping avant d’importer' : 'mêmes colonnes que lors d’un import précédent'}).</p>}
               {suggestion.personalDataColumns.length > 0 && (
                 <p className="flex items-start gap-2 rounded-lg bg-amber-50 px-3 py-2 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200"><ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />Colonnes de données personnelles détectées et <strong>jamais stockées</strong> : {suggestion.personalDataColumns.map((c) => sheet.headers[c]).join(', ')}.</p>
               )}
