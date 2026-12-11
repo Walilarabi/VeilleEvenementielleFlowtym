@@ -180,7 +180,9 @@ async function ingestRoute(req: ApiRequest, ctx: ApiContext, hotel: ApiHotel, da
   if (onInvalid !== "reject_batch" && onInvalid !== "skip_invalid") return err(400, "INVALID_OPTIONS", "options.onInvalid : reject_batch ou skip_invalid");
   const connector = findConnector(connectorId);
   if (!connector || connector.transport !== "push_api") return err(400, "INVALID_CONNECTOR", "connectorId inconnu ou non poussé (attendu : integration_api_v1)");
-  const clientKey = req.headers.get("idempotency-key");
+  // Un en-tête vide (fréquent dans les outils d'automatisation) vaut absence de clé.
+  const rawKey = req.headers.get("idempotency-key");
+  const clientKey = rawKey !== null && rawKey.trim() !== "" ? rawKey.trim() : null;
   if (clientKey !== null && !IDEMPOTENCY_KEY_RE.test(clientKey)) {
     return err(400, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key : 8 à 128 caractères parmi A-Z a-z 0-9 _ . : -");
   }

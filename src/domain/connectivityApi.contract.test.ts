@@ -115,6 +115,9 @@ test("idempotency: same content replays without writing; same key with other con
   const noKey2 = await handleIntegrationApi(req("POST", ingestPath("market_demand"), { ...demandBody(80), records: [...demandBody(80).records] }), ctx(store));
   assert.equal(noKey1.status, 201);
   assert.equal(noKey2.body.replayed, true);
+  // Un en-tête Idempotency-Key vide (n8n sans runKey) vaut absence de clé.
+  const emptyKey = await handleIntegrationApi(req("POST", ingestPath("market_demand"), demandBody(80), { "Idempotency-Key": "" }), ctx(store));
+  assert.equal(emptyKey.body.replayed, true);
 });
 
 test("invalid batch is refused entirely by default (422, nothing written); skip_invalid writes the valid lines", async () => {

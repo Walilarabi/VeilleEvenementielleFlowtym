@@ -1,0 +1,240 @@
+{
+  "name": "FLOWTYM 03 — Surveillance de la fraîcheur des flux",
+  "nodes": [
+    {
+      "id": "e498723b-f7c6-5e45-b7fd-85a808eaa462",
+      "name": "Toutes les heures",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "630d77de-b5d5-5755-b81c-970f24af3c7f",
+      "name": "Configuration FLOWTYM",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ],
+      "notes": "Valeurs non secrètes à remplacer. Le mot de passe du compte d'intégration est dans l'identifiant n8n Custom Auth, jamais ici.",
+      "notesInFlow": true,
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "d4ca210c-6d00-57b7-a3cd-7b72adcf7259",
+              "name": "supabaseUrl",
+              "value": "https://VOTRE-PROJET.supabase.co",
+              "type": "string"
+            },
+            {
+              "id": "f1e0f2b3-b9cb-5e06-ac0d-b5f917354d1c",
+              "name": "publishableKey",
+              "value": "CLE_PUBLIQUE_ANON_OU_PUBLISHABLE",
+              "type": "string"
+            },
+            {
+              "id": "2b9bd4da-45e4-537b-af11-137a3ccc32ca",
+              "name": "hotelId",
+              "value": "00000000-0000-0000-0000-000000000000",
+              "type": "string"
+            },
+            {
+              "id": "1f7a009c-b699-5508-a63f-42ccf40fbabe",
+              "name": "alertEmail",
+              "value": "revenue@VOTRE-HOTEL.example",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "bcba67ad-4087-5bd9-bfd6-401083b01ba8",
+      "name": "Jeton Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "notes": "Identifiant n8n « Custom Auth » à créer : {\"body\": {\"email\": \"integration@…\", \"password\": \"…\"}}",
+      "notesInFlow": true,
+      "executeOnce": true,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Configuration FLOWTYM').first().json.supabaseUrl }}/auth/v1/token?grant_type=password",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $('Configuration FLOWTYM').first().json.publishableKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}",
+        "options": {}
+      }
+    },
+    {
+      "id": "9a40dede-e662-5e3e-a56f-7c2eccd95af1",
+      "name": "État des flux",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $('Configuration FLOWTYM').first().json.supabaseUrl }}/functions/v1/revenue-api/v1/hotels/{{ $('Configuration FLOWTYM').first().json.hotelId }}/connectivity-status",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Jeton Supabase').first().json.access_token }}"
+            },
+            {
+              "name": "apikey",
+              "value": "={{ $('Configuration FLOWTYM').first().json.publishableKey }}"
+            },
+            {
+              "name": "X-Flowtym-Client",
+              "value": "n8n"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "acfbe26a-a753-5a95-9ada-5820a6ce6617",
+      "name": "Flux en retard ou en échec",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Alerte si un flux est en retard sur sa fraîcheur attendue ou si son dernier envoi a échoué.\n// Aucun élément en sortie = rien à signaler (le courriel n'est pas envoyé).\nconst res = $input.first().json;\nif (res.statusCode !== 200) throw new Error(`Lecture de l'état des flux impossible (${res.statusCode}) : ${res.body?.message ?? ''}`);\nconst feeds = res.body?.feeds ?? [];\nconst problems = feeds.filter((f) => f.freshness === 'late' || f.lastFailure);\nif (problems.length === 0) return [];\nconst lines = problems.map((f) => `- ${f.dataset} / ${f.sourceSystem} : ` + [\n  f.freshness === 'late' ? `dernière extraction il y a ${f.ageHours} h` : null,\n  f.lastFailure ? `dernier envoi en échec (${f.lastFailure.error ?? 'erreur inconnue'})` : null,\n].filter(Boolean).join(' ; '));\nreturn [{ json: { subject: `FLOWTYM : ${problems.length} flux de données à vérifier`, text: lines.join('\\n') } }];"
+      }
+    },
+    {
+      "id": "41c91518-9190-57af-9d43-35199824de22",
+      "name": "Alerte par courriel",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1100,
+        0
+      ],
+      "notes": "Identifiant SMTP n8n à créer. Désactiver ce nœud tant qu'aucun destinataire n'est validé.",
+      "notesInFlow": true,
+      "parameters": {
+        "fromEmail": "n8n@VOTRE-HOTEL.example",
+        "toEmail": "={{ $('Configuration FLOWTYM').first().json.alertEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Toutes les heures": {
+      "main": [
+        [
+          {
+            "node": "Configuration FLOWTYM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Configuration FLOWTYM": {
+      "main": [
+        [
+          {
+            "node": "Jeton Supabase",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Jeton Supabase": {
+      "main": [
+        [
+          {
+            "node": "État des flux",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "État des flux": {
+      "main": [
+        [
+          {
+            "node": "Flux en retard ou en échec",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flux en retard ou en échec": {
+      "main": [
+        [
+          {
+            "node": "Alerte par courriel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "flowtymApiVersion": "v1",
+    "description": "Toutes les heures, lit l'état des flux FLOWTYM et envoie une alerte si un flux est en retard ou en échec. Lecture seule.",
+    "verification": "Structure et code des nœuds testés hors n8n (src/domain/n8nWorkflows.test.ts). Jamais importé ni exécuté dans une instance n8n réelle."
+  }
+}

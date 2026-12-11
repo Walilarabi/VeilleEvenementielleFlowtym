@@ -1,0 +1,262 @@
+{
+  "name": "FLOWTYM 01 — Dépôt de données canoniques par webhook",
+  "nodes": [
+    {
+      "id": "f0a8d82a-e713-546d-882f-2ba6f98c8163",
+      "name": "Webhook dépôt",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "7c39ebd5-7960-54e8-89af-ea4e3946f7de",
+      "notes": "Protégé par un identifiant n8n « Header Auth » (secret partagé avec l'émetteur).",
+      "notesInFlow": true,
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "flowtym-depot",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "76ca5abd-269c-5e9d-ac58-daf434737d3e",
+      "name": "Configuration FLOWTYM",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ],
+      "notes": "Valeurs non secrètes à remplacer. Le mot de passe du compte d'intégration est dans l'identifiant n8n Custom Auth, jamais ici.",
+      "notesInFlow": true,
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "ebc59623-7105-5b81-bb6a-27209d01f3de",
+              "name": "supabaseUrl",
+              "value": "https://VOTRE-PROJET.supabase.co",
+              "type": "string"
+            },
+            {
+              "id": "344fcac8-b093-5e36-9fb0-4f81f75f44da",
+              "name": "publishableKey",
+              "value": "CLE_PUBLIQUE_ANON_OU_PUBLISHABLE",
+              "type": "string"
+            },
+            {
+              "id": "8181d31a-5f53-52b5-bc5e-9eb5e455738b",
+              "name": "hotelId",
+              "value": "00000000-0000-0000-0000-000000000000",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "4365fe3f-0066-51e8-aa6b-ae7a43eae93d",
+      "name": "Jeton Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "notes": "Identifiant n8n « Custom Auth » à créer : {\"body\": {\"email\": \"integration@…\", \"password\": \"…\"}}",
+      "notesInFlow": true,
+      "executeOnce": true,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Configuration FLOWTYM').first().json.supabaseUrl }}/auth/v1/token?grant_type=password",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $('Configuration FLOWTYM').first().json.publishableKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}",
+        "options": {}
+      }
+    },
+    {
+      "id": "179879c6-e1ea-50ad-ba38-4bca09cd33c5",
+      "name": "Découpage en lots",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Entrée : POST { dataset, sourceSystem, observedAt, records[], runKey? } reçu par le webhook.\n// Sortie : un élément par lot de 1000 enregistrements (l'API en accepte 5000 au plus).\n// runKey (facultatif, fourni par l'émetteur) rend la clé d'idempotence explicite ; sans lui,\n// FLOWTYM se sert de l'empreinte du contenu : un renvoi identique n'écrit rien deux fois.\nconst DATASETS = ['reservations', 'daily_performance', 'competitor_rates', 'market_demand', 'budget_targets'];\nconst CHUNK = 1000;\nconst raw = $('Webhook dépôt').first().json;\nconst body = raw.body ?? raw;\nif (!DATASETS.includes(body.dataset)) throw new Error(`dataset inconnu : ${body.dataset}`);\nif (!Array.isArray(body.records) || body.records.length === 0) throw new Error('records doit être un tableau non vide');\nif (typeof body.sourceSystem !== 'string' || typeof body.observedAt !== 'string') throw new Error('sourceSystem et observedAt sont obligatoires');\nconst runKey = String(body.runKey ?? '').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 90);\n// Seules deux options sont relayées : onInvalid (reject_batch | skip_invalid) et dryRun (essai sans écriture).\nconst o = body.options ?? {};\nconst options = {};\nif (o.onInvalid === 'reject_batch' || o.onInvalid === 'skip_invalid') options.onInvalid = o.onInvalid;\nif (o.dryRun === true) options.dryRun = true;\nconst out = [];\nfor (let i = 0; i < body.records.length; i += CHUNK) {\n  out.push({ json: {\n    dataset: body.dataset,\n    idempotencyKey: runKey.length >= 4 ? `${runKey}-${body.dataset}-${i / CHUNK}` : '',\n    payload: { sourceSystem: body.sourceSystem, observedAt: body.observedAt, records: body.records.slice(i, i + CHUNK), options },\n  } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "2a603766-3918-5b85-813c-b3885b4aa9d2",
+      "name": "Envoi à FLOWTYM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Configuration FLOWTYM').first().json.supabaseUrl }}/functions/v1/revenue-api/v1/hotels/{{ $('Configuration FLOWTYM').first().json.hotelId }}/ingest/{{ $json.dataset }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Jeton Supabase').first().json.access_token }}"
+            },
+            {
+              "name": "apikey",
+              "value": "={{ $('Configuration FLOWTYM').first().json.publishableKey }}"
+            },
+            {
+              "name": "X-Flowtym-Client",
+              "value": "n8n"
+            },
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $json.idempotencyKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.payload) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "c6d77b64-a77d-52bf-bec5-add5a94d1a1a",
+      "name": "Contrôle de la réponse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Contrôle de la réponse FLOWTYM. 201 = écrit ; 200 = rejeu d'un envoi identique (rien de réécrit).\n// Tout autre code arrête l'exécution : l'échec est visible dans n8n et déclenche le workflow d'erreur.\nconst out = [];\nfor (const item of $input.all()) {\n  const status = item.json.statusCode;\n  const body = item.json.body ?? {};\n  if (status !== 200 && status !== 201) {\n    const issues = (body.issues ?? []).slice(0, 5).map((i) => `ligne ${i.index} ${i.field ?? ''} ${i.message}`).join(' | ');\n    throw new Error(`FLOWTYM a refusé le lot (${status} ${body.error ?? ''}) : ${body.message ?? ''} ${issues}`);\n  }\n  out.push({ json: { jobId: body.jobId, replayed: body.replayed === true, dataset: body.dataset, received: body.received,\n    accepted: body.accepted, rejected: body.rejected, inserted: body.inserted, alreadyPresent: body.alreadyPresent } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "05d28929-e0f0-5a44-be7d-d2994483555c",
+      "name": "Réponse à l'émetteur",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, batches: $input.all().map((i) => i.json) }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook dépôt": {
+      "main": [
+        [
+          {
+            "node": "Configuration FLOWTYM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Configuration FLOWTYM": {
+      "main": [
+        [
+          {
+            "node": "Jeton Supabase",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Jeton Supabase": {
+      "main": [
+        [
+          {
+            "node": "Découpage en lots",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Découpage en lots": {
+      "main": [
+        [
+          {
+            "node": "Envoi à FLOWTYM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Envoi à FLOWTYM": {
+      "main": [
+        [
+          {
+            "node": "Contrôle de la réponse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Contrôle de la réponse": {
+      "main": [
+        [
+          {
+            "node": "Réponse à l'émetteur",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "flowtymApiVersion": "v1",
+    "description": "Un outil (script, autre workflow, partenaire) poste des enregistrements canoniques ; n8n les découpe et les envoie à l'API d'intégration v1.",
+    "verification": "Structure et code des nœuds testés hors n8n (src/domain/n8nWorkflows.test.ts). Jamais importé ni exécuté dans une instance n8n réelle."
+  }
+}

@@ -1,0 +1,289 @@
+{
+  "name": "FLOWTYM 02 — Tarifs concurrents reçus par courriel (CSV)",
+  "nodes": [
+    {
+      "id": "3199af28-b78c-5eb9-ab72-074ae2b0cbb1",
+      "name": "Courriel reçu",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "notes": "Identifiant IMAP d'une boîte dédiée aux rapports. Filtre à adapter (expéditeur du rate shopper).",
+      "notesInFlow": true,
+      "parameters": {
+        "mailbox": "INBOX",
+        "postProcessAction": "read",
+        "format": "simple",
+        "downloadAttachments": true,
+        "dataPropertyAttachmentsPrefixName": "attachment_",
+        "options": {
+          "customEmailConfig": "[\"UNSEEN\"]"
+        }
+      }
+    },
+    {
+      "id": "a8f045f9-bd62-5a3c-a0da-dc0715fe11b0",
+      "name": "Configuration FLOWTYM",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ],
+      "notes": "Valeurs non secrètes à remplacer. Le mot de passe du compte d'intégration est dans l'identifiant n8n Custom Auth, jamais ici.",
+      "notesInFlow": true,
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "47a64cd1-5a85-57f8-ab24-197da1ed490c",
+              "name": "supabaseUrl",
+              "value": "https://VOTRE-PROJET.supabase.co",
+              "type": "string"
+            },
+            {
+              "id": "a8ac5b77-e7f5-5a9d-a886-c93e7d900a26",
+              "name": "publishableKey",
+              "value": "CLE_PUBLIQUE_ANON_OU_PUBLISHABLE",
+              "type": "string"
+            },
+            {
+              "id": "b73e1908-a44e-5a3b-87d3-518f65477d8a",
+              "name": "hotelId",
+              "value": "00000000-0000-0000-0000-000000000000",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9b01b7ec-9a5e-527f-9fa2-4d94b70494e5",
+      "name": "Jeton Supabase",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "notes": "Identifiant n8n « Custom Auth » à créer : {\"body\": {\"email\": \"integration@…\", \"password\": \"…\"}}",
+      "notesInFlow": true,
+      "executeOnce": true,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Configuration FLOWTYM').first().json.supabaseUrl }}/auth/v1/token?grant_type=password",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $('Configuration FLOWTYM').first().json.publishableKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={}",
+        "options": {}
+      }
+    },
+    {
+      "id": "0e2ce2b9-b557-5878-a779-d15eaebe07ec",
+      "name": "Pièces jointes du courriel",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Le jeton est demandé une seule fois ; on reprend ensuite les courriels reçus avec leurs pièces jointes.\nreturn $('Courriel reçu').all().map((i) => ({ json: i.json, binary: i.binary }));"
+      }
+    },
+    {
+      "id": "51cbad2c-cf1d-588d-b3c6-f965ef6f7716",
+      "name": "Lecture du CSV",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "operation": "csv",
+        "binaryPropertyName": "attachment_0",
+        "options": {
+          "delimiter": ";",
+          "headerRow": true
+        }
+      }
+    },
+    {
+      "id": "a96bd912-a210-5d34-bf81-c8caa5d8d881",
+      "name": "Mapping vers le modèle canonique",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Rapport de tarifs concurrents reçu en pièce jointe CSV (une ligne par concurrent et par date).\n// ADAPTER LE MAPPING aux intitulés réels du fichier : ceux-ci sont des exemples, pas un format éditeur vérifié.\n// Aucune conversion devinée : une valeur illisible fait rejeter la ligne par FLOWTYM (mode skip_invalid),\n// et la liste des rejets apparaît dans l'exécution n8n et dans l'historique des imports.\nconst MAPPING = {\n  stay_date: 'Date',            // AAAA-MM-JJ ou JJ/MM/AAAA\n  competitor_name: 'Hotel',\n  rate_amount: 'Rate',          // vide, « complet », « sold out » = complet\n  los_nights: null, guests_count: null, channel: null,\n};\nconst SOURCE_SYSTEM = 'other_rate_shopper';\nconst toIsoDate = (v) => {\n  const s = String(v ?? '').trim();\n  if (/^\\d{4}-\\d{2}-\\d{2}$/.test(s)) return s;\n  const m = s.match(/^(\\d{2})\\/(\\d{2})\\/(\\d{4})$/);\n  return m ? `${m[3]}-${m[2]}-${m[1]}` : s;\n};\nconst toNumber = (v) => {\n  const s = String(v ?? '').trim().replace(/\\s|€/g, '').replace(',', '.');\n  return s === '' ? null : (/^-?\\d+(\\.\\d+)?$/.test(s) ? Number(s) : s);\n};\nconst records = [];\nfor (const item of $input.all()) {\n  const row = item.json;\n  const rawRate = String(row[MAPPING.rate_amount] ?? '').trim().toLowerCase();\n  const soldOut = rawRate === '' || ['complet', 'sold out', 'soldout', 'n/a'].includes(rawRate);\n  const r = {\n    competitor_name: String(row[MAPPING.competitor_name] ?? '').trim(),\n    stay_date: toIsoDate(row[MAPPING.stay_date]),\n    availability_status: soldOut ? 'sold_out' : 'available',\n  };\n  if (!soldOut) r.rate_amount = toNumber(row[MAPPING.rate_amount]);\n  if (MAPPING.los_nights) r.los_nights = toNumber(row[MAPPING.los_nights]);\n  if (MAPPING.guests_count) r.guests_count = toNumber(row[MAPPING.guests_count]);\n  if (MAPPING.channel) r.channel = String(row[MAPPING.channel] ?? '').trim() || null;\n  records.push(r);\n}\n// Date d'extraction = date de réception du courriel (pas l'heure d'exécution du workflow).\nconst mail = $('Courriel reçu').first().json;\nconst observedAt = new Date(mail.date ?? Date.now()).toISOString();\nconst out = [];\nfor (let i = 0; i < records.length; i += 1000) {\n  out.push({ json: {\n    dataset: 'competitor_rates',\n    idempotencyKey: '',\n    payload: { sourceSystem: SOURCE_SYSTEM, observedAt, records: records.slice(i, i + 1000), options: { onInvalid: 'skip_invalid' } },\n  } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "cf21b2d7-0174-5c85-b388-3fb7e414a82d",
+      "name": "Envoi à FLOWTYM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Configuration FLOWTYM').first().json.supabaseUrl }}/functions/v1/revenue-api/v1/hotels/{{ $('Configuration FLOWTYM').first().json.hotelId }}/ingest/{{ $json.dataset }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Jeton Supabase').first().json.access_token }}"
+            },
+            {
+              "name": "apikey",
+              "value": "={{ $('Configuration FLOWTYM').first().json.publishableKey }}"
+            },
+            {
+              "name": "X-Flowtym-Client",
+              "value": "n8n"
+            },
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $json.idempotencyKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.payload) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "657a27b9-e819-557f-a37f-4fc0517620bd",
+      "name": "Contrôle de la réponse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Contrôle de la réponse FLOWTYM. 201 = écrit ; 200 = rejeu d'un envoi identique (rien de réécrit).\n// Tout autre code arrête l'exécution : l'échec est visible dans n8n et déclenche le workflow d'erreur.\nconst out = [];\nfor (const item of $input.all()) {\n  const status = item.json.statusCode;\n  const body = item.json.body ?? {};\n  if (status !== 200 && status !== 201) {\n    const issues = (body.issues ?? []).slice(0, 5).map((i) => `ligne ${i.index} ${i.field ?? ''} ${i.message}`).join(' | ');\n    throw new Error(`FLOWTYM a refusé le lot (${status} ${body.error ?? ''}) : ${body.message ?? ''} ${issues}`);\n  }\n  out.push({ json: { jobId: body.jobId, replayed: body.replayed === true, dataset: body.dataset, received: body.received,\n    accepted: body.accepted, rejected: body.rejected, inserted: body.inserted, alreadyPresent: body.alreadyPresent } });\n}\nreturn out;"
+      }
+    }
+  ],
+  "connections": {
+    "Courriel reçu": {
+      "main": [
+        [
+          {
+            "node": "Configuration FLOWTYM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Configuration FLOWTYM": {
+      "main": [
+        [
+          {
+            "node": "Jeton Supabase",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Jeton Supabase": {
+      "main": [
+        [
+          {
+            "node": "Pièces jointes du courriel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pièces jointes du courriel": {
+      "main": [
+        [
+          {
+            "node": "Lecture du CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lecture du CSV": {
+      "main": [
+        [
+          {
+            "node": "Mapping vers le modèle canonique",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mapping vers le modèle canonique": {
+      "main": [
+        [
+          {
+            "node": "Envoi à FLOWTYM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Envoi à FLOWTYM": {
+      "main": [
+        [
+          {
+            "node": "Contrôle de la réponse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "meta": {
+    "flowtymApiVersion": "v1",
+    "description": "Une boîte IMAP dédiée reçoit un rapport CSV ; n8n le convertit en tarifs concurrents canoniques et l'envoie à FLOWTYM.",
+    "verification": "Structure et code des nœuds testés hors n8n (src/domain/n8nWorkflows.test.ts). Jamais importé ni exécuté dans une instance n8n réelle."
+  }
+}
