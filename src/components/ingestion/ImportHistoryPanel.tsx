@@ -73,6 +73,11 @@ export const ImportHistoryPanel: React.FC<Props> = ({ hotelId, canEdit, refreshK
               {jobs.map((job) => {
                 const st = JOB_STATUS[job.status] ?? JOB_STATUS.queued;
                 const issues = (job.metadata.issues as RowIssue[] | undefined) ?? [];
+                // Seules les 500 premières anomalies sont conservées avec le job : le dire plutôt que livrer un rapport incomplet en silence.
+                const issuesTotal = typeof job.metadata.issuesTotal === 'number' ? job.metadata.issuesTotal : issues.length;
+                const issuesLabel = issuesTotal > issues.length
+                  ? `Télécharger le rapport d'anomalies (${issues.length} premières sur ${issuesTotal} ; le rapport complet est celui téléchargé à l'étape de contrôle)`
+                  : "Télécharger le rapport d'anomalies";
                 const observedAt = job.metadata.observedAt as string | undefined;
                 return (
                   <React.Fragment key={job.id}>
@@ -86,7 +91,7 @@ export const ImportHistoryPanel: React.FC<Props> = ({ hotelId, canEdit, refreshK
                       <td className="px-3 py-2"><span className={`inline-block rounded-full border px-2 py-0.5 text-[10px] font-bold ${st.className}`}>{st.label}</span>{job.errorSummary && <span className="block max-w-56 text-[10px] text-rose-700 dark:text-rose-400">{job.errorSummary}</span>}</td>
                       <td className="px-3 py-2 whitespace-nowrap text-right">
                         {issues.length > 0 && (
-                          <button type="button" className="mr-1 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800" title="Télécharger le rapport d'anomalies" aria-label="Télécharger le rapport d'anomalies" onClick={() => downloadText(`rapport-import-${job.id.slice(0, 8)}.csv`, issuesToCsv(issues))}>
+                          <button type="button" className="mr-1 rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800" title={issuesLabel} aria-label={issuesLabel} onClick={() => downloadText(`rapport-import-${job.id.slice(0, 8)}.csv`, issuesToCsv(issues))}>
                             <Download className="h-4 w-4" aria-hidden="true" />
                           </button>
                         )}
