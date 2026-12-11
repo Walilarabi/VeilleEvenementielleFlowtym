@@ -59,7 +59,7 @@ Le tableau suivant donne l'état réel de chaque fonctionnalité. « Testé avec
 |---|---|---|
 | Authentification Supabase, rôles, RLS par hôtel | Testé avec simulation (version de la branche) | `multi_hotel_isolation.sql`, CI `sql-migrations` |
 | Référentiel KPI unique (ADR, RevPAR, TO, pickup brut/net J-1/J-3/J-7, LOS, lead time, annulations) | Testé avec simulation | `kpi.test.ts`, `KPI_DICTIONARY.md` |
-| Moteur de recommandation `pricing_v3_3_room_type` | Testé avec simulation (non calibré) | `pricingEngine.test.ts`, scénarios 1–9, 23 |
+| Moteur de recommandation `pricing_v3_4_room_type` | Testé avec simulation (non calibré) | `pricingEngine.test.ts`, scénarios 1–9, 23 |
 | Backtest en boucle ouverte | Testé avec simulation (jeu synthétique uniquement) | `scripts/backtest.ts` |
 | Import de fichiers (Excel, CSV, JSON), modèles, annulation | Testé avec simulation | `manualIngestion.test.ts`, `MANUAL_DATA_INGESTION.md` |
 | Saisie manuelle en tableau (performance, concurrents, demande, budget) | Testé avec simulation | idem |

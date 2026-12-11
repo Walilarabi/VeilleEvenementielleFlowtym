@@ -17,8 +17,8 @@ Ce mode est aujourd'hui **le seul canal réaliste** pour alimenter le RMS en don
 | Rapport d'erreurs | Fait : CSV téléchargeable (aperçu et historique) | `issuesToCsv` |
 | Annulation / correction d'un import | Fait : annulation complète d'un import (RPC auditée) ; correction = annuler puis réimporter le fichier corrigé | `revert_ingestion_job` |
 | Historique des imports | Fait | `ImportHistoryPanel.tsx` |
-| Exports PMS, D-EDGE | **Génériques seulement** : le format réel n'a jamais été vu. Topsys planning a déjà son import dédié | |
-| Exports Lighthouse | Import dédié existant (conservé, onglet « Imports dédiés ») | `lighthouseImportService.ts` |
+| Exports PMS, D-EDGE | D-EDGE « BookingExport » : **format réel validé le 11/12/2026**, modèle fourni appliqué automatiquement (`REAL_EXPORTS_VALIDATION.md`). Liste des réservations Topsys : générique, format jamais vu. Topsys planning a son import dédié | `builtinTemplates.ts` |
+| Exports Lighthouse | Import dédié ; format réel « tarif flex le plus bas » validé le 11/12/2026 après 3 correctifs (dates, écarts, LOS2) | `lighthouseImportService.ts` |
 | Rapports reçus par e-mail | **Non** : pas de boîte de réception branchée. L'utilisateur enregistre la pièce jointe puis l'importe. L'automatisation relève de la phase n8n | |
 | PDF | **Non supporté** (extraction de tableaux non fiable) | |
 | Saisie manuelle : chambres disponibles, vendues, CA, tarif affiché | Fait (performance journalière, niveau hôtel) | `ManualEntryPanel.tsx` |
@@ -89,8 +89,8 @@ Le RMS n'a pas besoin de l'identité des clients. Les colonnes dont l'intitulé 
 | Source | Ce qu'il faut | Pourquoi |
 |---|---|---|
 | Topsys : liste des réservations (pas le planning) | Un export réel anonymisé (noms supprimés) | Vérifier intitulés, statut d'annulation, une ligne par chambre ou par réservation, HT/TTC |
-| D-EDGE : export réservations | Idem | Format jamais vu ; rapprochement avec le PMS via la référence canal |
-| Lighthouse | Rien de nouveau | Import dédié existant, testé |
+| D-EDGE : export réservations | ~~Idem~~ reçu et validé le 11/12 | Reste : expliquer le carnet supérieur à la capacité ; export incluant les arrivées passées |
+| Lighthouse | ~~Rien de nouveau~~ reçu et validé le 11/12 | Reste : un export par jour pour constituer l'historique |
 | Budget de l'hôtel | Le fichier réel du budget annuel | Granularité (mois, jour, segment) |
 
 Les exports réels **ne doivent pas être commités** (dépôt public). Les tester sur un environnement isolé.

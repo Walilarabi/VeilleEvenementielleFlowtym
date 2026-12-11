@@ -119,6 +119,12 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Preuves (synthétiques) : 218/218, SQL 7/7, carnet identique à l'historique brut jusqu'à 480 527 observations en PostgreSQL local, Excel de 60 000 réservations lu et écrit en entier (`TEST_REPORT.md` §13).
 - Reste : stockage en réservations × exports (lecture côté base linéaire, ≈ 1,5 s à 275 000 observations parcourues) ; dédoublonnage à l'import à concevoir sur de vrais exports ; rien mesuré sur Supabase.
 
+### 11/12/2026 (soir) — Premiers exports réels : D-EDGE BookingExport et Lighthouse
+- Reçus de Wali : export réservations D-EDGE (1 616 lignes, arrivées du 11/12/2026 au 13/12/2027, aucune nuit passée) et export Lighthouse (91 nuits, compset de 10). Fichiers jamais versionnés (données personnelles) ; analyse en agrégats seulement : `docs/REAL_EXPORTS_VALIDATION.md`.
+- Défauts réels trouvés et corrigés : 1 615/1 616 lignes D-EDGE rejetées (mauvaise colonne prise pour le numéro) ; toutes les dates Excel reculées d'un jour à Paris (dérive SheetJS) ; évolutions Lighthouse = tarif au lieu de l'écart ; « LOS2 » lu comme 2 € ; moteur qui baissait de 5 % des nuits dont le carnet dépasse la capacité (garde-fou, `pricing_v3_4_room_type`). Modèle d'import D-EDGE fourni.
+- Anomalie de données, non résolue : D-EDGE porte jusqu'à 207 chambres actives par nuit pour 45 chambres, alors que l'hôtel est encore en vente ce jour-là. Question posée à Wali.
+- Backtest : impossible (aucune nuit passée, aucun réalisé). Preuves : 225/225 ; tests de format sur fixtures synthétiques reproduisant la structure exacte, en heure de Paris.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
@@ -148,6 +154,6 @@ Liste consolidée et ordonnée : `docs/FINAL_REPORT.md` §27 (vos actions) et §
 - Export D-EDGE quotidien : se limiter aux séjours à venir et aux réservations modifiées récemment ; l'historique complet ne s'importe qu'une fois (le stockage croît en réservations × exports, `TEST_REPORT.md` §13.4).
 - Activer la protection contre les mots de passe compromis dans Supabase Auth.
 - **Sécurité (phase 17)** : exécuter `scripts/security/live_security_check.sql` dans le SQL Editor (lecture seule) et transmettre le résultat ; si la requête 2 renvoie une ligne, appliquer le correctif minimal de `docs/SECURITY_AUDIT.md` §1. Appliquer `20261211230000` après les autres migrations, sur branche ou préproduction d'abord. Vérifier l'inscription publique désactivée, l'offre de sauvegarde, et décider des droits par hôtel pour les groupes (`SECURITY_AUDIT.md` §8).
-- Fournir l'export D-EDGE réservations (ou un historique PMS) pour permettre pickup, prévisions et backtests.
+- ~~Fournir l'export D-EDGE réservations~~ : reçu le 11/12 (`REAL_EXPORTS_VALIDATION.md`). Reste : expliquer le carnet D-EDGE supérieur à la capacité (207 chambres pour 45), fournir la liste Topsys (12 mois passés + futur, sans noms), le réalisé quotidien 12-24 mois, un export D-EDGE incluant les arrivées passées, et la base des montants D-EDGE (TTC, commission).
 - Donner accès au projet Supabase `aliploqizujgovnlgjvg` au connecteur, ou créer une branche/preprod, pour vérifier l'état live et tester les migrations hors production.
 - **Phase 14** : appliquer `20261211213000_event_suggestion_publication.sql` après `20261211190000` (même branche/preprod) ; désigner au moins un compte `super_admin` pour publier les événements ; configurer `event_impact_v1` et, si souhaité, `pricing_v1.event_signal` pour Folkestone Opéra.

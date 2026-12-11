@@ -41,7 +41,7 @@ Pas de gestionnaire d'état global : état local par écran, rechargement explic
 | Module | Rôle | Document |
 |---|---|---|
 | `kpi.ts` | Référentiel unique des indicateurs (ADR, RevPAR, TO, pickup brut/net, J-1/J-3/J-7 par photos horodatées) | `KPI_DICTIONARY.md` |
-| `pricingEngine.ts` | Moteur pur et rejouable `pricing_v3_3_room_type` | `RECOMMENDATION_ENGINE.md` |
+| `pricingEngine.ts` | Moteur pur et rejouable `pricing_v3_4_room_type` | `RECOMMENDATION_ENGINE.md` |
 | `importedData.ts` | Choix de la source de référence, carnet reconstruit des réservations, dédoublonnage PMS/D-EDGE, budget, réalisé | `IMPORTED_DATA_IN_ENGINE.md` |
 | `eventSignal.ts`, calendrier officiel | Signal événement, vacances et jours fériés FR | `EVENT_INTELLIGENCE.md` |
 | `connectivity/` | Connectivity Hub : modèle canonique, registre, priorité des sources, réconciliation, état des flux, API v1, adaptateur Apaleo (simulé) | `CONNECTIVITY_ARCHITECTURE.md`, `API_REFERENCE.md` |

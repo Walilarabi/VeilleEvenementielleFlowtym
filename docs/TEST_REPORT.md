@@ -378,3 +378,20 @@ Volume contre PostgreSQL (`scripts/perf/reservationWindowVolume.ts`, horizon 180
 - Temps mesurés en local (PostgreSQL 16, `work_mem` 4 Mo, conteneur partagé) : pas sur Supabase.
 - Le comportement du plafond PostgREST est reproduit par un faux client, pas mesuré sur un vrai PostgREST.
 - Lighthouse : l'import refuse toujours au-delà de 10 000 observations par extraction ; c'est un refus explicite, pas une troncature.
+
+## 14. Premiers exports réels D-EDGE et Lighthouse (11/12/2026)
+
+Environnement : conteneur Linux, Node 22.23.5, SheetJS 0.18.5 en local (0.20.3 en CI). Fichiers réels lus **en local uniquement**, jamais versionnés ; rien n'a été écrit sur le Supabase réel. Agrégats et constats : `docs/REAL_EXPORTS_VALIDATION.md`.
+
+| Vérification | Avant | Après |
+|---|---|---|
+| Export D-EDGE dans l'import générique (Paris) | 1 / 1 616 lignes acceptées, 1 572 « numéro manquant », 43 contradictions | 1 616 / 1 616, 0 anomalie |
+| Dates D-EDGE (Paris, UTC, New York) | arrivée la plus tôt lue le 10/12 à Paris (fichier : 11/12) | identiques au fichier dans les trois fuseaux |
+| Lighthouse : date de la première nuit | 10/12 « Jeudi » à Paris (fichier : vendredi 11/12) | 11/12 « Vendredi » dans les trois fuseaux |
+| Lighthouse : évolution J-1 de l'hôtel, 11/12 | 207 (le tarif) | −32 (fichier : −32) |
+| Lighthouse : tarif de l'hôtel les nuits « LOS2 » | 2 € | aucun tarif |
+| Moteur, carnet > capacité (essai à blanc, 30 nuits) | 14 baisses de 5 % sur des nuits « surréservées » | maintien, motif `otb_exceeds_capacity` |
+
+Nouveaux tests (fixtures synthétiques, structure exacte des fichiers réels, fuseau forcé à Paris avant le chargement de SheetJS) : `src/domain/realExportFormats.test.ts` (5), `mandatoryScenarios.test.ts` S20-bis, `importedData.test.ts` (nuits au-delà de la capacité). Chaque nouveau test a été vérifié en échec sur le code antérieur. Suite complète : **225/225** (UTC et Europe/Paris), `tsc --noEmit` sans erreur.
+
+Non fait : backtest (aucune nuit passée dans l'export, aucun réalisé) ; import réel dans une base (migrations non appliquées) ; vérification avec SheetJS 0.20.3 en local (CI uniquement).
