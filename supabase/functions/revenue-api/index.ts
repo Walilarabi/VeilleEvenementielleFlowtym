@@ -1,5 +1,7 @@
 import { withSupabase } from "npm:@supabase/server@1";
-import { calculateForecastMetrics, calculateHaversineKm, selectForecastTrainingRows, summarizeForecastSamples } from "./_shared/forecast.ts";
+import {
+  applyOnTheBooksFloor, calculateForecastMetrics, calculateHaversineKm, latestHotelOnTheBooks, selectForecastTrainingRows, summarizeForecastSamples,
+} from "./_shared/forecast.ts";
 import { estimatePairedPriceElasticity } from "./_shared/priceElasticity.ts";
 import { ENGINE_VERSION, generateRoomTypeRecommendations, parsePricingConfig } from "./_shared/pricingEngine.ts";
 import {
@@ -99,6 +101,59 @@ async function loadReservationEvents(supabase: any, hotelId: string, start: stri
   if (error) return { rows: [] as any[], status: "error" as const, error };
   if ((data?.length ?? 0) >= IMPORTED_SOURCE_LIMIT) return { rows: [] as any[], status: "truncated" as const, error: null };
   return { rows: (data ?? []) as any[], status: "ok" as const, error: null };
+}
+
+/**
+ * Carnet hôtel par nuitée pour le plancher de prévision : photos de carnet
+ * « hôtel entier » importées, remplacées nuit par nuit par le carnet reconstitué
+ * des réservations de la source de référence quand il existe (même règle que le moteur).
+ * Capacité : dernière capacité vendable déclarée pour la nuitée, sinon parc de l'hôtel.
+ */
+async function loadForecastOnTheBooks(supabase: any, hotel: Hotel, start: string, end: string, asOf: string) {
+  const [snapshotResult, inventoryResult, paramsResult] = await Promise.all([
+    supabase.from("hotel_reservation_snapshots")
+      .select("room_type_id,segment,channel,stay_date,snapshot_at,rooms_otb,source_system")
+      .eq("hotel_id", hotel.id).is("room_type_id", null).is("segment", null).is("channel", null)
+      .in("source_status", ["live", "imported"]).gte("stay_date", start).lte("stay_date", end).lte("snapshot_at", asOf)
+      .order("snapshot_at", { ascending: false }).limit(IMPORTED_SOURCE_LIMIT),
+    supabase.from("hotel_inventory_snapshots")
+      .select("stay_date,snapshot_at,total_rooms,sellable_rooms")
+      .eq("hotel_id", hotel.id).is("room_type_id", null).in("source_status", ["live", "imported"])
+      .gte("stay_date", start).lte("stay_date", end).lte("snapshot_at", asOf)
+      .order("snapshot_at", { ascending: false }).limit(IMPORTED_SOURCE_LIMIT),
+    supabase.from("hotel_parameters_profiles").select("demand_thresholds").eq("hotel_id", hotel.id).maybeSingle(),
+  ]);
+  const error = snapshotResult.error?.message ?? inventoryResult.error?.message ?? null;
+  if (error) return { error, byDate: new Map(), capacityFor: (_d: string) => null as number | null, origin: "none", capacitySource: "none" };
+  const configuredReference = typeof paramsResult.data?.demand_thresholds?.pricing_v1?.reservation_reference_source_system === "string"
+    ? paramsResult.data.demand_thresholds.pricing_v1.reservation_reference_source_system : null;
+  const events = await loadReservationEvents(supabase, hotel.id, start, end, asOf);
+  let derivedRows: any[] = [];
+  if (events.status === "ok") {
+    const report = buildReservationSourceReport(events.rows, asOf, configuredReference);
+    if (report.referenceSource) {
+      derivedRows = deriveReservationSnapshots(events.rows, {
+        asOf, referenceSource: report.referenceSource, dates: eachDate(start, end), roomTypeIds: [], hotelCurrency: hotel.currency,
+      }).rows;
+    }
+  }
+  const selection = selectReservationSnapshotOrigin((snapshotResult.data ?? []) as any[], derivedRows);
+  const byDate = latestHotelOnTheBooks(selection.rows as any[], asOf);
+  const capacityByDate = new Map<string, number>();
+  for (const row of (inventoryResult.data ?? []) as any[]) {
+    if (capacityByDate.has(row.stay_date)) continue; // tri décroissant : la première ligne est la plus récente
+    const cap = numberOrNull(row.sellable_rooms) ?? numberOrNull(row.total_rooms);
+    if (cap !== null && cap > 0) capacityByDate.set(row.stay_date, cap);
+  }
+  const hotelRooms = numberOrNull(hotel.room_count);
+  return {
+    error: null,
+    byDate,
+    capacityFor: (d: string) => capacityByDate.get(d) ?? (hotelRooms !== null && hotelRooms > 0 ? hotelRooms : null),
+    origin: selection.cellsFromReservations > 0 && selection.cellsFromImportedSnapshots > 0 ? "reservations_and_snapshots"
+      : selection.cellsFromReservations > 0 ? "reservations" : byDate.size > 0 ? "snapshots" : "none",
+    capacitySource: capacityByDate.size > 0 ? "inventory_snapshots_then_hotel_room_count" : hotelRooms ? "hotel_room_count" : "unknown",
+  };
 }
 
 function requireManager(profile: Profile) {
@@ -652,6 +707,8 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
     ]);
     if (historyResult.error||demandResult.error) return fail("Lecture de l'historique Revenue impossible",400,historyResult.error?.message??demandResult.error?.message);
     const history=historyResult.data??[],demandHistory=demandResult.data??[];
+    const otbContext=await loadForecastOnTheBooks(supabase,hotel,start,end,asOf.toISOString());
+    if (otbContext.error) return fail("Lecture du carnet (OTB) impossible",400,otbContext.error);
     const actualByDate=new Map<string,any>();
     for (const row of history) if (!actualByDate.has(row.stay_date)&&numberOrNull(row.occupancy_pct)!==null) actualByDate.set(row.stay_date,row);
     const models=[
@@ -674,13 +731,24 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       for (const stayDate of eachDate(start,end)) {
         const leadDays=Math.max(0,Math.round((Date.parse(stayDate+"T00:00:00Z")-Date.parse(today+"T00:00:00Z"))/86400000));
         const sampleRows=selectForecastTrainingRows(model.name as any,stayDate,today,leadDays,history as any,demandHistory as any,actualByDate);
-        const summary=summarizeForecastSamples(sampleRows as any,model.minimumSamples);
-        if (!summary) continue;
+        const baseline=summarizeForecastSamples(sampleRows as any,model.minimumSamples);
+        if (!baseline) continue;
+        // Une prévision ne descend jamais sous le carnet déjà confirmé (plancher OTB).
+        const otb=otbContext.byDate.get(stayDate)??null;
+        const summary=applyOnTheBooksFloor(baseline,otb?.roomsOtb??null,otbContext.capacityFor(stayDate));
+        const floor=summary.onTheBooksFloor;
+        // RevPAR médian historique incohérent avec une occupation relevée : recalculé si l'ADR est connu, sinon inconnu.
+        const revpar=floor.applied ? (summary.adrP50!==null ? Math.round(summary.adrP50*summary.occupancyP50)/100 : null) : summary.revparP50;
         forecasts.push({
           organization_id:hotel.organization_id,hotel_id:hotelId,forecast_run_id:run.id,stay_date:stayDate,
           occupancy_p10:summary.occupancyP10,occupancy_p50:summary.occupancyP50,occupancy_p90:summary.occupancyP90,
-          adr_p50:summary.adrP50,revpar_p50:summary.revparP50,confidence_score:null,
-          drivers:[{type:model.name,sampleCount:summary.sampleCount,leadDays,lookbackDays:1095,sourceStatus:["real","imported"]}],
+          adr_p50:summary.adrP50,revpar_p50:revpar,confidence_score:null,
+          drivers:[
+            {type:model.name,sampleCount:summary.sampleCount,leadDays,lookbackDays:1095,sourceStatus:["real","imported"],baselineOccupancyP50:baseline.occupancyP50},
+            {type:"on_the_books_floor",applied:floor.applied,reason:floor.reason,otbOccupancyPct:floor.otbOccupancyPct,
+              roomsOtb:otb?.roomsOtb??null,otbSnapshotAt:otb?.snapshotAt??null,otbSourceSystem:otb?.sourceSystem??null,
+              capacity:otbContext.capacityFor(stayDate),otbOrigin:otbContext.origin},
+          ],
           source_status:"derived",
         });
       }
@@ -691,7 +759,8 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       modelResults.push({modelName:model.name,modelVersion:model.version,forecastRunId:run.id,datesRequested:eachDate(start,end).length,
         datesForecast:forecasts.length,skippedForInsufficientHistory:eachDate(start,end).length-forecasts.length});
     }
-    return json({ok:true,hotelId,asOf:asOf.toISOString(),models:modelResults,forecastingIsBaselineOnly:true},201);
+    return json({ok:true,hotelId,asOf:asOf.toISOString(),models:modelResults,forecastingIsBaselineOnly:true,
+      onTheBooksFloor:{datesWithOtb:otbContext.byDate.size,origin:otbContext.origin,capacitySource:otbContext.capacitySource}},201);
   }
 
   if (actionPath === "events/decisions") {

@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyOnTheBooksFloor,
+  latestHotelOnTheBooks,
   calculateForecastMetrics,
   calculateHaversineKm,
   calculateNetPickup,
@@ -71,4 +73,41 @@ test("net pickup accounts for cancellations and date moves",()=>{
 test("haversine returns plausible Paris-area straight-line distance",()=>{
   const distance=calculateHaversineKm(48.8566,2.3522,48.8606,2.3376);
   assert.ok(distance>1 && distance<1.5);
+});
+
+// Défaut constaté par l'audit produit : 61 % prévus sur des dates déjà réservées à 82 %.
+test("OTB floor lifts every quantile to the confirmed on-the-books occupancy",()=>{
+  const floored=applyOnTheBooksFloor({occupancyP10:48,occupancyP50:61,occupancyP90:74},41,50);
+  assert.equal(floored.onTheBooksFloor.otbOccupancyPct,82);
+  assert.equal(floored.onTheBooksFloor.applied,true);
+  assert.deepEqual([floored.occupancyP10,floored.occupancyP50,floored.occupancyP90],[82,82,82]);
+});
+
+test("OTB floor leaves a forecast already above the book untouched and keeps p10<=p50<=p90",()=>{
+  const floored=applyOnTheBooksFloor({occupancyP10:60,occupancyP50:75,occupancyP90:90},35,50);
+  assert.equal(floored.onTheBooksFloor.applied,true); // P10 (60) < OTB (70)
+  assert.deepEqual([floored.occupancyP10,floored.occupancyP50,floored.occupancyP90],[70,75,90]);
+  const untouched=applyOnTheBooksFloor({occupancyP10:72,occupancyP50:80,occupancyP90:90},35,50);
+  assert.equal(untouched.onTheBooksFloor.reason,"forecast_above_otb");
+  assert.deepEqual([untouched.occupancyP10,untouched.occupancyP50,untouched.occupancyP90],[72,80,90]);
+});
+
+test("OTB floor is not applied when the book or the capacity is unknown, and caps overbooking at 100 %",()=>{
+  assert.equal(applyOnTheBooksFloor({occupancyP10:null,occupancyP50:40,occupancyP90:null},null,50).onTheBooksFloor.reason,"otb_unknown");
+  const noCap=applyOnTheBooksFloor({occupancyP10:null,occupancyP50:40,occupancyP90:null},30,null);
+  assert.equal(noCap.onTheBooksFloor.reason,"capacity_unknown");
+  assert.equal(noCap.occupancyP50,40);
+  const over=applyOnTheBooksFloor({occupancyP10:null,occupancyP50:40,occupancyP90:null},52,50);
+  assert.equal(over.occupancyP50,100);
+});
+
+test("latest hotel on-the-books ignores room-type/segment rows and snapshots after asOf",()=>{
+  const byDate=latestHotelOnTheBooks([
+    {stay_date:"2027-03-01",snapshot_at:"2027-02-01T06:00:00Z",rooms_otb:30,source_system:"topsys"},
+    {stay_date:"2027-03-01",snapshot_at:"2027-02-10T06:00:00Z",rooms_otb:41,source_system:"topsys"},
+    {stay_date:"2027-03-01",snapshot_at:"2027-02-20T06:00:00Z",rooms_otb:45,source_system:"topsys"}, // après asOf
+    {stay_date:"2027-03-01",snapshot_at:"2027-02-12T06:00:00Z",rooms_otb:12,room_type_id:"rt-1"},
+    {stay_date:"2027-03-01",snapshot_at:"2027-02-12T06:00:00Z",rooms_otb:5,segment:"groupe"},
+  ],"2027-02-15T00:00:00Z");
+  assert.deepEqual(byDate.get("2027-03-01"),{roomsOtb:41,snapshotAt:"2027-02-10T06:00:00.000Z",sourceSystem:"topsys"});
 });

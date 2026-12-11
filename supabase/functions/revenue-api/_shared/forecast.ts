@@ -149,3 +149,84 @@ export function calculateHaversineKm(lat1:number,lon1:number,lat2:number,lon2:nu
   const a=Math.sin(dLat/2)**2+Math.cos(rad(lat1))*Math.cos(rad(lat2))*Math.sin(dLon/2)**2;
   return 6371*2*Math.atan2(Math.sqrt(a),Math.sqrt(1-a));
 }
+
+// ---------------------------------------------------------------------------
+// Plancher au carnet (OTB)
+// ---------------------------------------------------------------------------
+
+/** Photo de carnet au niveau de l'hôtel (aucune typologie, aucun segment, aucun canal). */
+export type HotelOnTheBooksRow = {
+  stay_date: string;
+  snapshot_at: string;
+  rooms_otb: number | null;
+  room_type_id?: string | null;
+  segment?: string | null;
+  channel?: string | null;
+  source_system?: string | null;
+};
+
+export type OnTheBooksPoint = { roomsOtb: number; snapshotAt: string; sourceSystem: string | null };
+
+/**
+ * Dernier carnet connu par nuitée, au niveau de l'hôtel, à l'instant asOf.
+ * Les photos postérieures à asOf sont ignorées (pas de fuite d'information).
+ * Les lignes par typologie, segment ou canal ne sont pas additionnées ici :
+ * seule une photo « hôtel entier » fait foi.
+ */
+export function latestHotelOnTheBooks(rows: HotelOnTheBooksRow[], asOfIso: string): Map<string, OnTheBooksPoint> {
+  const asOfMs = Date.parse(asOfIso);
+  const out = new Map<string, OnTheBooksPoint>();
+  for (const row of rows) {
+    if (row.room_type_id || row.segment || row.channel) continue;
+    const rooms = Number(row.rooms_otb);
+    if (row.rooms_otb === null || row.rooms_otb === undefined || !Number.isFinite(rooms) || rooms < 0) continue;
+    const at = Date.parse(row.snapshot_at);
+    if (!Number.isFinite(at) || at > asOfMs) continue;
+    const prev = out.get(row.stay_date);
+    if (!prev || Date.parse(prev.snapshotAt) < at) {
+      out.set(row.stay_date, { roomsOtb: rooms, snapshotAt: new Date(at).toISOString(), sourceSystem: row.source_system ?? null });
+    }
+  }
+  return out;
+}
+
+export type OnTheBooksFloor = {
+  /** Occupation déjà acquise (%), ou null si carnet ou capacité inconnus. */
+  otbOccupancyPct: number | null;
+  /** Vrai si au moins un quantile a été relevé au niveau du carnet. */
+  applied: boolean;
+  reason: "applied" | "forecast_above_otb" | "otb_unknown" | "capacity_unknown";
+};
+
+/**
+ * Une prévision d'occupation ne peut pas être inférieure à ce qui est déjà
+ * réservé : chaque quantile (P10, P50, P90) est relevé au niveau de l'OTB
+ * confirmé. Ce n'est pas un modèle de pickup : la prévision reste prudente
+ * (elle n'ajoute pas le pickup résiduel attendu), mais elle n'est plus
+ * absurde. Un carnet supérieur à la capacité (surbooking) est plafonné à 100 %.
+ */
+export function applyOnTheBooksFloor<T extends Pick<ForecastSampleSummary, "occupancyP10" | "occupancyP50" | "occupancyP90">>(
+  summary: T,
+  roomsOtb: number | null,
+  capacity: number | null,
+): T & { onTheBooksFloor: OnTheBooksFloor } {
+  if (roomsOtb === null || !Number.isFinite(roomsOtb)) {
+    return { ...summary, onTheBooksFloor: { otbOccupancyPct: null, applied: false, reason: "otb_unknown" } };
+  }
+  if (capacity === null || !Number.isFinite(capacity) || capacity <= 0) {
+    return { ...summary, onTheBooksFloor: { otbOccupancyPct: null, applied: false, reason: "capacity_unknown" } };
+  }
+  const otbPct = Math.min(100, Math.round((roomsOtb / capacity) * 10000) / 100);
+  const lift = (v: number | null) => (v === null ? null : Math.max(v, otbPct));
+  const p50 = Math.max(summary.occupancyP50, otbPct);
+  const applied = summary.occupancyP50 < otbPct ||
+    (summary.occupancyP10 !== null && summary.occupancyP10 < otbPct) ||
+    (summary.occupancyP90 !== null && summary.occupancyP90 < otbPct);
+  return {
+    ...summary,
+    occupancyP10: lift(summary.occupancyP10),
+    occupancyP50: p50,
+    occupancyP90: lift(summary.occupancyP90),
+    onTheBooksFloor: { otbOccupancyPct: otbPct, applied, reason: applied ? "applied" : "forecast_above_otb" },
+  };
+}
