@@ -67,4 +67,6 @@ Toutes les vérifications ci-dessous ont été exécutées localement le 11/12/2
 - Panneau de cellule : état de formulaire périmé après enregistrement. Corrigé.
 - Propagation en masse : un plan dérivé pouvait être recalculé par un chemin caché au lieu de la valeur explicite. Corrigé et couvert par un test.
 
-Non vérifié : CI GitHub du job `sql-migrations` (voir le run du push), comportement sur le projet Supabase réel, données réelles.
+CI GitHub verte sur `228a389` (run 48846372785) : jobs `validate` et `sql-migrations` réussis, le log affiche `RATE_PLANNING_RLS_OK`.
+
+Non vérifié : comportement sur le projet Supabase réel, données réelles.
