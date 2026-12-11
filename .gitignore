@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Exports hôteliers réels pour backtest : ne jamais commiter (dépôt public)
+backtest-data/

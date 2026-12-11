@@ -4,14 +4,14 @@
  * des dernières valeurs pour la saisie manuelle.
  *
  * Toutes les écritures passent par la RLS de l'utilisateur connecté (admin / revenue manager).
- * Schéma requis : supabase/migrations/20261211150000_manual_data_ingestion.sql.
+ * Schéma requis : supabase/migrations/20261211170000_manual_data_ingestion.sql.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { DatasetId } from "../domain/ingestion/datasets";
 import type { ImportTemplate } from "../domain/ingestion/columnMapping";
 import { canonicalImportContent, type NormalizedRecord, type RowIssue } from "../domain/ingestion/importPreview";
 
-export const MANUAL_INGESTION_MIGRATION = "20261211150000_manual_data_ingestion.sql";
+export const MANUAL_INGESTION_MIGRATION = "20261211170000_manual_data_ingestion.sql";
 
 export class IngestionSchemaMissingError extends Error {
   constructor(raw: string) {

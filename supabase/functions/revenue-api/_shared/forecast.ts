@@ -140,16 +140,8 @@ export function calculateForecastMetrics(actual: number[], forecast: number[]) {
   };
 }
 
-export function calculateNetPickup(
-  newRoomsBooked: number,
-  cancelledRooms: number,
-  movedInRooms=0,
-  movedOutRooms=0,
-): number | null {
-  const values=[newRoomsBooked,cancelledRooms,movedInRooms,movedOutRooms];
-  if (!values.every(v=>Number.isInteger(v)&&v>=0)) return null;
-  return newRoomsBooked-cancelledRooms+movedInRooms-movedOutRooms;
-}
+/** Pickup net à partir des mouvements ; implémentation unique dans kpi.ts. */
+export { calculateNetPickupFromMovements as calculateNetPickup } from "./kpi.ts";
 
 export function calculateHaversineKm(lat1:number,lon1:number,lat2:number,lon2:number):number {
   const rad=(v:number)=>v*Math.PI/180;

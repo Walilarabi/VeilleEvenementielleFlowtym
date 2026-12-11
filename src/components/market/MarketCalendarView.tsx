@@ -257,8 +257,6 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
       daysToInclude = [...monthData1.days, ...monthData2.days, ...monthData3.days];
     }
 
-    const basePrice = currentHotel?.baseADR || 240;
-
     return daysToInclude.map((d) => {
       const dObj = new Date(d.dateStr);
       const dayOfWeek = dObj.getDay(); // 0 = Dimanche, 6 = Samedi
@@ -269,9 +267,6 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
       })} ${dObj.getFullYear()}`;
 
       const shortMonth = dObj.toLocaleDateString('fr-FR', { month: 'short' });
-
-      const adrMultiplier = 0.65 + (d.intensity / 100) * 1.35;
-      const estimatedADR = Math.round(basePrice * adrMultiplier);
 
       return {
         dateStr: d.dateStr,
@@ -293,7 +288,6 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
         dayInfo: d,
         isCritical: d.intensity >= CRITICAL_THRESHOLD || d.demandLevel === 'forte',
         isWeekend,
-        estimatedADR,
       };
     });
   }, [chartScope, monthData1, monthData2, monthData3, currentHotel, CRITICAL_THRESHOLD]);
@@ -468,7 +462,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
               {monthData.stats.forteCount} j.
             </span>
             <span className="text-slate-300">·</span>
-            <span className="text-violet-700 font-extrabold">{monthData.stats.avgOccupancy}% TO</span>
+            <span className="text-violet-700 font-extrabold" title="Moyenne d'un TO indicatif dérivé des événements, pas d'une prévision">{monthData.stats.avgOccupancy}% TO indicatif</span>
           </div>
         </div>
 
@@ -1176,7 +1170,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  TO Projeté (%)
+                  TO indicatif, heuristique événements (%)
                 </button>
                 <button
                   onClick={() => setChartMetric('both')}
@@ -1363,13 +1357,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                           </span>
                         </div>
                         <div className="flex justify-between items-center">
-                          <span className="text-slate-400">Tarif suggéré (ADR) :</span>
-                          <span className="font-bold text-emerald-400 tabular-nums">
-                            € {data.estimatedADR}
-                          </span>
-                        </div>
-                        <div className="flex justify-between items-center">
-                          <span className="text-slate-400">TO prévisionnel :</span>
+                          <span className="text-slate-400" title="Dérivé de l'intensité événementielle, ce n'est ni une prévision ni une donnée de réservation">TO indicatif (heuristique) :</span>
                           <span className="font-bold text-violet-300 tabular-nums">
                             {data.occupancy}%
                           </span>
@@ -1672,10 +1660,6 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
             const d = hoveredDay.info;
             const isPast = d.dateStr < todayStr;
             const isToday = d.dateStr === todayStr;
-            const basePrice = currentHotel?.baseADR || 240;
-            const adrMultiplier = 0.65 + (d.intensity / 100) * 1.35;
-            const estimatedADR = Math.round(basePrice * adrMultiplier);
-            const compsetADR = Math.round(estimatedADR * 1.06);
 
             return (
               <div className="bg-slate-900/95 backdrop-blur-md text-white rounded-2xl shadow-2xl p-4 w-76 sm:w-80 border border-slate-700/80 animate-in fade-in zoom-in-95 duration-100 text-xs">
@@ -1743,18 +1727,15 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
 
                   <div className="grid grid-cols-2 gap-2 pt-1">
                     <div className="bg-slate-800/80 p-2 rounded-xl border border-slate-700/60">
-                      <div className="text-[10px] text-slate-400">TO Projeté</div>
+                      <div className="text-[10px] text-slate-400" title="Dérivé de l'intensité événementielle, ce n'est ni une prévision ni une donnée de réservation">TO indicatif (heuristique)</div>
                       <div className="text-sm font-extrabold text-violet-300 tabular-nums">
                         {d.projectedOccupancy}%
                       </div>
                     </div>
                     <div className="bg-slate-800/80 p-2 rounded-xl border border-slate-700/60">
-                      <div className="text-[10px] text-slate-400">ADR Suggéré</div>
-                      <div className="text-sm font-extrabold text-emerald-400 tabular-nums">
-                        {estimatedADR} €
-                        <span className="text-[9px] text-slate-400 ml-1 font-normal">
-                          (vs CompSet {compsetADR}€)
-                        </span>
+                      <div className="text-[10px] text-slate-400">Tarif recommandé</div>
+                      <div className="text-[11px] font-semibold text-slate-300 leading-snug">
+                        Calculé par typologie dans le RM Decision Center
                       </div>
                     </div>
                   </div>
