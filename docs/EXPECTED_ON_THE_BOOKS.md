@@ -177,6 +177,11 @@ qui donne la liste des réservations écartées par l'hôtel, puis mesurer la fi
 réservations écartées qui se présentent quand même, réservations saisies qui s'annulent. Le carnet
 attendu sera alors calculé sur le PMS (source de référence) et pourra être comparé au tri manuel.
 
+Premier élément PMS (rapport Topsys « NUMEROS » du 11/12, `docs/REAL_EXPORTS_VALIDATION.md` §6) :
+le 21/12, 21 chambres réelles occupées au PMS (+ 24 lignes fictives au rôle inconnu) contre
+207 actives et 33,8 attendues sur D-EDGE. Sans référence de réservation dans ce PDF, le
+rapprochement réservation par réservation reste à faire.
+
 ## 6. Tests
 
 `src/domain/expectedOnTheBooks.test.ts` (8 tests, jeu fictif) : survie par tranche, censure des
