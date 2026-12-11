@@ -115,6 +115,47 @@ Pour estimer correctement :
 | Tous | Hôtel resté en vente avec un carnet à 4× la capacité | Comprendre pourquoi la disponibilité n'a pas été fermée (contingents par canal ? statut non synchronisé ?) | Paramétrage D-EDGE ; c'est la question déjà posée |
 | Surréservation pilotée par le carnet attendu | Le carnet attendu de fin décembre reste sous 45 | Laisser en vente une part de la capacité « libérée » par les annulations attendues | **Risque de délogement** : seulement après backtest sur des séjours passés |
 
+## 5 bis. Signature des réservations annulées tard (analyse du 11/12/2026, agrégats)
+
+Question de l'exploitant : « tous les canaux sont touchés, dès que j'en ferme un elles passent par
+un autre ; le tout non remboursable ferait perdre les vrais clients ». Groupes : actives (806),
+annulées à moins de 4 jours de l'arrivée (67), entre 4 et 13 jours (65), à 14 jours ou plus (678).
+Colonnes non nominatives seulement (pays du client vide sur 77 % des lignes, langue « en » partout :
+inutilisables).
+
+- **Durée de séjour : le marqueur le plus net.** 48 des 67 annulations tardives sont des séjours
+  d'exactement 7 nuits (72 %), contre 36 % des actives. Sur les seules arrivées déjà passées le
+  cap des 3 jours (11 au 14/12, 155 réservations) : 70 séjours de 7 nuits, **3 encore actifs** (4 %) ;
+  autres durées, 24 actifs sur 85 (28 %). Une demande de visa exige un hébergement couvrant le
+  séjour : une semaine ronde est cohérente, mais c'est aussi un séjour de loisir normal.
+- **Délai de réservation : ne distingue pas.** Médiane 30 jours pour les annulations tardives,
+  47 pour les actives. Une règle « conditions strictes au-delà de 14 jours avant l'arrivée »
+  aurait touché 64 des 67 annulations tardives, mais aussi **769 des 806 réservations actives
+  (95 %)**, et 14 des 27 réservations encore actives à 3 jours de l'arrivée. La piste « cibler
+  le délai » est contredite par les données.
+- **Canaux : l'exploitant a en partie raison.** Les séjours de 7 nuits achetés en octobre passent
+  surtout par Agoda (55 sur 84) ; ceux achetés en novembre se répartissent (Agoda 136,
+  Didatravel 95, Expedia 79, autres 69, Booking.com 16) : déplacement vers d'autres canaux
+  plausible, non prouvé (une seule photo). Mais les annulations à J-3 restent concentrées sur
+  Agoda (45 sur 67) ; les grossistes annulent surtout plus tôt. Le site de l'hôtel (WIHP) :
+  0 annulation tardive sur 43 réservations. Booking.com : 17 des 27 réservations encore
+  actives à 3 jours de l'arrivée.
+- Nombre de chambres, plan tarifaire : pas de signal (annulations tardives toutes à 1 chambre,
+  comme 97 % des actives ; plans « FLEX » partout). Un adulte : 67 % des annulations tardives
+  contre 55 % des actives (faible). Prix médian par nuit : 221 € contre 248 €.
+- Paiement : 95 % des annulées sont « payées en ligne avec succès » : le paiement par l'agence
+  ne dissuade pas tant que le tarif reste remboursable.
+
+Piste soutenue par les données (hypothèse, à tester sur une période limitée) : conditions
+strictes ciblées sur les **séjours de 7 nuits et plus** (prépaiement non remboursable ou date
+limite d'annulation à J-14, par exemple via un tarif dédié ou une durée maximale sur les tarifs
+flexibles), flexibilité conservée sur les séjours courts. Sur les arrivées déjà jugées, elle
+aurait visé 44 des 59 annulations tardives (75 %) et 3 des 27 réservations restées (11 %). Sur
+le carnet actif, elle toucherait 311 réservations sur 806 (39 %), dont une part inconnue sont
+de futures annulations : l'effet sur les vrais clients n'est pas mesurable avec ce fichier
+(quelques jours d'arrivées jugées seulement). Prochaine étape technique : stratifier le carnet
+attendu par durée de séjour en plus du canal.
+
 ## 6. Tests
 
 `src/domain/expectedOnTheBooks.test.ts` (8 tests, jeu fictif) : survie par tranche, censure des
