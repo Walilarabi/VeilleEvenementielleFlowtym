@@ -5,6 +5,7 @@
  */
 import * as XLSX from "xlsx";
 import { isBlank, normalizeToken } from "./valueParsers";
+import { readWorkbookWithExactDates } from "./excelDates";
 
 export type FileFormat = "xlsx" | "csv" | "json";
 
@@ -180,7 +181,7 @@ export function readJson(bytes: Uint8Array, name = "JSON"): RawTable {
 }
 
 export function readWorkbook(bytes: Uint8Array): RawTable {
-  const workbook = XLSX.read(bytes, { type: "array", cellDates: true });
+  const workbook = readWorkbookWithExactDates(bytes);
   const sheets: RawSheet[] = [];
   for (const name of workbook.SheetNames) {
     const matrix = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[name], { header: 1, defval: "", raw: true, blankrows: false }) as unknown[][];

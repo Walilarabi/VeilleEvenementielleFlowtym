@@ -23,6 +23,7 @@
  */
 
 import * as XLSX from 'xlsx';
+import { readWorkbookWithExactDates } from '../domain/ingestion/excelDates';
 
 export type MarketDemandLevelCategory = 'faible' | 'moderee' | 'forte' | 'tres_forte';
 
@@ -716,7 +717,7 @@ export function parseLighthouseExcelFile(
   fileName: string,
   timezone = 'Europe/Paris'
 ): LighthouseExtractionDataset {
-  const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
+  const wb = readWorkbookWithExactDates(buffer);
 
   const normalizeSheetName = (s: string) =>
     s
@@ -831,17 +832,34 @@ export function parseLighthouseExcelFile(
     const dIdx = hd.findIndex((h) => /^date$/i.test(h));
     if (dIdx < 0) return m;
 
+    // Export Lighthouse réel (déc. 2026) : chaque colonne nommée (« Folkestone Opéra »,
+    // « Demande du marché »…) contient la valeur ACTUELLE, et la colonne sans intitulé qui la
+    // suit contient l'ÉCART (ex. -32). Lire la colonne nommée donnait le tarif comme évolution.
+    // Ancien format (une seule colonne par hôtel, déjà en écart) : lu comme avant.
+    const deltaColumnOf = new Map<number, number>();
+    hd.forEach((colName, cIdx) => {
+      if (cIdx !== dIdx && colName && !/^(jour|day)$/i.test(colName) && cIdx + 1 < hd.length && !hd[cIdx + 1]) deltaColumnOf.set(cIdx, cIdx + 1);
+    });
+    const paired = deltaColumnOf.size >= 2;
+    const toNumber = (raw: unknown): number | null => {
+      // « [429] », « [Épuisé] » : valeur précédente quand le statut a changé, pas un écart.
+      const valStr = String(raw ?? '').trim().replace('€', '').replace('+', '').replace(',', '.');
+      if (valStr === '' || valStr.startsWith('[')) return null;
+      const valNum = Number(valStr);
+      return Number.isFinite(valNum) ? valNum : null;
+    };
+
     for (let r = headerIndex + 1; r < rows.length; r++) {
       const row = rows[r];
       const d = parseExcelDate(row[dIdx]);
       if (!d) continue;
 
       hd.forEach((colName, cIdx) => {
-        if (cIdx !== dIdx && colName) {
-          const valStr = String(row[cIdx]).trim().replace('€', '').replace('+', '');
-          const valNum = parseFloat(valStr);
-          m.set(`${d}|${colName.toLowerCase()}`, isNaN(valNum) ? null : valNum);
-        }
+        if (cIdx === dIdx || !colName) return;
+        const source = paired ? deltaColumnOf.get(cIdx) : cIdx;
+        if (source === undefined) return;
+        const key = /demande/i.test(colName) ? 'demande' : colName.toLowerCase();
+        m.set(`${d}|${key}`, toNumber(row[source]));
       });
     }
     return m;
@@ -874,9 +892,12 @@ export function parseLighthouseExcelFile(
     const demandLevel = getDemandLevelFromIndex(demandIndex);
 
     // Évolution demande
-    const demandEvolution1d = evoHierMap.get(`${dateStr}|demande vs. hier`) ?? null;
-    const demandEvolution3d = evo3jMap.get(`${dateStr}|demande vs. 3j`) ?? null;
-    const demandEvolution7d = evo7jMap.get(`${dateStr}|demande vs. 7j`) ?? null;
+    // Écart de demande, ramené à l'échelle 0-100 de l'indice quand la source est en 0-1.
+    const demandDelta = (v: number | null | undefined): number | null =>
+      v === null || v === undefined ? null : demandIndexScale === '0_1' ? Math.round(v * 1000) / 10 : v;
+    const demandEvolution1d = demandDelta(evoHierMap.get(`${dateStr}|demande`));
+    const demandEvolution3d = demandDelta(evo3jMap.get(`${dateStr}|demande`));
+    const demandEvolution7d = demandDelta(evo7jMap.get(`${dateStr}|demande`));
 
     // Folkestone Opéra
     const folkRawVal = folkestoneColIdx >= 0 ? row[folkestoneColIdx] : '';
@@ -1101,7 +1122,9 @@ function parseRateCell(val: any): { rate: number | null; status: HotelAvailabili
 function parseExcelDate(val: any): string | null {
   if (!val) return null;
   if (val instanceof Date && !isNaN(val.getTime())) {
-    return val.toISOString().split('T')[0];
+    // Date civile locale (readWorkbookWithExactDates renvoie minuit local exact) :
+    // toISOString() reculait d'un jour pour tout utilisateur à l'est de Greenwich.
+    return `${val.getFullYear()}-${String(val.getMonth() + 1).padStart(2, '0')}-${String(val.getDate()).padStart(2, '0')}`;
   }
   const str = String(val).trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
