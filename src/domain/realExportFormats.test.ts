@@ -256,4 +256,7 @@ test("Lighthouse real layout: current rate and delta columns are read separately
   assert.equal(saturday.competitors.find((c) => c.name === COMPSET[1])!.status, "epuise");
   assert.equal(saturday.competitors.find((c) => c.name === COMPSET[0])!.status, "1pax");
   assert.equal(saturday.competitors.find((c) => c.name === COMPSET[2])!.status, "los2");
+  // « LOS2 » et « 1 pax seulement » ne portent aucun tarif (le « 2 » de LOS2 devenait 2 €).
+  assert.equal(saturday.competitors.find((c) => c.name === COMPSET[2])!.rate, null);
+  assert.equal(saturday.competitors.find((c) => c.name === COMPSET[0])!.rate, null);
 });

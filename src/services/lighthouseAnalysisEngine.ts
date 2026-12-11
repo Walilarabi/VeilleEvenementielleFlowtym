@@ -1100,11 +1100,13 @@ function parseRateCell(val: any): { rate: number | null; status: HotelAvailabili
     return { rate: null, status: 'epuise', label: 'Épuisé' };
   }
   if (str.includes('los2') || str.includes('2 nuits')) {
-    const num = parseFloat(str.replace(/[^0-9.]/g, ''));
+    // « LOS2 » seul (export réel) : aucun tarif. Retirer le libellé avant d'extraire un montant,
+    // sinon le « 2 » de LOS2 devenait un tarif de 2 €.
+    const num = parseFloat(str.replace(/los\s*2|2\s*nuits/g, '').replace(/[^0-9.]/g, ''));
     return { rate: isNaN(num) ? null : num, status: 'los2', label: 'LOS2' };
   }
   if (str.includes('1 pax') || str.includes('1pax')) {
-    const num = parseFloat(str.replace(/[^0-9.]/g, ''));
+    const num = parseFloat(str.replace(/1\s*pax/g, '').replace(/[^0-9.]/g, ''));
     return { rate: isNaN(num) ? null : num, status: '1pax', label: '1 pax' };
   }
 
