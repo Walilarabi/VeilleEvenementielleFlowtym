@@ -260,6 +260,8 @@ export function buildReservationSourceReport(
   events: ReservationEventRow[],
   asOf: string,
   configuredReference: string | null,
+  /** Exports et dernière date par source calculés en base (observations compactées). */
+  sourceStats?: Array<{ sourceSystem: string; exports: number; lastObservedAt: string }> | null,
 ): ReservationSourceReport {
   const asOfMs = ms(asOf);
   if (asOfMs === null) throw new Error("asOf must be an ISO timestamp");
@@ -275,6 +277,7 @@ export function buildReservationSourceReport(
     bySource.set(e.source_system, s);
   }
   for (const st of states.values()) bySource.get(st.source_system)!.reservations++;
+  const declaredStats = new Map((sourceStats ?? []).map((x) => [x.sourceSystem, x] as const));
 
   const refStates = [...states.values()].filter((s) => s.source_system === referenceSource);
   const ids = referenceIdentifiers(refStates);
@@ -293,8 +296,8 @@ export function buildReservationSourceReport(
     sources: [...bySource.entries()].map(([sourceSystem, s]) => ({
       sourceSystem,
       scope: sourceSystem === referenceSource || (COMPLETE_RESERVATION_SOURCES as readonly string[]).includes(sourceSystem) ? "complete" as const : "partial" as const,
-      lastObservedAt: new Date(s.last).toISOString(),
-      exports: s.exports.size,
+      lastObservedAt: declaredStats.has(sourceSystem) ? new Date(ms(declaredStats.get(sourceSystem)!.lastObservedAt) as number).toISOString() : new Date(s.last).toISOString(),
+      exports: declaredStats.get(sourceSystem)?.exports ?? s.exports.size,
       reservations: s.reservations,
     })).sort((a, b) => a.sourceSystem.localeCompare(b.sourceSystem)),
     partialMatched,
@@ -315,6 +318,23 @@ export interface DerivedSnapshotOptions {
   hotelCurrency: string;
   /** Exports plus anciens ignorés (les photos servent à l'OTB courant et au pickup J-7). */
   sinceIso?: string | null;
+  /**
+   * Exports de la source de référence avec leur couverture, quand les observations ont été
+   * compactées en base (réobservations identiques omises, voir reservationWindow.ts) : la
+   * liste des exports et leur couverture ne peuvent alors plus se déduire des lignes reçues.
+   * Absent : déduits des observations, comme avant.
+   */
+  exports?: ExportCoverage[] | null;
+}
+
+export interface ExportCoverage {
+  sourceSystem: string;
+  observedAt: string;
+  /** Première arrivée de l'export (toutes réservations de l'export). */
+  coverageStart: string;
+  /** Dernier départ de l'export (exclu). */
+  coverageEnd: string;
+  rows: number;
 }
 
 export interface DerivedSnapshotsResult {
@@ -347,7 +367,12 @@ export function deriveReservationSnapshots(events: ReservationEventRow[], option
   const sinceMs = ms(options.sinceIso ?? null) ?? -Infinity;
   const ref = events.filter((e) => e.source_system === options.referenceSource && (ms(e.observed_at) ?? Infinity) <= asOfMs);
   const wanted = new Set(options.dates);
-  const exportTimes = [...new Set(ref.map((e) => isoKey(e.observed_at)))]
+  const declaredExports = options.exports
+    ? new Map(options.exports
+        .filter((x) => x.sourceSystem === options.referenceSource && (ms(x.observedAt) ?? Infinity) <= asOfMs)
+        .map((x) => [isoKey(x.observedAt), x] as const))
+    : null;
+  const exportTimes = [...new Set(declaredExports ? declaredExports.keys() : ref.map((e) => isoKey(e.observed_at)))]
     .filter((t) => (ms(t) as number) >= sinceMs)
     .sort();
   const rows: DerivedReservationSnapshotRow[] = [];
@@ -358,6 +383,9 @@ export function deriveReservationSnapshots(events: ReservationEventRow[], option
   // export : 2,5 s pour 8 000 réservations × 30 exports, voir scripts/perf/computeBench.ts).
   const chronological = ref.map((e) => ({ e, t: ms(e.observed_at) as number })).sort((a, b) => a.t - b.t);
   const states = new Map<string, ReservationEventRow>();
+  // Ordre de sommation fixe (clé de réservation) : sinon le CA arrondi au centime dépendait de
+  // l'ordre de lecture des lignes (écarts de 0,01 € entre deux lectures des mêmes données).
+  let orderedKeys: string[] | null = null;
   let cursor = 0;
   const nightsCache = new Map<string, string[]>();
   const nightsOfCached = (arrival: string, departure: string) => {
@@ -372,6 +400,7 @@ export function deriveReservationSnapshots(events: ReservationEventRow[], option
       collect?.push(e);
       const key = `${e.source_system}|${e.reservation_key}`;
       const prev = states.get(key);
+      if (!prev) orderedKeys = null;
       if (!prev || isNewerObservation(e, prev)) states.set(key, e);
     }
   };
@@ -388,8 +417,11 @@ export function deriveReservationSnapshots(events: ReservationEventRow[], option
       if (prev && !before.has(key)) before.set(key, prev);
     }
     applyUntil(exportMs, true, ofThisExport);
-    const coverageStart = ofThisExport.reduce((m, e) => (e.arrival_date < m ? e.arrival_date : m), "9999-12-31");
-    const coverageEnd = ofThisExport.reduce((m, e) => (e.departure_date > m ? e.departure_date : m), "0000-01-01");
+    const declared = declaredExports?.get(exportAt);
+    const coverageStart = declared ? declared.coverageStart
+      : ofThisExport.reduce((m, e) => (e.arrival_date < m ? e.arrival_date : m), "9999-12-31");
+    const coverageEnd = declared ? declared.coverageEnd
+      : ofThisExport.reduce((m, e) => (e.departure_date > m ? e.departure_date : m), "0000-01-01");
     // Une réservation modifiée ou déplacée dans cet export renseigne aussi sur ses anciennes
     // nuitées : elle n'y est plus. Sans cela, une nuitée vidée par une modification restait
     // hors couverture et le moteur relisait l'export précédent (réservation fantôme).
@@ -405,7 +437,9 @@ export function deriveReservationSnapshots(events: ReservationEventRow[], option
     for (const roomTypeId of [...options.roomTypeIds, "hotel"]) {
       for (const d of covered) { rooms.set(`${roomTypeId}|${d}`, 0); revenue.set(`${roomTypeId}|${d}`, 0); }
     }
-    for (const state of states.values()) {
+    if (!orderedKeys) orderedKeys = [...states.keys()].sort();
+    for (const stateKey of orderedKeys) {
+      const state = states.get(stateKey)!;
       if (!ON_THE_BOOKS_STATUSES.has(state.status)) continue;
       const roomCount = toNumber(state.rooms_count) ?? 1;
       const nights = nightsOfCached(state.arrival_date, state.departure_date);
@@ -629,7 +663,9 @@ export function summarizeReservationPerformance(
   const lead: Array<{ leadTimeDays: number; roomNights: number }> = [];
   let leadMissing = false;
 
-  const states = [...currentStates(events.filter((e) => e.source_system === referenceSource), asOfMs).values()];
+  // Trié par clé : sommes (CA, délai) indépendantes de l'ordre de lecture des lignes.
+  const states = [...currentStates(events.filter((e) => e.source_system === referenceSource), asOfMs).entries()]
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([, st]) => st);
   for (const s of states) {
     const roomCount = toNumber(s.rooms_count) ?? 1;
     const nights = nightsOf(s.arrival_date, s.departure_date);

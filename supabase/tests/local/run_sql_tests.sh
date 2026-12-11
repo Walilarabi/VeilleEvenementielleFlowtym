@@ -30,3 +30,6 @@ echo "$out" | grep -q "EVENT_SUGGESTION_PUBLICATION_OK"
 out=$(psql -v ON_ERROR_STOP=1 -q -At -d "${DB}" -f supabase/tests/multi_hotel_isolation.sql 2>&1)
 echo "$out"
 echo "$out" | grep -q "MULTI_HOTEL_ISOLATION_OK"
+out=$(psql -v ON_ERROR_STOP=1 -q -At -d "${DB}" -f supabase/tests/reservation_engine_window.sql 2>&1)
+echo "$out"
+echo "$out" | grep -q "RESERVATION_ENGINE_WINDOW_OK"
