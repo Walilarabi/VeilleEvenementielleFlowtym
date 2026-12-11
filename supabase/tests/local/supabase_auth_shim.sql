@@ -19,5 +19,7 @@ create or replace function auth.role() returns text language sql stable as $$ se
 grant usage on schema auth to anon, authenticated, service_role;
 grant execute on all functions in schema auth to anon, authenticated, service_role;
 grant usage on schema public to anon, authenticated, service_role;
-alter default privileges in schema public grant select, insert, update, delete on tables to authenticated, service_role;
-alter default privileges in schema public grant execute on functions to authenticated, service_role;
+-- Comme Supabase : anon reçoit aussi par défaut les droits sur les objets de public. La RLS et les
+-- révocations explicites des migrations doivent donc tenir face à anon (testé dans multi_hotel_isolation.sql).
+alter default privileges in schema public grant select, insert, update, delete on tables to anon, authenticated, service_role;
+alter default privileges in schema public grant execute on functions to anon, authenticated, service_role;
