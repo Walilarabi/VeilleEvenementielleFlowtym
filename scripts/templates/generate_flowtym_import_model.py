@@ -214,7 +214,7 @@ README_COLUMNS = {
         ("Date de séjour", "Obligatoire", "La nuit concernée."),
         ("Chambres totales", "Conseillé", "45, sauf changement de parc. Sans les chambres fictives (FICT) de Topsys."),
         ("Hors service", "Conseillé", "Chambres bloquées (ex. « TRAVAUX » sur le planning Topsys). 0 si aucune."),
-        ("Chambres vendues", "Conseillé", "Chambres occupées / réservées dans Topsys. Depuis le planning : totales − hors service − « Libres », à condition que « Libres » ne compte pas les chambres fictives (à vérifier)."),
+        ("Chambres vendues", "Conseillé", "Chambres occupées / réservées dans Topsys. Depuis le planning Topsys : totales − hors service − « Libres » (« Libres » ne compte pas les chambres fictives, et une chambre « TRAVAUX » y compte comme occupée : mettez-la en hors service)."),
         ("Chambres restantes", "Facultatif", "Le « Libres » du planning Topsys."),
         ("CA hébergement HT", "Conseillé", "CA chambres HT de la nuit (carnet pour le futur, réalisé pour le passé). Le planning Topsys (RAP) ne le donne pas : prenez-le dans un état de CA / prévisions de Topsys."),
         ("Tarif public affiché", "Facultatif", "Prix public TTC de la chambre de référence ce jour-là."),
