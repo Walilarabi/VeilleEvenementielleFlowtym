@@ -32,6 +32,10 @@ Un channel manager ou CRS (D-EDGE) ne voit qu'une partie des réservations : **i
 
 **Inconnu ≠ zéro.** Une nuitée sans réservation vaut 0 seulement si elle est dans la période couverte par l'export (de la première arrivée au dernier départ de cet export). Hors de cette période : aucune valeur.
 
+**Nuits libérées (corrigé le 11/12/2026, scénarios 15 et 16).** Quand un export contient une réservation modifiée ou annulée, les nuits de son état précédent sont aussi couvertes par cet export, même hors de sa période. Avant le correctif, une réservation décalée du 12 au 20 mars restait comptée le 12 dans le dernier export (« réservation fantôme ») si plus aucune autre réservation de cet export ne touchait le 12.
+
+**Performance.** La reconstitution parcourt les observations une seule fois dans l'ordre chronologique (état courant mis à jour au fil des exports) au lieu de recalculer l'état de toutes les réservations à chaque export : 8 000 réservations × 30 exports passent de 2,55 s à 0,59 s (`scripts/perf/computeBench.ts`, `TEST_REPORT.md` §12.5). Le plafond de 10 000 lignes lues par génération reste, lui, bloquant (`GO_NO_GO.md` B1).
+
 **Typologie non reconnue.** Si une réservation active d'une nuitée a un libellé de typologie inconnu, la ventilation par typologie de cette nuitée est incomplète : seule la ligne hôtel est produite pour cette nuitée.
 
 **CA.** Le CA d'un séjour est réparti également entre ses nuits, uniquement s'il est déclaré hors taxes (`net_of_tax`) dans la devise de l'hôtel ; sinon il est inconnu.

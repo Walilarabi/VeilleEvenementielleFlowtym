@@ -1,6 +1,6 @@
 # FLOWTYM RMS — Moteur de recommandation tarifaire
 
-Version : `pricing_v3_2_room_type` (11/12/2026) : signal événement revu, voir `EVENT_INTELLIGENCE.md` §4 (un événement ne baisse jamais la demande, fenêtre d'impact, exclusions, veille périmée) et contexte calendrier officiel en preuve, de poids 0. Précédente : `pricing_v3_1_room_type`, qui remplaçait `pricing_v3_room_type` (ajout du repli « hôtel entier » et des données importées, voir `IMPORTED_DATA_IN_ENGINE.md`), lui-même successeur de `pricing_v2_room_type`.
+Version : `pricing_v3_3_room_type` (11/12/2026) : garde de hiérarchie entre typologies (§5, point 7). Précédente : `pricing_v3_2_room_type` (11/12/2026) : signal événement revu, voir `EVENT_INTELLIGENCE.md` §4 (un événement ne baisse jamais la demande, fenêtre d'impact, exclusions, veille périmée) et contexte calendrier officiel en preuve, de poids 0. Précédente : `pricing_v3_1_room_type`, qui remplaçait `pricing_v3_room_type` (ajout du repli « hôtel entier » et des données importées, voir `IMPORTED_DATA_IN_ENGINE.md`), lui-même successeur de `pricing_v2_room_type`.
 Code : `supabase/functions/revenue-api/_shared/pricingEngine.ts` (moteur pur) et `roomTypeRecommendationEngine.ts` (score et garde-fous), appelés par la route `POST /hotels/{id}/recommendations-v2-generate` de l'Edge Function `revenue-api`.
 Indicateurs utilisés : `docs/KPI_DICTIONARY.md`.
 
@@ -51,6 +51,7 @@ Un signal absent, périmé ou incohérent vaut **inconnu** (`null`) avec une rai
 3. Suffisant si : aucune incohérence d'inventaire, au moins `minimum_sources` signaux et couverture ≥ `minimum_weight_coverage_pct`. Sinon **MAINTENIR** (tarif inchangé) avec la liste des sources manquantes.
 4. Palier : faible / normal / élevé / exceptionnel selon `thresholds` ; variation demandée = `rate_adjustments_pct` du palier.
 5. Garde-fous : variation bornée par `max_daily_rate_change_pct`, tarif borné par plancher et plafond ; l'explication signale quand la borne a rogné la variation.
+7. **Hiérarchie des typologies** (depuis `pricing_v3_3_room_type`) : pour une même nuitée, si une typologie moins chère aujourd'hui recevait une proposition supérieure ou égale à celle d'une typologie plus chère (ex. Standard 100 → 130 EUR quand la Supérieure 120 → 120 EUR), les deux propositions en conflit qui changent le tarif sont ramenées au tarif actuel (`strategyCode: HOLD_ROOM_TYPE_ORDER`), avec l'explication « MAINTENIR : … inverserait la hiérarchie … arbitrage du revenue manager requis » et la preuve `evidence.roomTypeOrder` (proposition avant garde, typologie en conflit). Le moteur ne recalcule pas un tarif « compatible » : il n'a pas d'élasticité pour choisir lequel bouger. Test : scénario 23 de `src/domain/mandatoryScenarios.test.ts`.
 6. Blocages : somme des capacités des typologies ≠ capacité de l'hôtel, ou écart entre inventaire PMS et carnet supérieur à `inventory_reservation_tolerance_rooms` (1 par défaut) ⇒ statut `conflicted`, aucune variation.
 
 ## 6. Explicabilité

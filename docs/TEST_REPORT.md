@@ -217,3 +217,102 @@ Données synthétiques uniquement ; rien n'a été exécuté contre la base Supa
 - Backtest synthétique (`npx tsx scripts/backtest.ts --synthetic`) avant / après le signal v3.2 : identique (252 cellules ; hausses 73 dont 16 justes, baisses 45 dont 40 justes, 2 fortes demandes manquées, 0 inversion). Les événements synthétiques ont des scores de 80 à 95 : ce backtest ne teste pas le cas des événements faibles, couvert par les tests unitaires.
 - Non testé : parcours navigateur de la file de validation et du formulaire de proposition, Edge Function contre PostgREST, base réelle.
 
+
+## 12. Campagne finale, 25 scénarios obligatoires et performance, phases 16 et 18 (11/12/2026)
+
+Environnement : conteneur Linux, Node 22.23.5, Deno 2.9.9, PostgreSQL 16 local jetable. Données synthétiques uniquement ; rien n'a été exécuté contre la base Supabase réelle ni contre une Edge Function déployée.
+
+### 12.1 Référence avant modification (commit `64d3afc`), reproduite
+
+| Contrôle | Résultat |
+|---|---|
+| `npm test` | 178/178 (identique au §11) |
+| `npm run lint` | 0 erreur |
+| `npx vite build` | OK |
+| `deno check supabase/functions/revenue-api/index.ts` | OK |
+| `supabase/tests/local/run_sql_tests.sh` | 6/6 : `RATE_PLANNING_RLS_OK`, `RECOMMENDATION_REPROPOSAL_OK`, `MANUAL_INGESTION_RLS_OK`, `SUPERSEDED_VERSIONS_OK`, `EVENT_SUGGESTION_PUBLICATION_OK`, `MULTI_HOTEL_ISOLATION_OK` |
+| CI GitHub run 48869860308 sur `64d3afc` | Succès |
+
+Affirmations des documents précédents **non reproductibles ici** : l'import Lighthouse « testé sur le vrai fichier » (`LIGHTHOUSE_INTEGRATION.md`) et les parcours navigateur des §3 à §8 (le harnais complet PostgREST + Deno + Vite était hors dépôt et n'existe plus dans ce conteneur). Ils ne sont pas contredits, seulement non revérifiés.
+
+### 12.2 Après ce lot
+
+| Contrôle | Résultat |
+|---|---|
+| `npm test` | **203/203** (178 + 25 scénarios) |
+| `npm run lint`, `npx vite build`, `deno check` | OK |
+| Suite SQL locale | 6/6 |
+| Backtest synthétique | Inchangé : 252 cellules, hausses 73 (16 justes), baisses 45 (40 justes), 2 fortes demandes manquées, 0 inversion |
+| Spec OpenAPI régénérée | Identique (test de dérive vert) |
+
+### 12.3 Les 25 scénarios
+
+Fichier : `src/domain/mandatoryScenarios.test.ts` (un test par scénario, `S01` à `S25`). Résultat : **25/25**, après correction de deux défauts trouvés par ces tests (§12.4).
+
+| # | Scénario | Preuve exécutée | Couverture complémentaire |
+|---|---|---|---|
+| 1 | Hôtel complet | Aucune baisse, hausse ≤ variation maximale, 0 chambre restante | backtest synthétique |
+| 2 | Faible occupation | Baisse, plancher respecté | `pricingEngine.test.ts` |
+| 3 | Sans historique | Maintien explicite, pickup inconnu, manques listés | `forecastBaselines.test.ts` |
+| 4 | Forte demande | Niveau exceptionnel, hausse plafonnée et signalée | `pricingEngine.test.ts` |
+| 5 | Annulations massives | Pickup J-1 = -15, aucune hausse | `kpi.test.ts` |
+| 6 | Hausse rapide des concurrents | +45 % chez les concurrents visible mais **aucune hausse sans demande propre** | — |
+| 7 | Baisse soudaine de la demande | Baisse, indice marché dans la preuve | — |
+| 8 | Événement exceptionnel | Score et tarif supérieurs avec l'événement | `eventIntelligence.test.ts` (exclusions) |
+| 9 | Données de marché indisponibles | Moteur sur occupation et pickup, manques nommés, rien à zéro | `roomTypeRecommendationEngine.test.ts` |
+| 10 | PMS déconnecté | Tarif périmé : aucune proposition ; carnet périmé : occupation inconnue ; flux « late », dernier succès conservé | `connectivityHub.test.ts` |
+| 11 | D-EDGE indisponible | PMS reste la référence ; D-EDGE seul = source partielle ; flux sans succès non déclaré | `importedData.test.ts` |
+| 12 | Lighthouse indisponible | Tarifs périmés écartés ; saisie manuelle fraîche reprise, source tracée | `importedData.test.ts` |
+| 13 | Import manuel de secours | Saisie récente prioritaire sur export PMS périmé, jamais sur un export frais | `connectivityHub.test.ts` |
+| 14 | Même réservation reçue plusieurs fois | Comptée une fois | `connectivityApi.contract.test.ts` (rejeu idempotent) |
+| 15 | Modification d'une réservation | Nuitée déplacée | **défaut corrigé** (§12.4) |
+| 16 | Annulation après modification | 0 sur l'ancienne et la nouvelle date | **défaut corrigé** (§12.4) |
+| 17 | Événements dans le désordre | Carnet identique pour 3 ordres d'arrivée | `importedData.test.ts` |
+| 18 | Réconciliation après panne | Écart saisie/PMS signalé (-6), PMS frais repris, saisie non écrasée | `connectivityHub.test.ts` |
+| 19 | Plusieurs hôtels, PMS différents | Une source de référence par hôtel ; deux PMS dans un hôtel exigent un choix explicite | — |
+| 20 | Données incomplètes ou incohérentes | Rejet avant écriture, CA absent jamais 0, capacités incohérentes = maintien | `manualIngestion.test.ts` |
+| 21 | Persistance après déconnexion d'une source | Dernière donnée valide utilisée avec son horodatage | `manual_data_ingestion_rls.sql` |
+| 22 | J-1, J-3, J-7 | Différences de photos horodatées ; photo manquante = inconnu | `kpi.test.ts`, `revenueMetrics.test.ts` |
+| 23 | Cohérence entre catégories | Aucune inversion de hiérarchie | **défaut corrigé** (§12.4) |
+| 24 | Réservation PMS + D-EDGE | Comptée une fois, rapprochée par la référence canal | `importedData.test.ts` (propriété sur 60 séjours) |
+| 25 | Isolation entre deux hôtels | Le test vérifie que la preuve SQL est branchée (suite locale + CI) | `multi_hotel_isolation.sql` : 287 contrôles, 6/6 au vert |
+
+Interprétation retenue pour le scénario 21 : persistance des données quand une **source** se déconnecte. La persistance après **déconnexion de l'utilisateur** n'a pas de test dédié : tout l'état métier est en base (aucun `localStorage` dans les écrans du socle), mais le parcours navigateur n'a pas été rejoué dans ce lot.
+
+### 12.4 Défauts trouvés et corrigés
+
+1. **Hiérarchie entre typologies non protégée** (brief §7.5). Chaque typologie était recommandée avec ses propres signaux : une Standard presque complète relevée à 115 € pouvait passer au-dessus d'une Supérieure vide baissée à 104,50 €. Moteur `pricing_v3_3_room_type` : une proposition qui inverserait l'ordre actuel des tarifs d'une nuit est maintenue au tarif actuel avec le code `HOLD_ROOM_TYPE_ORDER`, l'explication et la proposition initiale dans la preuve ; le moteur ne fabrique pas de compromis.
+2. **Réservation fantôme après une modification.** La couverture d'un export était déduite des séjours qu'il contient : une nuitée vidée par une modification ou un déplacement restait hors couverture et le moteur relisait l'export précédent, qui comptait encore la réservation. Les anciennes nuitées d'une réservation modifiée sont désormais couvertes par l'export qui rapporte la modification.
+
+### 12.5 Performance (phase 16)
+
+Commandes : `npx tsx scripts/perf/computeBench.ts` (médiane de 5 exécutions) et `node scripts/perf/planningGridBench.mjs` (vrai composant `RatePlanningGrid`, Chromium sans écran, médiane de 3 chargements, 1440 × 900).
+
+| Calcul | Avant | Après |
+|---|---|---|
+| Moteur, 90 nuits × 4 typologies × 10 concurrents | 10,9 ms | — |
+| Moteur, 365 × 4 × 10 | 39,4 ms | — |
+| Moteur, 365 × 8 × 15 (2 920 cellules) | 82,4 ms | — |
+| Carnet reconstruit, 2 000 réservations × 7 exports | 70,6 ms | 39,5 ms |
+| Carnet reconstruit, 8 000 réservations × 30 exports (125 281 lignes) | **2 550,9 ms** | **588,6 ms** |
+| Grille du planning, 365 × 5 × 4 (7 300 cellules) | 3,7 ms | — |
+
+Le premier chiffre à 2,55 s dépassait la limite de 2 s de CPU d'une Edge Function Supabase (https://supabase.com/docs/guides/functions/limits, consulté le 11/12/2026). Correctif : états des réservations tenus à jour en un seul passage chronologique au lieu d'être recalculés à chaque export, nuitées mises en cache ; résultats identiques (203/203).
+
+| Rendu du planning | Cellules | Premier affichage | Nœuds DOM | Clic → affichage suivant* |
+|---|---:|---:|---:|---:|
+| 60 nuits × 5 typologies (horizon maximal de l'interface) | 1 200 | 75 ms | 4 633 | 65 ms |
+| 180 × 5 | 3 600 | 111 ms | 13 513 | 91 ms |
+| 365 × 5 | 7 300 | 186 ms | 27 203 | 114 ms |
+| 365 × 10 | 14 600 | 398 ms | 52 893 | 176 ms |
+
+\* Inclut l'aller-retour de Playwright ; c'est un majorant.
+
+Taille du build (`npx vite build`, SheetJS 0.18.5 en local, 0.20.3 en CI) : JS initial 302 kB (92,7 kB gzip), CSS 155 kB (21 kB gzip), 101 morceaux JS pour 2 970 kB au total (870 kB gzip), tous les écrans en chargement différé. Plus gros morceaux différés : module d'analyse Lighthouse 445 kB (SheetJS), plugin PDF 429 kB, graphiques Recharts 419 kB.
+
+Non mesuré : temps de chargement réel des données (PostgREST/Supabase), Core Web Vitals sur un déploiement, consommation mémoire de l'Edge Function, charge concurrente.
+
+### 12.6 Limites de volume constatées à la lecture du code (non corrigées)
+
+- Génération : 10 000 observations de réservations au plus pour la période (HTTP 413 au-delà) et tout l'historique des exports est relu. Bloquant pour des exports quotidiens (`GO_NO_GO.md`, B1).
+- Planning : toutes les observations PMS de la période sont chargées (pas seulement la dernière par cellule).

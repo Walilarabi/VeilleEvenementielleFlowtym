@@ -24,9 +24,10 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 | 13. Référentiel KPI | **Référentiel unique établi (11/12)** ; branché sur les réservations importées et le budget (`performance-summary`) ; second moteur et KPI fabriqués sans appelant supprimés | `docs/KPI_DICTIONARY.md`, `docs/IMPORTED_DATA_IN_ENGINE.md` |
 | 14. Veille événementielle et intelligence de marché | **Fait (11/12), synthétique uniquement** : origine réelle des événements établie, vérification de source simulée et agent Gemini supprimés, calendrier scolaire officiel (plus d'extrapolation), chaîne de propositions sourcées + publication super_admin, signal v3.2, tension sur le carnet. Migration `20261211213000` **non appliquée** | `docs/EVENT_INTELLIGENCE.md` |
 | 15. Revenue Cockpit | **Flowboard transformé en cockpit (11/12)** | `docs/REVENUE_COCKPIT.md` |
-| 16 | Non commencé | |
+| 16. Performance et qualité | **Fait (11/12)** : bancs reproductibles, carnet 2,55 s → 0,59 s ; plafond de volume B1 identifié, non corrigé | `docs/TEST_REPORT.md` §12.5, `docs/RMS_ARCHITECTURE.md` §7 |
 | 17. Sécurité et architecture multi-hôtels | **Audit fait et correctifs écrits (11/12)** : 1 défaut critique dans les migrations (journal des décisions sans RLS), rôle `integration`, garde des décisions, limitation de débit, secrets ; scénario 25 prouvé en local. Migration `20261211230000` **non appliquée** ; base réelle non vérifiée | `docs/SECURITY_AUDIT.md` |
-| 18–19 | Non commencé | |
+| 18. Tests et validation | **Fait (11/12)** : 25 scénarios obligatoires au vert (203/203), 2 défauts corrigés (hiérarchie des typologies, réservation fantôme) | `docs/TEST_REPORT.md` §12 |
+| 19. Documentation et rapport final | **Fait (11/12)** : architecture, déploiement, rollback, guide utilisateur (dans l'application et `docs/USER_GUIDE.md`), rapport final en 31 points, **NO GO commercial** | `docs/FINAL_REPORT.md`, `docs/GO_NO_GO.md` |
 
 ## Journal
 
@@ -105,6 +106,13 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Fait : calendrier officiel FR sourcé, propositions d'événements avec preuves obligatoires (liens d'IA générative refusés), publication par `super_admin` (RPC, migration `20261211213000`), signal événement `pricing_v3_2_room_type` avec fenêtre d'impact et exclusions, écrans de veille regroupés avec une file de validation, tension calculée sur prévision/carnet.
 - Non validé : aucune donnée réelle, échelles conventionnelles, effet vacances non mesuré, temps de trajet non calculé, import Excel d'événements non reconstruit.
 
+### 11/12/2026 — Phases 16, 18 et 19 (campagne finale, rapport)
+- État de référence rejoué : 178/178, SQL 6/6, CI verte sur `64d3afc`. Non reproductibles : parcours navigateur antérieurs (harnais disparu), import Lighthouse « sur le vrai fichier ».
+- 25 scénarios obligatoires en une suite (`src/domain/mandatoryScenarios.test.ts`) : 203/203. Deux défauts réels corrigés : inversion de hiérarchie entre typologies (moteur `pricing_v3_3_room_type`, maintien + arbitrage RM) et réservation fantôme après modification.
+- Performance mesurée : moteur 2 920 cellules en 82 ms ; carnet 8 000 résas × 30 exports 2,55 s → 0,59 s ; planning 365 × 10 rendu en 398 ms ; JS initial 92,7 kB gzip.
+- Bloquant identifié, non corrigé : plafond de 10 000 lignes de réservations par génération (B1), franchi en 2 à 4 semaines d'exports quotidiens.
+- Documents : `RMS_ARCHITECTURE`, `DEPLOYMENT_GUIDE`, `ROLLBACK_PLAN`, `GO_NO_GO`, `USER_GUIDE`, `FINAL_REPORT`. Verdict : NO GO commercial, socle prêt pour un pilote en préproduction sous conditions.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
@@ -114,6 +122,9 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 5. ~~Connectivity Hub~~ : **fait côté serveur le 11/12**. Reste la page connectivité (phase 9) branchée sur `/v1/connectors`, `connectivity-status` et `reconciliation`, sans reprendre les états simulés de `main`.
 
 ## Actions humaines en attente
+
+Liste consolidée et ordonnée : `docs/FINAL_REPORT.md` §27 (vos actions) et §26 (partenaires). Le détail historique ci-dessous reste valable.
+
 
 - **Phase 10** : fournir un export réel anonymisé (sans noms clients) de la liste des réservations Topsys et de D-EDGE, et le fichier de budget de l'hôtel, pour valider les formats. Ne pas les déposer dans le dépôt GitHub (public). Appliquer `20261211170000_manual_data_ingestion.sql` sur la même branche Supabase/preprod que les autres migrations, après avoir vérifié l'absence de doublons dans les snapshots (`docs/MANUAL_DATA_INGESTION.md` §9, point 5).
 
