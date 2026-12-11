@@ -6,6 +6,7 @@
 import * as XLSX from "xlsx";
 import { isBlank, normalizeToken } from "./valueParsers";
 import { readWorkbookWithExactDates } from "./excelDates";
+import { isInstructionSheet } from "./flowtymModel";
 
 export type FileFormat = "xlsx" | "csv" | "json";
 
@@ -184,6 +185,8 @@ export function readWorkbook(bytes: Uint8Array): RawTable {
   const workbook = readWorkbookWithExactDates(bytes);
   const sheets: RawSheet[] = [];
   for (const name of workbook.SheetNames) {
+    // « Lisez-moi » du modèle FLOWTYM (et feuilles d'aide analogues) : texte, jamais des données.
+    if (isInstructionSheet(name)) continue;
     const matrix = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[name], { header: 1, defval: "", raw: true, blankrows: false }) as unknown[][];
     if (matrix.length < 2) continue;
     sheets.push(sheetFromMatrix(name, matrix));

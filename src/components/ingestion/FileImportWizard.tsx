@@ -11,6 +11,7 @@ import {
 import { buildImportPreview, issuesToCsv, type ImportPreview, type RowStatus } from '../../domain/ingestion/importPreview';
 import { DEFAULT_PARSE_OPTIONS, isBlank, type ParseOptions } from '../../domain/ingestion/valueParsers';
 import { BUILTIN_IMPORT_TEMPLATES, isBuiltinTemplate } from '../../domain/ingestion/builtinTemplates';
+import { FLOWTYM_MODEL_PUBLIC_PATH, pickInitialSheetIndex } from '../../domain/ingestion/flowtymModel';
 import { listImportTemplates, runIngestion, saveImportTemplate, type IngestionHotel, type IngestionRunResult } from '../../services/manualIngestionRepository';
 import { buttonPrimary, buttonSecondary, cardClass, inputClass } from '../planning/planningUi';
 import { DATASET_LABEL, downloadText, observedAtFromFileName, toLocalInput } from './ingestionUi';
@@ -99,18 +100,21 @@ export const FileImportWizard: React.FC<Props> = ({ hotel, canEdit, onImported, 
       const t = readTabularFile(bytes, file.name);
       setFileName(file.name);
       setTable(t);
-      setSheetIndex(0);
+      // Modèles de l'hôtel d'abord : à égalité, ils l'emportent sur les modèles fournis.
+      const allTemplates = [...templates, ...BUILTIN_IMPORT_TEMPLATES];
+      // Classeur à plusieurs feuilles (modèle FLOWTYM) : ouvrir la première feuille remplie et reconnue.
+      const initial = pickInitialSheetIndex(t, (h) => findMatchingTemplate(allTemplates, h) !== null);
+      setSheetIndex(initial);
       const spec = detectSpecializedFormat(t);
       setSpecialized(spec);
       const guess = observedAtFromFileName(file.name);
       const at = guess ?? new Date(file.lastModified || Date.now());
       setObservedAtLocal(toLocalInput(at > new Date() ? new Date() : at));
       setObservedAtGuess(guess ? 'déduite du nom du fichier' : 'date de dernière modification du fichier : à vérifier');
-      const sh = t.sheets[0];
+      const sh = t.sheets[initial];
       const rank = rankDatasets(sh.headers, sh.rows, parse);
       setRanking(rank);
-      // Modèles de l'hôtel d'abord : à égalité, ils l'emportent sur les modèles fournis.
-      const match = findMatchingTemplate([...templates, ...BUILTIN_IMPORT_TEMPLATES], sh.headers);
+      const match = findMatchingTemplate(allTemplates, sh.headers);
       applyDataset(match?.template.dataset ?? rank[0].dataset, sh, match?.template ?? null);
     } catch (e) {
       setTable(null);
@@ -204,6 +208,12 @@ export const FileImportWizard: React.FC<Props> = ({ hotel, canEdit, onImported, 
               <input ref={inputRef} type="file" className="sr-only" accept=".xlsx,.xls,.xlsm,.ods,.csv,.tsv,.txt,.json" disabled={!canEdit} onChange={(e) => { const f = e.target.files?.[0]; if (f) void handleFile(f); }} />
             </label>
           </div>
+          <p className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <Download className="h-4 w-4 text-violet-600" aria-hidden="true" />
+            Pas d'export exploitable ?
+            <a className="font-semibold text-violet-700 underline dark:text-violet-300" href={FLOWTYM_MODEL_PUBLIC_PATH} download>Télécharger le modèle Excel FLOWTYM à remplir</a>
+            (performance journalière, budget, réservations, tarifs concurrents, demande marché ; mode d'emploi dans la feuille « Lisez-moi »).
+          </p>
           {readError && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">{readError}</p>}
           {table && sheet && (
             <div className="space-y-4">
@@ -217,7 +227,7 @@ export const FileImportWizard: React.FC<Props> = ({ hotel, canEdit, onImported, 
               <div className="grid gap-3 md:grid-cols-3">
                 {table.sheets.length > 1 && (
                   <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">Feuille
-                    <select className={`${inputClass} mt-1 w-full`} value={sheetIndex} onChange={(e) => { const i = Number(e.target.value); setSheetIndex(i); const sh = table.sheets[i]; const rank = rankDatasets(sh.headers, sh.rows, parse); setRanking(rank); applyDataset(rank[0].dataset, sh); }}>
+                    <select className={`${inputClass} mt-1 w-full`} value={sheetIndex} onChange={(e) => { const i = Number(e.target.value); setSheetIndex(i); const sh = table.sheets[i]; const rank = rankDatasets(sh.headers, sh.rows, parse); setRanking(rank); const match = findMatchingTemplate([...templates, ...BUILTIN_IMPORT_TEMPLATES], sh.headers); applyDataset(match?.template.dataset ?? rank[0].dataset, sh, match?.template ?? null); }}>
                       {table.sheets.map((s, i) => <option key={s.name} value={i}>{s.name} ({s.rows.length} lignes)</option>)}
                     </select>
                   </label>

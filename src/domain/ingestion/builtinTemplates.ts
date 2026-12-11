@@ -9,6 +9,7 @@
  * structure (compset, médiane, onglets d'évolution). Voir docs/REAL_EXPORTS_VALIDATION.md.
  */
 import { headerSignature, type ImportTemplate } from "./columnMapping";
+import { FLOWTYM_MODEL_TEMPLATES } from "./flowtymModel";
 
 /**
  * En-têtes de l'export « BookingExport » de D-EDGE (Réservations → Export Excel), relevés le
@@ -61,7 +62,8 @@ export const DEDGE_BOOKING_EXPORT_TEMPLATE: ImportTemplate = {
   },
 };
 
-export const BUILTIN_IMPORT_TEMPLATES: ImportTemplate[] = [DEDGE_BOOKING_EXPORT_TEMPLATE];
+/** D-EDGE + les feuilles du modèle Excel FLOWTYM (public/modeles/FLOWTYM_modele_import_RMS.xlsx). */
+export const BUILTIN_IMPORT_TEMPLATES: ImportTemplate[] = [DEDGE_BOOKING_EXPORT_TEMPLATE, ...FLOWTYM_MODEL_TEMPLATES];
 
 export function isBuiltinTemplate(template: Pick<ImportTemplate, "id">): boolean {
   return typeof template.id === "string" && template.id.startsWith("builtin:");

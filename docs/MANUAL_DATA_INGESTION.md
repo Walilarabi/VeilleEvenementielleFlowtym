@@ -84,6 +84,26 @@ Le RMS n'a pas besoin de l'identité des clients. Les colonnes dont l'intitulé 
 
 `docs/examples/ingestion/EXEMPLE_SYNTHETIQUE_*` : **entièrement synthétiques**, avec anomalies volontaires. Leurs intitulés de colonnes ne prétendent pas reproduire un export réel.
 
+## 7 bis. Modèle Excel FLOWTYM à remplir par l'hôtel (12/12/2026)
+
+`public/modeles/FLOWTYM_modele_import_RMS.xlsx`, téléchargeable depuis l'assistant d'import (lien « Télécharger le modèle Excel FLOWTYM à remplir »). Généré par `scripts/templates/generate_flowtym_import_model.py` (openpyxl, aucune macro) ; définition des feuilles et des en-têtes : `src/domain/ingestion/flowtymModel.ts`.
+
+| Feuille | Jeu de données | Source proposée | Remarque |
+|---|---|---|---|
+| Lisez-moi | — | — | Mode d'emploi + exemples. Jamais importée (`isInstructionSheet`). |
+| Performance journalière | `daily_performance` | Topsys | Colonne « Contrôle » = formule d'aide, ignorée à l'import |
+| Budget | `budget_targets` | Tableur interne | Le 1er du mois → objectif mensuel |
+| Réservations | `reservations` | Topsys | Montants déclarés HT (`revenue_basis = net_of_tax`) |
+| Tarifs concurrents | `competitor_rates` | Tableur interne | Prix affiché TTC |
+| Demande marché | `market_demand` | Tableur interne | |
+
+- Chaque feuille a un modèle d'import fourni (`builtin:flowtym_model_v1_*`) : reconnue sans mapping manuel. Colonne facultative supprimée : la détection par intitulés prend le relais (synonymes ajoutés : « CA hébergement HT », « Montant hébergement HT », « ADR HT (objectif) »…).
+- L'assistant ouvre la première feuille remplie et reconnue, et réapplique le modèle quand on change de feuille. Une feuille par import.
+- Validations Excel : dates 2015-2035, entiers et montants positifs, listes (statut, disponibilité, oui/non, niveau), vendues ≤ totales − hors service et départ > arrivée (avertissement, non bloquant), mois = 1er du mois.
+- Exemples : uniquement dans « Lisez-moi » ; les feuilles de saisie sont vides.
+- Non couvert, donc absent du modèle : inventaire et tarifs par typologie ou plan tarifaire (seul l'import dédié du planning Topsys les lit) ; réalisé historique des nuits passées (le module Rapports lit `hotel_historical_daily`, alimenté par l'import historique séparé, pas par cette feuille).
+- Tests : `src/domain/flowtymImportModel.test.ts` (fuseau Paris) sur le modèle vierge, une copie remplie de valeurs synthétiques et la même copie réenregistrée par LibreOffice Calc (`src/domain/fixtures/`).
+
 ## 8. Formats réels restant à valider (action humaine)
 
 | Source | Ce qu'il faut | Pourquoi |

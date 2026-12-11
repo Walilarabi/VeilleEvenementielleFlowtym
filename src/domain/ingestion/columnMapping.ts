@@ -125,8 +125,10 @@ export function suggestMapping(
       // Un champ obligatoire doit être renseigné sur presque toutes les lignes : une colonne
       // remplie sur 3 % des lignes (« Moteur de réservation » dans l'export D-EDGE réel) ne peut
       // pas porter le numéro de réservation, même si son intitulé ressemble.
-      // Idem pour la ligne de réservation, qui entre dans la clé naturelle.
-      if (field.required || field.key === "line_ref") {
+      // Idem pour la ligne de réservation, qui entre dans la clé naturelle, sauf intitulé exact
+      // (« Ligne / chambre » du modèle FLOWTYM) : vide sur les réservations d'une seule chambre,
+      // cette colonne est par nature peu remplie.
+      if (field.required || (field.key === "line_ref" && hs < 1)) {
         const fill = fillRate(rows, column);
         if (fill < 0.9) score *= fill;
         if (score < 0.5) continue;
