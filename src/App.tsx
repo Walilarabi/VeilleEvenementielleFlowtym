@@ -47,6 +47,7 @@ const RMDecisionCenter = React.lazy(() => import('./components/intelligence/RMDe
 const DemandForecastView = React.lazy(() => import('./components/forecast/DemandForecastView').then((module) => ({ default: module.DemandForecastView })));
 const DateDetailModal = React.lazy(() => import('./components/events/DateDetailModal').then((module) => ({ default: module.DateDetailModal })));
 const HotelConnectivityHub = React.lazy(() => import('./components/connectivity/HotelConnectivityHub').then((module) => ({ default: module.HotelConnectivityHub })));
+const RatePlanningView = React.lazy(() => import('./components/planning/RatePlanningView').then((module) => ({ default: module.RatePlanningView })));
 const RateIntelligenceView = React.lazy(() => import('./components/pricing/RateIntelligenceView').then((module) => ({ default: module.RateIntelligenceView })));
 const ReportsAndAutomationsHub = React.lazy(() => import('./components/reports/ReportsAndAutomationsHub').then((module) => ({ default: module.ReportsAndAutomationsHub })));
 import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
@@ -938,6 +939,15 @@ export default function App() {
               onSelectEvent={setSelectedEvent}
               onGoToExcelUpload={() => setActiveTab('sources')}
               onShowToast={showToast}
+            />
+          )}
+
+          {/* TAB: PLANNING TARIFAIRE (planning, configuration des plans, inventaire) — persistance Supabase/RLS, aucun envoi externe */}
+          {activeTab === 'planning' && (
+            <RatePlanningView
+              hotel={currentHotel}
+              onShowToast={showToast}
+              onGoToImport={() => setActiveTab('sources')}
             />
           )}
 

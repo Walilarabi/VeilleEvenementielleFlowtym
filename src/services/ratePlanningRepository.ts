@@ -62,11 +62,13 @@ const PAGE = 1000;
 const MAX_ROWS = 50000;
 async function fetchAll(build: () => any): Promise<{ data: any[]; error: any }> {
   const out: any[] = [];
-  for (let from = 0; from < MAX_ROWS; from += PAGE) {
-    const { data, error } = await build().range(from, from + PAGE - 1);
+  // On avance du nombre de lignes réellement reçues : si le serveur plafonne plus bas que PAGE
+  // (réglage max_rows), on continue quand même jusqu'à une page vide.
+  while (out.length < MAX_ROWS) {
+    const { data, error } = await build().range(out.length, out.length + PAGE - 1);
     if (error) return { data: out, error };
-    out.push(...(data ?? []));
-    if (!data || data.length < PAGE) return { data: out, error: null };
+    if (!data || data.length === 0) return { data: out, error: null };
+    out.push(...data);
   }
   return { data: out, error: { message: `Plus de ${MAX_ROWS} lignes sur la période : réduisez l'horizon affiché.` } };
 }
