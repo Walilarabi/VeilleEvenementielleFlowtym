@@ -39,3 +39,32 @@ Environnement : conteneur Linux, Node 22.23.5, npm 10.9.9, Bun 1.4.4. Deno indis
 | CI GitHub, run 48840965540 sur `1792127` | **Succès** : npm install (SheetJS 0.20.3 vérifié), `npm audit --audit-level=high`, 30 tests métier, `tsc`, `deno check` de l'Edge Function `revenue-api`, build Vite |
 
 Aucun test n'a été supprimé ni désactivé.
+
+## 3. Reconstruction du planning tarifaire, de la configuration tarifaire et de l'inventaire (11/12/2026)
+
+Toutes les vérifications ci-dessous ont été exécutées localement le 11/12/2026, sur données **synthétiques** (aucune donnée hôtelière réelle). La migration n'a **pas** été appliquée au projet Supabase réel.
+
+| Contrôle | Résultat |
+|---|---|
+| `npm test` | 50/50 réussis (30 existants + 20 nouveaux : règles tarifaires, assemblage de la grille, propagation des modifications) |
+| `tsc --noEmit` | OK |
+| `npm run build` | OK |
+| Base vierge PostgreSQL 16 + les 27 migrations | Appliquées sans erreur ; la nouvelle migration rejouée une seconde fois est idempotente |
+| `supabase/tests/rate_planning_rls.sql` | `RATE_PLANNING_RLS_OK` |
+| Contre-test : politique de lecture remplacée par `USING (true)` | Détecté : « T3 fuite planning inter-organisation » |
+| Contre-test : contrôle de cycle retiré de `save_rate_plan_rule` | Détecté : « T1 cycle non détecté » |
+| Appel RPC direct (PostgREST) avec un rôle viewer | Refusé : `HOTEL_SCOPE_FORBIDDEN` |
+| Appel RPC direct en anonyme | Refusé : `permission denied for function` |
+
+### Parcours navigateur (Playwright, PostgREST 12.2.3 local, pagination serveur volontairement limitée à 100 lignes)
+
+- Revenue manager : règles saisies dans l'UI, cycle refusé ; BAR passé à 200 en édition directe → NRF recalculé à 180, BB à 198 ; modification de masse +10 % → 120 cellules écrites, 2 ignorées (pas de base connue) ; indicateurs sur 60 jours (720 cellules, 120 Flowtym, 160 import PMS, 440 sans tarif) identiques aux comptages SQL ; inventaire à 25 refusé (« supérieur au parc physique (18) »), 16 enregistré ; lignes d'audit présentes en base. Aucune erreur console.
+- Viewer : pas de bouton de modification de masse, mention « Lecture seule ».
+
+### Défauts trouvés et corrigés pendant ces tests
+
+- Pagination : avec un plafond serveur inférieur à la taille de page, la lecture s'arrêtait trop tôt et les tarifs Flowtym disparaissaient après une modification de masse. Corrigé (avance au nombre de lignes reçues, arrêt sur page vide).
+- Panneau de cellule : état de formulaire périmé après enregistrement. Corrigé.
+- Propagation en masse : un plan dérivé pouvait être recalculé par un chemin caché au lieu de la valeur explicite. Corrigé et couvert par un test.
+
+Non vérifié : CI GitHub du job `sql-migrations` (voir le run du push), comportement sur le projet Supabase réel, données réelles.

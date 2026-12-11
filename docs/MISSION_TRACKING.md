@@ -38,15 +38,23 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - PMS : seuls Mews, Apaleo, Cloudbeds et OPERA Cloud (OHIP) ont une API publique. Medialog, THAÏS, Septeo : aucune doc publique, partenariat à négocier.
 - Code simulé repéré, sans appelant : `getLighthouseRatesForDate` et `getDEdgeInventoryForDate` (à supprimer dans le chantier Hub) ; l'en-tête de `dedgeConnectivityService.ts` cite des noms d'API D-EDGE non vérifiables.
 
+### 11/12/2026 — Reconstruction planning tarifaire / configuration / inventaire
+- Écrans AI Studio de `main` reconstruits sur le socle (onglet « Planning tarifaire ») ; backend de `main` non repris. Détail : `docs/RATE_PLANNING_REBUILD.md`.
+- Migration additive `20261211120000_rate_planning_configuration_inventory.sql` : 4 tables, RLS par hôtel, écritures uniquement via RPC versionnées et auditées. **Écrite et testée en local, non appliquée** au Supabase réel.
+- Aucun envoi vers PMS ou channel manager ; la décision sur les recommandations reste dans le RM Decision Center.
+- Tests : 50/50, test SQL RLS + contre-tests, parcours navigateur (voir `docs/TEST_REPORT.md` §3).
+
 ## Prochains chantiers recommandés (par priorité)
 
-1. **Planning tarifaire et configuration tarifaire** (reprendre l'UI AI Studio de `main`, la persistance passe par une migration RLS et `revenue-api` ; corriger les 7 tests en échec de la recette avant reprise).
+1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
 2. **Ingestion des données réelles** de Folkestone Opéra (planning Topsys, Lighthouse, puis D-EDGE réservations) dans un environnement Supabase isolé (branche ou preprod), pour disposer enfin de données exploitables.
 3. **Moteur de recommandation** : corriger la granularité date × typologie × plan identifiée le 15/11, séparer score de couverture et confiance.
 4. **Audit produit page par page** (phase 2) avec captures, en partant de ce socle.
 5. **Connectivity Hub** et page connectivité : reprendre l'UI des connecteurs de `main` sans leurs états simulés.
 
 ## Actions humaines en attente
+
+- Appliquer `20261211120000_rate_planning_configuration_inventory.sql` d'abord sur une branche Supabase ou une preprod (jamais directement en production), puis vérifier l'onglet Planning avec le planning Topsys importé.
 
 - Connectivité (détail dans `docs/PMS_INTEGRATION_MATRIX.md` §5) : savoir si le Topsys du pilote est la version « My apaleo » ; demander l'accord écrit d'affichage et le prix de l'add-on API à Lighthouse ; ouvrir une demande de partenariat RMS D-EDGE ; contacter Medialog, THAÏS et Septeo.
 
