@@ -4,6 +4,7 @@ import { Hotel } from '../../types';
 import { useAuth } from '../../auth/AuthProvider';
 import { downloadGenericCsv } from '../../utils/helpers';
 import { getPerformanceSummary, type PerformanceSummaryResponse } from '../../services/revenueApiClient';
+import { ExpectedOnTheBooksPanel } from './ExpectedOnTheBooksPanel';
 import { calculateVariationPct, calculateVariationPoints } from '../../domain/revenueMetrics';
 
 /**
@@ -249,6 +250,8 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
               ) : <Empty text="Aucune décision tarifaire enregistrée sur cette période." />}
             </div>
           </div>
+
+          {bookings?.expectedOnTheBooks && <ExpectedOnTheBooksPanel block={bookings.expectedOnTheBooks} roomCount={typeof hotel.roomCount === 'number' && hotel.roomCount > 0 ? hotel.roomCount : null} />}
 
           <p className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400"><FileText size={14} /> Rapports PDF, envois automatiques (e-mail, Slack) et rapport propriétaire : non disponibles tant qu’ils ne sont pas branchés sur ces mêmes données.</p>
         </>
