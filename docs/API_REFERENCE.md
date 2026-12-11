@@ -26,7 +26,7 @@ URL de base : `https://<projet>.supabase.co/functions/v1/revenue-api`
 | `Idempotency-Key` | non | 8 à 128 caractères `A-Z a-z 0-9 _ . : -`. Vide = absent. |
 | `X-Flowtym-Client: n8n` | non | Classe le job en `n8n_import:*` au lieu de `api_import:*`. |
 
-Droits : lecture pour tout utilisateur ayant accès à l'hôtel (RLS) ; écriture (`POST …/ingest/*`) réservée aux rôles `super_admin`, `admin`, `revenue_manager`. **Limite connue** : il n'existe pas encore de rôle « intégration » limité à l'ingestion ; un compte technique pour n8n est donc un compte revenue manager complet.
+Droits : lecture pour tout utilisateur ayant accès à l'hôtel (RLS) ; écriture (`POST …/ingest/*`) réservée aux rôles `super_admin`, `admin`, `revenue_manager` et `integration`. Le rôle **`integration`** (migration `20261211230000`, détail `SECURITY_AUDIT.md` §3) est celui à donner à un compte technique (n8n, script) : rattaché aux seuls hôtels qu'il alimente, il dépose des lots et suit **ses propres** envois (`sync-runs`, `connectivity-status`), mais ne lit ni recommandations ni données des humains, ne décide rien, n'annule pas un import et reçoit 403 sur `reconciliation` et sur toute route hors `/v1`. Débit : 120 jobs par fenêtre glissante de 10 minutes pour un compte d'intégration, 300 pour un humain, au-delà 429 `RATE_LIMITED`.
 
 Toutes les réponses portent `ok` et `apiVersion: "v1"`. Une erreur porte `error` (code stable) et `message` (français, pour humain).
 
@@ -85,12 +85,13 @@ Contrôles croisés (code d'anomalie entre parenthèses) : départ après arriv�
 | 201 | — | Lot écrit. `jobId`, `received`, `accepted`, `rejected`, `inserted`, `alreadyPresent`, `issues`. |
 | 200 | — | `replayed: true` : même contenu déjà reçu et terminé, rien n'est réécrit. Ou `dryRun: true`. |
 | 400 | `INVALID_JSON`, `INVALID_BODY`, `INVALID_SOURCE_SYSTEM`, `INVALID_OBSERVED_AT`, `INVALID_RECORDS`, `INVALID_OPTIONS`, `INVALID_CONNECTOR`, `INVALID_IDEMPOTENCY_KEY` | Requête mal formée. |
-| 403 | `FORBIDDEN` | Rôle sans droit d'écriture. |
+| 403 | `FORBIDDEN` | Rôle sans droit d'écriture, ou compte d'intégration sur `reconciliation`. |
 | 404 | `HOTEL_NOT_FOUND`, `UNKNOWN_DATASET`, `ROUTE_NOT_FOUND`, `SYNC_RUN_NOT_FOUND` | Un hôtel hors de vos droits répond aussi 404. |
 | 409 | `IDEMPOTENCY_KEY_REUSED` | Même clé, contenu différent. |
 | 409 | `IN_PROGRESS` | Envoi identique en cours. Réessayer plus tard. |
 | 409 | `PREVIOUS_ATTEMPT_NOT_COMPLETED` | Envoi identique terminé en `failed`/`partial` : annuler ce job dans l'historique des imports, puis renvoyer. |
 | 413 | `TOO_MANY_RECORDS` | Plus de 5 000 lignes. |
+| 429 | `RATE_LIMITED` | Trop de jobs créés par ce compte en 10 minutes ; regrouper les lignes et réessayer (`retryAfterSeconds`). Rien n'a été écrit. |
 | 422 | `VALIDATION_FAILED` | Rien n'a été écrit ; `issues` liste index, champ, code. |
 | 500 | `WRITE_FAILED` | Écriture interrompue après `inserted` lignes : job `partial`, l'annuler puis renvoyer. |
 | 502 | `WRITE_FAILED` | Rien n'a été écrit : job `failed`. |

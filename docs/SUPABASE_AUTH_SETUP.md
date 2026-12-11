@@ -12,7 +12,7 @@ Required dashboard steps before launch:
 2. Turn OFF public signups; create accounts only by administrator invitation.
 3. Set production Site URL and exact redirect allow-list entries for production and approved preview/dev URLs.
 4. Configure production SMTP for invitations and password recovery.
-5. Invite first user in Authentication > Users. Trigger creates least-privileged revenue_manager profile.
+5. Invite first user in Authentication > Users. The profile trigger creates an `analyst` profile with no organization (least privilege since migration 20261211230000; before it, the trigger created an organization-wide `revenue_manager`). Assign role, organization and hotel memberships explicitly.
 6. Assign admin/super_admin only through trusted server-side process, never browser metadata or user-editable profile fields.
 7. After inviting the first owner account, run this once in SQL Editor (replace the email and organization name):
 

@@ -114,7 +114,7 @@ On ne fusionne jamais deux sources en additionnant leurs valeurs. Une règle par
 ## 9. Sécurité
 
 - Toutes les écritures passent par la RPC avec le jeton de l'appelant : la RLS (`can_manage_hotel`) s'applique. Lecture : `can_access_hotel`.
-- n8n s'authentifie avec un **compte d'intégration dédié** (rôle revenue manager de l'hôtel), jamais avec la clé service. Limite : ce compte a les mêmes droits qu'un revenue manager humain (il pourrait décider une recommandation via l'API existante). Un rôle `integration` restreint à l'ingestion est recommandé ; il touche les fonctions RLS et n'a pas été fait dans ce lot.
+- n8n s'authentifie avec un **compte d'intégration dédié** de rôle `integration` (migration `20261211230000`), jamais avec la clé service : hôtels rattachés seulement, dépôt et suivi de ses propres envois, aucune lecture des recommandations ni décision. Détail et preuves : `SECURITY_AUDIT.md` §3 et §7.
 - Données personnelles : une ligne dont `raw_payload` contient une clé évoquant une donnée personnelle (nom, e-mail, téléphone, adresse, passeport, carte, IBAN, naissance…) est **refusée**, pas nettoyée en silence.
 - Aucun secret dans le dépôt ni dans les workflows n8n (test).
 
@@ -126,6 +126,6 @@ Corrigé dans le même lot car il touche la même couche : la prévision de réf
 
 1. Appliquer `20261211170000` (et les migrations précédentes) sur une branche Supabase ou une préproduction, déployer l'Edge Function, puis exécuter les routes `/v1` contre PostgREST (harnais local du fil d'audit).
 2. Ouvrir un compte développeur Apaleo et tester l'adaptateur en sandbox ; savoir si le Topsys du pilote est « My apaleo ».
-3. Créer le rôle `integration` (ingestion seule).
+3. ~~Créer le rôle `integration` (ingestion seule)~~ : fait le 11/12 (phase 17), migration `20261211230000` non appliquée.
 4. Page Connectivité (phase 9) : afficher `/v1/connectors`, `/v1/hotels/{id}/connectivity-status` et `/v1/hotels/{id}/reconciliation` ; l'écran actuel `HotelConnectivityHub` lit `integration_connections`, vide aujourd'hui.
 5. Fait dans ce lot : `src/services/dedgeConnectivityService.ts` supprimé (aucun importeur, en-tête citant des API D-EDGE invérifiables). Les fonctions simulées `getLighthouseRatesForDate` et `getDEdgeInventoryForDate` avaient déjà disparu.
