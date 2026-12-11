@@ -110,9 +110,6 @@ import { getHotelRecommendations, getRecommendationsV2Status, generatePricingRec
 import { LighthouseCompetitiveIntelligenceView } from './LighthouseCompetitiveIntelligenceView';
 import { HistoricalDataImportView } from './HistoricalDataImportView';
 import { BacktestingValidationDashboard } from './BacktestingValidationDashboard';
-import { PredictiveRecommendationDetailDrawer } from './PredictiveRecommendationDetailDrawer';
-import { computeFullPredictivePricingRecommendation } from '../../services/predictiveRevenueEngine';
-import { FullPredictivePricingRecommendation } from '../../types/historicalData';
 
 type PersistedRMRecommendation = {
   id: string;
@@ -455,7 +452,6 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
   const [activeSubTab, setActiveSubTab] = useState<'grid' | 'lighthouse' | 'historical' | 'backtest' | 'learning'>(initialTab);
 
   // Fiche détaillée d'une date (Section 12)
-  const [selectedPredictiveRec, setSelectedPredictiveRec] = useState<FullPredictivePricingRecommendation | null>(null);
 
   // Base des enregistrements chargés pour cet établissement (Grand Hôtel Folkestone Opéra par défaut)
   const [records, setRecords] = useState<DailyRateIntelligence[]>(() =>
@@ -1922,35 +1918,6 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                                     </div>
                                     <div className="text-[10px] text-slate-400 font-mono">{r.dateStr}</div>
                                   </div>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      const pred = computeFullPredictivePricingRecommendation({
-                                        dateStr: r.dateStr,
-                                        hotelId: hotel.id,
-                                        currentBarEur: r.currentBarEur,
-                                        roomsSoldOtb: r.dedgeReservations.bookedRoomsNights || 36,
-                                        totalRooms: hotel.roomCount || HOTEL_TOTAL_ROOMS,
-                                        pickup1d: r.dedgePickup?.pickup1d || 0,
-                                        pickup7d: r.dedgePickup?.pickup7d || 6,
-                                        leadTimeDays: r.dedgeReservations?.leadTimeDaysAvg || 21,
-                                        compsetMedianEur: r.compsetMedianEur,
-                                        compsetMinEur: r.compsetMinEur,
-                                        compsetMaxEur: r.compsetMaxEur,
-                                        soldOutCompetitorsCount: r.lighthouse.soldOutCount || 0,
-                                        hasEvent: !!r.eventTitle,
-                                        eventTitle: r.eventTitle,
-                                        eventExpectedAttendance: (r.rmScore || 50) * 1000,
-                                        eventDistanceKm: 3.5,
-                                      });
-                                      setSelectedPredictiveRec(pred);
-                                    }}
-                                    className="p-1 rounded-lg text-slate-400 hover:text-violet-700 dark:hover:text-violet-300 hover:bg-violet-50 dark:hover:bg-violet-950/50 transition-colors"
-                                    title="Ouvrir le panneau d'analyse prédictive multi-années et scénarios"
-                                  >
-                                    <Sparkles className="w-3.5 h-3.5 text-violet-500" />
-                                  </button>
                                 </div>
                               </td>
                             )}
@@ -3221,29 +3188,6 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
         </div>
       )}
 
-      {/* Modal / Drawer Analyse Prédictive Multi-Années & Scénarios (Section 12) */}
-      {selectedPredictiveRec && (
-        <PredictiveRecommendationDetailDrawer
-          recommendation={selectedPredictiveRec}
-          hotelName={hotel.name}
-          onClose={() => setSelectedPredictiveRec(null)}
-          onApplyScenario={(scenarioName, rate, explanation) => {
-            const matched = records.find((r) => r.dateStr === selectedPredictiveRec.dateStr);
-            const targetRecId = matched ? matched.id : `rec-${selectedPredictiveRec.dateStr}`;
-            modifyRateSuggestion(
-              hotel.id,
-              targetRecId,
-              rate,
-              selectedPredictiveRec.recommendedAction.minStaySuggested || 1,
-              'custom',
-              explanation,
-              'Wali Larabi'
-            );
-            setRecords(getRateIntelligenceRecords(hotel.id));
-            onShowToast(`✓ Tarif scénario ${scenarioName.toUpperCase()} (${rate}€) validé pour le ${selectedPredictiveRec.dateStr}`);
-          }}
-        />
-      )}
     </div>
   );
 };

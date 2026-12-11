@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { LighthouseRateConfig, LighthouseRateItem, CompetitorHotel } from '../types';
-import { FOLKESTONE_COMPSET_BASE } from './compsetBenchmarkService';
+import { LighthouseRateConfig } from '../types';
 
 const STORAGE_KEY_PREFIX = 'flowtym_lighthouse_config_';
 
@@ -104,64 +103,3 @@ export async function testLighthouseConnection(
   };
 }
 
-/**
- * Récupère les tarifs Lighthouse du compset pour une date donnée
- */
-export function getLighthouseRatesForDate(
-  hotelId: string,
-  dateStr: string,
-  baselinePrice: number = 240
-): {
-  rates: LighthouseRateItem[];
-  compsetAverage: number;
-  highestRate: number;
-  lowestRate: number;
-  soldOutRatio: number;
-  marketTensionAlert: boolean;
-} {
-  // Graine déterministe basée sur la date
-  let hash = 0;
-  for (let i = 0; i < dateStr.length; i++) {
-    hash = (hash << 5) - hash + dateStr.charCodeAt(i);
-    hash |= 0;
-  }
-  const factor = (Math.abs(hash) % 50) / 100; // 0.00 à 0.49
-
-  const rates: LighthouseRateItem[] = FOLKESTONE_COMPSET_BASE.map((comp, idx) => {
-    const isSoldOut = idx === 0 ? factor > 0.35 : idx === 2 ? factor > 0.42 : false;
-    const rateDelta = Math.round((factor - 0.2) * 60 + (idx * 8));
-    const rateEur = isSoldOut ? comp.baselineRate + 90 : Math.max(160, comp.baselineRate + rateDelta);
-
-    return {
-      hotelId: comp.id,
-      hotelName: comp.name,
-      dateStr,
-      roomType: comp.roomType,
-      ratePlan: idx % 2 === 0 ? 'Meilleur Tarif Disponible (BAR)' : 'Offre Non Annulable (RO)',
-      rateEur,
-      currency: 'EUR',
-      isSoldOut,
-      pos: idx === 1 ? 'Booking.com' : idx === 3 ? 'Expedia Group' : 'Site Officiel Direct',
-      observedAt: 'SIMULATION locale — aucune collecte Lighthouse',
-      deltaPercentVsPriorScrape: rateDelta > 15 ? 8.5 : rateDelta < -10 ? -4.2 : 0,
-      sourceStatus: 'simulation',
-    };
-  });
-
-  const availableRates = rates.filter((r) => !r.isSoldOut).map((r) => r.rateEur);
-  const compsetAverage =
-    availableRates.length > 0
-      ? Math.round(availableRates.reduce((a, b) => a + b, 0) / availableRates.length)
-      : baselinePrice;
-
-  const soldOutCount = rates.filter((r) => r.isSoldOut).length;
-
-  return {
-    rates,
-    compsetAverage,
-    highestRate: availableRates.length > 0 ? Math.max(...availableRates) : baselinePrice,
-    lowestRate: availableRates.length > 0 ? Math.min(...availableRates) : baselinePrice,
-    soldOutRatio: Math.round((soldOutCount / rates.length) * 100),
-    marketTensionAlert: soldOutCount >= 2 || compsetAverage >= baselinePrice * 1.25,
-  };
-}

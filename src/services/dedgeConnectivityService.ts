@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { DEdgeConfig, DEdgeInventoryDay } from '../types';
+import { DEdgeConfig } from '../types';
 
 const DEDGE_STORAGE_KEY_PREFIX = 'flowtym_dedge_config_';
 
@@ -105,76 +105,3 @@ export async function testDEdgeConnection(
   };
 }
 
-/**
- * Calcule les données internes de stock, OTB et pickup pour une date donnée
- * Adapté à l'hôtel sélectionné (ex. Grand Hôtel Folkestone Opéra : 45 chambres)
- */
-export function getDEdgeInventoryForDate(
-  hotelId: string,
-  dateStr: string,
-  totalRooms: number = 45,
-  baseADR: number = 240
-): DEdgeInventoryDay {
-  // Graine déterministe basée sur la date
-  let hash = 0;
-  for (let i = 0; i < dateStr.length; i++) {
-    hash = (hash << 5) - hash + dateStr.charCodeAt(i);
-    hash |= 0;
-  }
-  const factor = (Math.abs(hash) % 100) / 100; // 0.00 à 0.99
-
-  // Calcul du taux d'occupation OTB (ex: entre 55% et 95%)
-  const occupancyPercent = Math.min(98, Math.max(48, Math.round(55 + factor * 40)));
-  const roomsSold = Math.round((totalRooms * occupancyPercent) / 100);
-  const roomsAvailable = Math.max(1, totalRooms - roomsSold);
-
-  // Pickup sur 24h, 72h et 7 jours
-  let pickup24h = 0;
-  let bookingVelocity: DEdgeInventoryDay['bookingVelocity'] = 'normale';
-
-  if (occupancyPercent >= 85) {
-    pickup24h = Math.round(2 + factor * 5); // +2 à +7 chambres en 24h
-    bookingVelocity = 'tres_rapide';
-  } else if (occupancyPercent >= 70) {
-    pickup24h = Math.round(1 + factor * 3);
-    bookingVelocity = 'rapide';
-  } else if (occupancyPercent <= 52) {
-    pickup24h = Math.round(factor * 1);
-    bookingVelocity = 'faible';
-  } else {
-    pickup24h = Math.round(1 + factor * 2);
-    bookingVelocity = 'normale';
-  }
-
-  const pickup72h = pickup24h + Math.round(factor * 6);
-  const pickup7d = pickup72h + Math.round(factor * 10);
-  const cancellations24h = factor > 0.7 ? 1 : 0;
-
-  // Calcul du tarif BAR actuel dans le CRS
-  const currentBAR =
-    occupancyPercent >= 90
-      ? Math.round(baseADR * 1.35)
-      : occupancyPercent >= 80
-      ? Math.round(baseADR * 1.2)
-      : baseADR;
-
-  return {
-    dateStr,
-    hotelId,
-    totalRooms,
-    roomsSold,
-    roomsAvailable,
-    occupancyPercent,
-    currentBAR,
-    pickup24h,
-    pickup72h,
-    pickup7d,
-    cancellations24h,
-    bookingVelocity,
-    minStayRestriction: occupancyPercent >= 88 ? 2 : 1,
-    stopSellActive: roomsAvailable <= 2,
-    averageLeadTimeDays: Math.round(18 + factor * 45),
-    lastUpdated: 'SIMULATION locale — aucune donnée D-EDGE live',
-    sourceStatus: 'simulation',
-  };
-}
