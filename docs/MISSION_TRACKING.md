@@ -66,7 +66,9 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Nouvelle route `GET performance-summary` : indicateurs de réservation et écart au budget via le référentiel KPI ; rien de global sans source complète. Aucun écran ne la consomme encore.
 - Supprimés : second moteur `predictiveRevenueEngine.ts` (et son bouton), troisième générateur de prix dans l'import Lighthouse (`generateLighthouseAIAlerts`, BAR + 25 € codé en dur), générateurs D-EDGE/Lighthouse fictifs, deux graphiques non montés à données inventées.
 - Corrigés (signalés par le fil d'audit produit) : 3 routes GET toujours en 404, génération en échec sur jointure ambiguë, compteur `generated` faux.
-- Aucune migration. Détail : `docs/IMPORTED_DATA_IN_ENGINE.md`, tests `docs/TEST_REPORT.md` §6.
+- Migration additive `20261211190000_expire_superseded_pending_recommendations.sql` (doublons de propositions après changement de version) : **écrite et testée en local, non appliquée** ; à appliquer avant de déployer l'Edge Function.
+- Ouvert : la prévision baseline ignore le carnet (elle a prévu 61 % sur des dates déjà à 82 % d'OTB dans le harnais du fil d'audit) ; un plancher au carnet ou un modèle pickup additif est nécessaire.
+- Détail : `docs/IMPORTED_DATA_IN_ENGINE.md`, tests `docs/TEST_REPORT.md` §6.
 
 ## Prochains chantiers recommandés (par priorité)
 
@@ -84,6 +86,7 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 
 - Connectivité (détail dans `docs/PMS_INTEGRATION_MATRIX.md` §5) : savoir si le Topsys du pilote est la version « My apaleo » ; demander l'accord écrit d'affichage et le prix de l'add-on API à Lighthouse ; ouvrir une demande de partenariat RMS D-EDGE ; contacter Medialog, THAÏS et Septeo.
 
+- Appliquer `20261211190000_expire_superseded_pending_recommendations.sql` (après `20261211150000`) avant de déployer l'Edge Function `revenue-api` de ce lot ; sinon les propositions `pricing_v3_room_type` en attente restent à côté des nouvelles.
 - Appliquer `20261211150000_recommendation_reproposal_after_decision.sql` sur la même branche Supabase/preprod, puis renseigner dans `pricing_v1` une courbe `occupancy_pace_curve` et `pickup_scale_pct_of_capacity` (voir `docs/RECOMMENDATION_ENGINE.md` §8).
 - Restreindre ou régénérer la clé Google Maps exposée dans l'historique public, puis la fournir via `VITE_GOOGLE_MAPS_API_KEY` dans Vercel.
 - Vérifier dans Vercel quelle branche est configurée comme production pour `mon-flowtym-rms`.

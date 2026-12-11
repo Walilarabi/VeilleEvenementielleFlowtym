@@ -126,6 +126,10 @@ alter table public.daily_rate_intelligence
 
 L'Edge Function fonctionne avec ou sans cette migration (avant : cellules signalées `already_decided_for_engine_version`).
 
+## 9 bis. Migration `20261211190000_expire_superseded_pending_recommendations.sql`
+
+À l'enregistrement d'une proposition, celle encore en attente d'une **autre version** du moteur pour la même cellule passe à `expired` (historique conservé, décisions passées intactes). Sans elle, chaque changement de version double les propositions en attente. Testée sur PostgreSQL 16 local (`supabase/tests/recommendation_superseded_versions.sql`, contre-test : échoue sans la migration). **Non appliquée** ; à appliquer avant le déploiement de `pricing_v3_1_room_type`. Retour arrière : rejouer la définition de la fonction de `20261211150000`.
+
 ## 10. Corrections apportées par rapport à `pricing_v2_room_type`
 
 | Défaut | Effet métier | Correction |

@@ -21,3 +21,6 @@ echo "$out" | grep -q "RECOMMENDATION_REPROPOSAL_OK"
 out=$(psql -v ON_ERROR_STOP=1 -q -At -d "${DB}" -f supabase/tests/manual_data_ingestion_rls.sql)
 echo "$out"
 echo "$out" | grep -q "MANUAL_INGESTION_RLS_OK"
+out=$(psql -v ON_ERROR_STOP=1 -q -At -d "${DB}" -f supabase/tests/recommendation_superseded_versions.sql)
+echo "$out"
+echo "$out" | grep -q "SUPERSEDED_VERSIONS_OK"

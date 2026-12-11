@@ -48,6 +48,8 @@ C'est une approximation assumée : une suite et une chambre standard reçoivent 
 
 Version du moteur : `pricing_v3_1_room_type` (le repli change des résultats).
 
+**Ordre de déploiement.** Changer de version laissait les propositions en attente de l'ancienne version à côté des nouvelles (doublons contradictoires dans le RM Decision Center, constaté en local par le fil d'audit : 180 propositions en attente pour 90 cellules). La migration `20261211190000_expire_superseded_pending_recommendations.sql` expire, à l'enregistrement, la proposition en attente d'une autre version pour la même cellule. **Elle doit être appliquée avant de déployer cette Edge Function**, après `20261211150000`.
+
 ## 4. Tarifs concurrents et demande marché
 
 **Concurrents.** Une ligne saisie ou importée est retenue si : disponible avec un prix, concurrent déclaré dans le compset (`competitor_hotels`), même devise, et chaque dimension renseignée (durée, occupants, typologie, plan, canal) égale à la configuration `compset_*`. Une dimension vide est acceptée (relevé manuel que l'hôtelier déclare comparable) et comptée (`unspecifiedDimensions`). Pour chaque concurrent, le moteur garde le **dernier relevé frais toutes sources confondues** (Lighthouse ou saisie) : un concurrent n'est jamais compté deux fois. La preuve donne la répartition par source (`ratesBySource`).
@@ -56,9 +58,15 @@ Version du moteur : `pricing_v3_1_room_type` (le repli change des résultats).
 
 ## 5. Indicateurs et budget : `GET /hotels/{id}/performance-summary?from=&to=`
 
-Calculés avec le référentiel KPI unique, sur la source de référence, à l'état connu au moment de l'appel : par nuitée, chambres OTB, CA net, ADR, TO, annulées, options ; sur la période, ADR, TO, durée moyenne de séjour, taux d'annulation (nuitées annulées / nuitées réservées brutes), délai moyen pondéré (inconnu si une réservation n'a pas de date de réservation).
+Trois blocs, chacun avec sa source :
 
-Budget : dernière version de chaque objectif. Objectif journalier comparé au jour ; objectif mensuel comparé **seulement si le mois entier est dans la période demandée**. Un budget mensuel n'est jamais réparti par jour (ce serait inventer une saisonnalité). Sans source complète, aucune comparaison.
+- `performance` : indicateurs tirés des réservations détaillées (carnet à l'instant de l'appel) ;
+- `realised` : réalisé des nuitées **passées**, lu dans l'historique journalier importé (`hotel_historical_daily`, import historique) ; chambres disponibles = disponibles déclarées, sinon parc − hors service ; agrégat par sommes puis ratios ; dates passées sans réalisé listées (`missingDates`) ;
+- `budget` : écart à l'objectif, sur le réalisé pour une nuitée passée, sinon sur le carnet de la source de référence (`basis` : `realised`, `on_the_books` ou `mixed`).
+
+Indicateurs de `performance`, calculés avec le référentiel KPI unique, sur la source de référence, à l'état connu au moment de l'appel : par nuitée, chambres OTB, CA net, ADR, TO, annulées, options ; sur la période, ADR, TO, durée moyenne de séjour, taux d'annulation (nuitées annulées / nuitées réservées brutes), délai moyen pondéré (inconnu si une réservation n'a pas de date de réservation).
+
+Budget : dernière version de chaque objectif. Objectif journalier comparé au jour ; objectif mensuel comparé **seulement si chaque jour du mois a une valeur** (réalisé ou carnet de référence). Un budget mensuel n'est jamais réparti par jour (ce serait inventer une saisonnalité). Un carnet D-EDGE seul n'est jamais comparé au budget.
 
 Paramètre facultatif `referenceSource` pour forcer la source. Aucun écran ne consomme encore cette route.
 
@@ -68,7 +76,7 @@ Chaque génération renvoie `dataProvenance`, recopié dans la preuve de chaque 
 
 ## 7. Validé, et non validé
 
-Validé sur jeux **synthétiques** étiquetés (`importedData.test.ts`, 18 tests), dont une propriété : sur 60 séjours pseudo-aléatoires (graine 42, 4 exports, annulations), les décisions du moteur sont **identiques** que le carnet soit reconstitué des réservations ou compté directement, et restent identiques quand la moitié des séjours est dupliquée côté D-EDGE. Le backtest synthétique existant donne exactement les mêmes chiffres qu'avant (73 hausses, 45 baisses, 134 maintiens).
+Validé sur jeux **synthétiques** étiquetés (`importedData.test.ts`, 19 tests), dont une propriété : sur 60 séjours pseudo-aléatoires (graine 42, 4 exports, annulations), les décisions du moteur sont **identiques** que le carnet soit reconstitué des réservations ou compté directement, et restent identiques quand la moitié des séjours est dupliquée côté D-EDGE. Le backtest synthétique existant donne exactement les mêmes chiffres qu'avant (73 hausses, 45 baisses, 134 maintiens).
 
 Non validé :
 

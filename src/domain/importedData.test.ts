@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import {
   COMPLETE_RESERVATION_SOURCES, buildReservationSourceReport, chooseReferenceSource, compareWithBudget,
   currentBudgetTargets, deriveReservationSnapshots, selectComparableCompetitorRates, selectMarketDemandObservations,
-  selectReservationSnapshotOrigin, summarizeReservationPerformance,
+  selectReservationSnapshotOrigin, summarizeReservationPerformance, summarizeRealisedHistory, buildDailyActuals,
   type BudgetTargetRow, type CompetitorObservationRow, type ReservationEventRow,
 } from "../../supabase/functions/revenue-api/_shared/importedData";
 import {
@@ -121,7 +121,8 @@ test("a partial source alone yields no performance and no budget comparison", ()
   assert.equal(perf.partial, true);
   assert.equal(perf.period, null);
   assert.equal(perf.referenceStatus, "partial_sources_only");
-  assert.deepEqual(compareWithBudget(perf, [budget("day", "2026-03-12", { rooms_sold_target: 10 })], 25), []);
+  const noRealised = summarizeRealisedHistory([], { asOf: ASOF, startDate: "2026-03-12", endDate: "2026-03-12" });
+  assert.deepEqual(compareWithBudget(buildDailyActuals(noRealised, perf, 25), [budget("day", "2026-03-12", { rooms_sold_target: 10 })], ASOF), []);
 });
 
 test("booking KPIs come from the KPI referential: cancellation rate, ALOS, weighted lead time", () => {
@@ -154,15 +155,47 @@ function budget(granularity: "day" | "month", period: string, values: Partial<Bu
 test("budget: latest version wins, day targets compare per day, month targets only on a full month and are never split", () => {
   assert.equal(currentBudgetTargets([budget("day", "2026-03-12", { rooms_sold_target: 5 }), budget("day", "2026-03-12", { rooms_sold_target: 8 }, "2026-02-01T00:00:00Z")], ASOF)[0].rooms_sold_target, 8);
   const perf = summarizeReservationPerformance([res({ rooms_count: 3, room_revenue: 330 })], { asOf: ASOF, startDate: "2026-03-12", endDate: "2026-03-12", configuredReference: null, hotelRoomCount: 25, hotelCurrency: "EUR" });
-  const cmp = compareWithBudget(perf, [
+  const cmp = compareWithBudget(buildDailyActuals(summarizeRealisedHistory([], { asOf: ASOF, startDate: "2026-03-12", endDate: "2026-03-12" }), perf, 25), [
     budget("day", "2026-03-12", { rooms_sold_target: 4, room_revenue_target: 400, occupancy_target_pct: 20, adr_target: 100 }),
     budget("month", "2026-03-01", { rooms_sold_target: 400 }),
-  ], 25);
+  ], ASOF);
   assert.equal(cmp.length, 1, "le mois n'est pas entièrement dans la période : pas de comparaison mensuelle");
   assert.equal(cmp[0].variance.roomNights, -1);
   assert.equal(cmp[0].variance.roomRevenuePct, -17.5);
   assert.equal(cmp[0].variance.occupancyPoints, -8);
   assert.equal(cmp[0].variance.adrPct, 10);
+  assert.equal(cmp[0].basis, "on_the_books");
+});
+
+test("imported daily history is the realised figure for past nights, aggregated by sums, and feeds the budget", () => {
+  const hist = (d: string, sold: number, rev: number | null, extra: Record<string, unknown> = {}) =>
+    ({ stay_date: d, total_marketable_rooms: 25, out_of_order_rooms: 0, rooms_sold: sold, accommodation_revenue: rev, source_status: "imported", updated_at: "2026-03-01T00:00:00Z", ...extra });
+  const rows = [
+    hist("2026-02-01", 20, 2000),
+    hist("2026-02-02", 5, 400, { out_of_order_rooms: 5 }),
+    hist("2026-02-03", 10, 900, { source_status: "simulation" }),   // exclu
+    hist("2026-03-10", 25, 2500),                                    // nuitée du jour : pas encore réalisée
+  ];
+  const r = summarizeRealisedHistory(rows, { asOf: ASOF, startDate: "2026-02-01", endDate: "2026-03-10" });
+  assert.deepEqual(r.daily.map((d) => d.stayDate), ["2026-02-01", "2026-02-02"]);
+  assert.equal(r.daily[1].availableRoomNights, 20);
+  assert.equal(r.period!.adr, 2400 / 25);                  // somme puis ratio, pas moyenne d'ADR
+  assert.equal(r.period!.occupancyPct, 25 / 45 * 100);
+  assert.ok(r.missingDates.includes("2026-02-03"));
+  assert.ok(!r.missingDates.includes("2026-03-10"));
+  const unknownRevenue = summarizeRealisedHistory([hist("2026-02-01", 20, null)], { asOf: ASOF, startDate: "2026-02-01", endDate: "2026-02-01" });
+  assert.equal(unknownRevenue.period!.adr, null);
+  assert.equal(unknownRevenue.period!.roomRevenueNet, null);
+  // Budget de février : sans réservations détaillées, le réalisé importé suffit, mais il faut le mois entier.
+  const feb = Array.from({ length: 28 }, (_, i) => hist(`2026-02-${String(i + 1).padStart(2, "0")}`, 10, 1000));
+  const realised = summarizeRealisedHistory(feb, { asOf: ASOF, startDate: "2026-02-01", endDate: "2026-02-28" });
+  const partialBookings = summarizeReservationPerformance([], { asOf: ASOF, startDate: "2026-02-01", endDate: "2026-02-28", configuredReference: null, hotelRoomCount: 25, hotelCurrency: "EUR" });
+  const cmp = compareWithBudget(buildDailyActuals(realised, partialBookings, 25), [budget("month", "2026-02-01", { rooms_sold_target: 300, adr_target: 90 })], ASOF);
+  assert.equal(cmp.length, 1);
+  assert.equal(cmp[0].basis, "realised");
+  assert.equal(cmp[0].variance.roomNights, -20);
+  assert.equal(cmp[0].actual.occupancyPct, 40);
+  assert.equal(Math.round(cmp[0].variance.adrPct! * 100) / 100, 11.11);
 });
 
 const DIMS = { los: 1, pos: 2, roomType: "standard", ratePlan: "bar", channel: "brand" };

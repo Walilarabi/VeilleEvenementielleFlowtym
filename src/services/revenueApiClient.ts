@@ -105,6 +105,7 @@ export type PerformanceSummaryResponse = {
   importedTables: "available" | "table_absent_migration_not_applied";
   sources: import("../../supabase/functions/revenue-api/_shared/importedData").ReservationSourceReport;
   performance: import("../../supabase/functions/revenue-api/_shared/importedData").ReservationPerformance;
+  realised: import("../../supabase/functions/revenue-api/_shared/importedData").RealisedPerformance;
   budget: import("../../supabase/functions/revenue-api/_shared/importedData").BudgetComparison[];
 };
 

@@ -3,8 +3,8 @@ import { calculateForecastMetrics, calculateHaversineKm, selectForecastTrainingR
 import { estimatePairedPriceElasticity } from "./_shared/priceElasticity.ts";
 import { ENGINE_VERSION, generateRoomTypeRecommendations, parsePricingConfig } from "./_shared/pricingEngine.ts";
 import {
-  buildReservationSourceReport, compareWithBudget, deriveReservationSnapshots, selectComparableCompetitorRates,
-  selectMarketDemandObservations, selectReservationSnapshotOrigin, summarizeReservationPerformance,
+  buildDailyActuals, buildReservationSourceReport, compareWithBudget, deriveReservationSnapshots, selectComparableCompetitorRates,
+  selectMarketDemandObservations, selectReservationSnapshotOrigin, summarizeRealisedHistory, summarizeReservationPerformance,
 } from "./_shared/importedData.ts";
 
 const cors = {
@@ -107,10 +107,11 @@ function requireManager(profile: Profile) {
 
 /**
  * GET /hotels/{id}/performance-summary?from=&to=[&referenceSource=]
- * Carnet, CA, ADR, TO, durée de séjour, annulations, délai et écart au budget,
- * calculés par le référentiel KPI sur les réservations importées, à l'état
- * connu maintenant. Lu dans une seule source complète (PMS) ; sans elle, rien
- * n'est présenté comme performance globale.
+ * - performance : carnet, CA, ADR, TO, durée de séjour, annulations, délai, tirés des
+ *   réservations importées, à l'état connu maintenant, dans une seule source complète (PMS) ;
+ *   sans elle, rien n'est présenté comme performance globale ;
+ * - realised : réalisé des nuitées passées, lu dans l'historique journalier importé ;
+ * - budget : écart à l'objectif, sur le réalisé pour les nuitées passées, sinon sur le carnet.
  */
 async function performanceSummary(supabase: any, hotel: Hotel, url: URL): Promise<Response> {
   const range = dateRange(url);
@@ -128,10 +129,17 @@ async function performanceSummary(supabase: any, hotel: Hotel, url: URL): Promis
     .eq("hotel_id", hotel.id).gte("period_start", range.from.slice(0, 8) + "01").lte("period_start", range.to)
     .order("created_at", { ascending: false }).limit(IMPORTED_SOURCE_LIMIT);
   if (budgetResult.error && !isMissingRelation(budgetResult.error)) return fail("Lecture du budget impossible", 400, budgetResult.error.message);
+  // Réalisé des nuitées passées : historique journalier importé (import historique v2).
+  const historyResult = await supabase.from("hotel_historical_daily")
+    .select("stay_date,total_marketable_rooms,available_rooms,out_of_order_rooms,rooms_sold,accommodation_revenue,source_status,updated_at")
+    .eq("hotel_id", hotel.id).in("source_status", ["live", "imported"]).gte("stay_date", range.from).lte("stay_date", range.to)
+    .limit(IMPORTED_SOURCE_LIMIT);
+  if (historyResult.error) return fail("Lecture de l'historique réalisé impossible", 400, historyResult.error.message);
   const roomCount = numberOrNull(hotel.room_count);
   const performance = summarizeReservationPerformance(events.rows, {
     asOf, startDate: range.from, endDate: range.to, configuredReference, hotelRoomCount: roomCount, hotelCurrency: hotel.currency,
   });
+  const realised = summarizeRealisedHistory((historyResult.data ?? []) as any[], { asOf, startDate: range.from, endDate: range.to });
   return json({
     ok: true,
     hotelId: hotel.id,
@@ -140,7 +148,8 @@ async function performanceSummary(supabase: any, hotel: Hotel, url: URL): Promis
     importedTables: events.status === "ok" ? "available" : events.status,
     sources: buildReservationSourceReport(events.rows, asOf, configuredReference),
     performance,
-    budget: compareWithBudget(performance, (budgetResult.data ?? []) as any[], roomCount),
+    realised,
+    budget: compareWithBudget(buildDailyActuals(realised, performance, roomCount), (budgetResult.data ?? []) as any[], asOf),
   });
 }
 

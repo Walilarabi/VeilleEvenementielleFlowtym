@@ -24,6 +24,9 @@
  */
 import {
   calculateAdr,
+  calculateAvailableRoomNights,
+  calculateRevpar,
+  summarizePerformance,
   calculateAlos,
   calculateCancellationRatePct,
   calculateOccupancyPct,
@@ -655,9 +658,20 @@ export interface BudgetComparison {
   periodStart: string;
   budgetSource: string;
   budgetVersionAt: string;
+  /** realised : réalisé importé ; on_the_books : carnet à asOf ; mixed : mois en partie passé. */
+  basis: "realised" | "on_the_books" | "mixed";
   actual: { roomNights: number; roomRevenueNet: number | null; occupancyPct: NullableMetric; adr: NullableMetric };
   target: { roomNights: number | null; roomRevenueNet: number | null; occupancyPct: number | null; adr: number | null };
   variance: { roomNights: NullableMetric; roomRevenuePct: NullableMetric; occupancyPoints: NullableMetric; adrPct: NullableMetric };
+}
+
+/** Valeur journalière comparable au budget : réalisé importé pour une nuitée passée, sinon carnet. */
+export interface DailyActual {
+  stayDate: string;
+  roomNights: number;
+  roomRevenueNet: number | null;
+  availableRoomNights: number | null;
+  basis: "realised" | "on_the_books";
 }
 
 /** Dernière version de chaque objectif (même règle que la vue hotel_budget_targets_current). */
@@ -674,18 +688,17 @@ export function currentBudgetTargets(rows: BudgetTargetRow[], asOf: string): Bud
 }
 
 /**
- * Compare le carnet (ou le réalisé) au budget. Objectif journalier : comparé au
- * jour. Objectif mensuel : comparé seulement si le mois entier est dans la
- * période demandée ; un budget mensuel n'est jamais réparti par jour (ce
- * serait inventer une saisonnalité). Sans source complète, aucune comparaison.
+ * Compare au budget, par nuitée, le réalisé importé (nuitées passées) ou, à
+ * défaut, le carnet de la source de référence. Objectif journalier : comparé
+ * au jour. Objectif mensuel : comparé seulement si chaque jour du mois a une
+ * valeur ; un budget mensuel n'est jamais réparti par jour (ce serait inventer
+ * une saisonnalité).
  */
-export function compareWithBudget(performance: ReservationPerformance, budget: BudgetTargetRow[], hotelRoomCount: number | null): BudgetComparison[] {
-  if (performance.partial) return [];
-  const byDay = new Map(performance.daily.map((d) => [d.stayDate, d]));
-  const capacity = hotelRoomCount !== null && hotelRoomCount > 0 ? hotelRoomCount : null;
+export function compareWithBudget(actuals: DailyActual[], budget: BudgetTargetRow[], asOf: string): BudgetComparison[] {
+  const byDay = new Map(actuals.map((d) => [d.stayDate, d]));
   const out: BudgetComparison[] = [];
-  for (const b of currentBudgetTargets(budget, performance.asOf)) {
-    let days: DailyBookingMetrics[] = [];
+  for (const b of currentBudgetTargets(budget, asOf)) {
+    let days: DailyActual[] = [];
     if (b.granularity === "day") {
       const d = byDay.get(b.period_start);
       if (d) days = [d];
@@ -695,10 +708,12 @@ export function compareWithBudget(performance: ReservationPerformance, budget: B
       if (monthDays.every((d) => byDay.has(d))) days = monthDays.map((d) => byDay.get(d)!);
     }
     if (!days.length) continue;
-    const roomNights = days.reduce((s, d) => s + d.roomNightsOtb, 0);
+    const roomNights = days.reduce((s, d) => s + d.roomNights, 0);
     const revenue = days.every((d) => d.roomRevenueNet !== null) ? days.reduce((s, d) => s + (d.roomRevenueNet as number), 0) : null;
-    const occupancy = capacity === null ? null : calculateOccupancyPct(roomNights, capacity * days.length);
+    const available = days.every((d) => d.availableRoomNights !== null) ? days.reduce((s, d) => s + (d.availableRoomNights as number), 0) : null;
+    const occupancy = available === null ? null : calculateOccupancyPct(roomNights, available);
     const adr = revenue === null ? null : calculateAdr(revenue, roomNights);
+    const bases = new Set(days.map((d) => d.basis));
     const target = {
       roomNights: toNumber(b.rooms_sold_target),
       roomRevenueNet: toNumber(b.room_revenue_target),
@@ -710,6 +725,7 @@ export function compareWithBudget(performance: ReservationPerformance, budget: B
       periodStart: b.period_start,
       budgetSource: b.source_system,
       budgetVersionAt: b.created_at,
+      basis: bases.size > 1 ? "mixed" : [...bases][0],
       actual: { roomNights, roomRevenueNet: revenue === null ? null : Math.round(revenue * 100) / 100, occupancyPct: occupancy, adr },
       target,
       variance: {
@@ -721,4 +737,95 @@ export function compareWithBudget(performance: ReservationPerformance, budget: B
     });
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Réalisé importé (historique journalier, table hotel_historical_daily)
+// ---------------------------------------------------------------------------
+
+export interface HistoricalDailyRow {
+  stay_date: string;
+  total_marketable_rooms: number | string | null;
+  available_rooms?: number | string | null;
+  out_of_order_rooms?: number | string | null;
+  rooms_sold: number | string | null;
+  accommodation_revenue?: number | string | null;
+  source_status: string;
+  updated_at?: string | null;
+}
+
+export interface RealisedPerformance {
+  source: "hotel_historical_daily";
+  daily: Array<{ stayDate: string; roomNightsSold: number; availableRoomNights: number; roomRevenueNet: number | null; occupancyPct: NullableMetric; adr: NullableMetric; revpar: NullableMetric }>;
+  /** Nuitées passées de la période sans réalisé importé. */
+  missingDates: string[];
+  period: { days: number; roomNightsSold: number; availableRoomNights: number; roomRevenueNet: number | null; occupancyPct: NullableMetric; adr: NullableMetric; revpar: NullableMetric } | null;
+}
+
+/**
+ * Réalisé des nuitées passées (avant la date de `asOf`), lu dans l'historique
+ * importé. Chambres disponibles = chambres disponibles déclarées, sinon parc
+ * commercialisable − hors service. Agrégat par sommes puis ratios
+ * (`summarizePerformance`) ; CA inconnu sur un jour = CA, ADR et RevPAR de la
+ * période inconnus. Sources `fixture` et `simulation` exclues.
+ */
+export function summarizeRealisedHistory(rows: HistoricalDailyRow[], options: { asOf: string; startDate: string; endDate: string }): RealisedPerformance {
+  const today = new Date(ms(options.asOf) ?? NaN).toISOString().slice(0, 10);
+  const latest = new Map<string, HistoricalDailyRow>();
+  for (const r of rows) {
+    if (!["live", "imported"].includes(r.source_status)) continue;
+    if (r.stay_date < options.startDate || r.stay_date > options.endDate || r.stay_date >= today) continue;
+    const prev = latest.get(r.stay_date);
+    if (!prev || (ms(r.updated_at) ?? 0) > (ms(prev.updated_at) ?? 0)) latest.set(r.stay_date, r);
+  }
+  const daily: RealisedPerformance["daily"] = [];
+  const missingDates: string[] = [];
+  for (let d = options.startDate; d <= options.endDate && d < today; d = addDays(d, 1)) {
+    const r = latest.get(d);
+    const sold = toNumber(r?.rooms_sold);
+    const declaredAvailable = toNumber(r?.available_rooms);
+    const total = toNumber(r?.total_marketable_rooms);
+    const available = declaredAvailable ?? (total === null ? null : calculateAvailableRoomNights(total, toNumber(r?.out_of_order_rooms) ?? 0));
+    if (!r || sold === null || available === null || sold > available) { missingDates.push(d); continue; }
+    const revenue = toNumber(r.accommodation_revenue);
+    daily.push({
+      stayDate: d, roomNightsSold: sold, availableRoomNights: available, roomRevenueNet: revenue,
+      occupancyPct: calculateOccupancyPct(sold, available),
+      adr: revenue === null ? null : calculateAdr(revenue, sold),
+      revpar: revenue === null ? null : calculateRevpar(revenue, available),
+    });
+  }
+  let period: RealisedPerformance["period"] = null;
+  if (daily.length) {
+    const revenueKnown = daily.every((d) => d.roomRevenueNet !== null);
+    const summary = summarizePerformance(daily.map((d) => ({ stayDate: d.stayDate, roomNightsSold: d.roomNightsSold, availableRoomNights: d.availableRoomNights, roomRevenueNet: d.roomRevenueNet ?? 0 })));
+    if (summary) {
+      period = {
+        days: summary.days, roomNightsSold: summary.roomNightsSold, availableRoomNights: summary.availableRoomNights,
+        roomRevenueNet: revenueKnown ? summary.roomRevenueNet : null, occupancyPct: summary.occupancyPct,
+        adr: revenueKnown ? summary.adr : null, revpar: revenueKnown ? summary.revpar : null,
+      };
+    }
+  }
+  return { source: "hotel_historical_daily", daily, missingDates, period };
+}
+
+/**
+ * Valeurs journalières à comparer au budget : réalisé importé pour une nuitée
+ * passée, sinon carnet de la source de référence (jamais une source partielle).
+ */
+export function buildDailyActuals(realised: RealisedPerformance, bookings: ReservationPerformance, hotelRoomCount: number | null): DailyActual[] {
+  const out = new Map<string, DailyActual>();
+  if (!bookings.partial) {
+    for (const d of bookings.daily) {
+      out.set(d.stayDate, {
+        stayDate: d.stayDate, roomNights: d.roomNightsOtb, roomRevenueNet: d.roomRevenueNet,
+        availableRoomNights: hotelRoomCount !== null && hotelRoomCount > 0 ? hotelRoomCount : null, basis: "on_the_books",
+      });
+    }
+  }
+  for (const d of realised.daily) {
+    out.set(d.stayDate, { stayDate: d.stayDate, roomNights: d.roomNightsSold, roomRevenueNet: d.roomRevenueNet, availableRoomNights: d.availableRoomNights, basis: "realised" });
+  }
+  return [...out.values()].sort((a, b) => a.stayDate.localeCompare(b.stayDate));
 }

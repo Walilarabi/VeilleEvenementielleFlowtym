@@ -132,13 +132,15 @@ Exécuté localement le 11/12/2026, données **synthétiques** uniquement (tests
 
 | Contrôle | Résultat |
 |---|---|
-| `npm test` | **110/110** réussis (92 avant + 18 nouveaux) |
+| `npm test` | **111/111** réussis (92 avant + 19 nouveaux) |
+| Base vierge PostgreSQL 16, toutes migrations, tests SQL | `RATE_PLANNING_RLS_OK`, `RECOMMENDATION_REPROPOSAL_OK`, `MANUAL_INGESTION_RLS_OK`, `SUPERSEDED_VERSIONS_OK` ; contre-test : sans la migration `20261211190000`, le test échoue (« ancienne proposition non expirée ») |
+| Harnais du fil d'audit (PostgREST 12.2.12 + Deno, toutes migrations, auth émulée) sur `a93ed1a` | OK : 3 routes GET, GET events, génération (`generated` 90 = `cells` 90, `dataProvenance` présent), `performance-summary` en RM et en lecteur. A révélé les doublons de version (corrigés par la migration `20261211190000`) et l'absence du réalisé importé dans `performance-summary` (ajouté, bloc `realised`) |
 | `tsc --noEmit`, `npm run build` | OK |
 | `deno check supabase/functions/revenue-api/index.ts` (Deno 2.9.9) | OK |
 | Backtest synthétique (`npx tsx scripts/backtest.ts --synthetic`) | Identique à avant le lot : 252 cellules, 73 hausses (16 justes), 45 baisses (40 justes), 2 nuitées pleines sans hausse, 0 changement de sens |
 | Propriété d'équivalence (60 séjours, graine 42, 4 exports, ~20 % d'annulations) | Décisions du moteur identiques entre carnet reconstitué des réservations et carnet compté directement ; inchangées après duplication de la moitié des séjours côté D-EDGE (rapprochés, aucun non retrouvé) |
 
-Ce que couvrent les 18 tests : choix de la source de référence (PMS, D-EDGE seul, deux PMS, source configurée, source future invisible) ; carnet par export, zéro seulement dans la couverture, export postérieur ignoré ; annulation tardive ; typologie non reconnue ; CA réparti par nuit, inconnu si TTC ou autre devise ; dédoublonnage PMS/D-EDGE par référence canal, jamais par numéro interne ; source partielle seule = aucun indicateur ni budget ; taux d'annulation, durée de séjour, délai pondéré, délai inconnu si date de réservation absente ; budget (dernière version, jour, mois complet seulement) ; tarifs concurrents saisis (dimensions vides comptées, écarts et hors compset exclus) ; demande qualitative non convertie ; une origine de carnet par cellule ; moteur nourri par les réservations avec source dans la preuve ; repli hôtel entier et sa désactivation ; nuitée hors export inconnue et non 0 % ; fusion Lighthouse + saisie par concurrent.
+Ce que couvrent les 19 tests : choix de la source de référence (PMS, D-EDGE seul, deux PMS, source configurée, source future invisible) ; carnet par export, zéro seulement dans la couverture, export postérieur ignoré ; annulation tardive ; typologie non reconnue ; CA réparti par nuit, inconnu si TTC ou autre devise ; dédoublonnage PMS/D-EDGE par référence canal, jamais par numéro interne ; source partielle seule = aucun indicateur ni budget ; taux d'annulation, durée de séjour, délai pondéré, délai inconnu si date de réservation absente ; budget (dernière version, jour, mois complet seulement) ; réalisé importé (nuitées passées seulement, sommes puis ratios, simulation exclue, CA inconnu propagé, budget mensuel sur réalisé) ; tarifs concurrents saisis (dimensions vides comptées, écarts et hors compset exclus) ; demande qualitative non convertie ; une origine de carnet par cellule ; moteur nourri par les réservations avec source dans la preuve ; repli hôtel entier et sa désactivation ; nuitée hors export inconnue et non 0 % ; fusion Lighthouse + saisie par concurrent.
 
 ### Défauts corrigés dans ce lot
 
@@ -147,5 +149,7 @@ Ce que couvrent les 18 tests : choix de la source de référence (PMS, D-EDGE se
 3. **Génération en échec sur PostgREST** : jointure `event_occurrences` ambiguë (deux clés étrangères depuis la migration `20261113000400`). Signalé par le fil d'audit ; corrigé en nommant la relation. Le filtre de dates excluait aussi les événements chevauchant le début ou la fin de la période : corrigé.
 4. **`generated` comptait les cellules ignorées** (90 « générées » pour 0 enregistrée) : `generated` = enregistrées, `cells` = total.
 5. **ADR = 0 sans chambre vendue** dans l'import historique : désormais inconnu.
+6. **Doublons de propositions après changement de version du moteur** : migration `20261211190000`.
+7. **`performance-summary` ignorait l'historique réalisé importé** (« aucune source » malgré 365 jours importés) : bloc `realised`.
 
-Non vérifié ici : exécution des nouvelles lectures et de `performance-summary` contre PostgREST (pas de PostgREST dans cette session ; demandé au fil d'audit qui dispose d'un harnais), formats réels Topsys et D-EDGE, projet Supabase réel. Aucun test supprimé ni désactivé.
+Non vérifié : formats réels Topsys et D-EDGE, projet Supabase réel, et le bloc `realised` contre PostgREST (ajouté après le passage du harnais). Aucun test supprimé ni désactivé.
