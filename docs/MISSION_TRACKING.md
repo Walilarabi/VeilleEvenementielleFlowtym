@@ -29,6 +29,7 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Socle retenu : lignée sécurisée `a849c3c` (Edge Function JWT + RLS testée), pas `main`.
 - Corrigé : clé Google Maps codée en dur retirée du code ; notification d'opportunités fictives démontée ; toast « tarif appliqué » mensonger retiré ; CI étendue à la branche ; e-mails personnels retirés de la doc.
 - Référence de tests : socle 30/30, tsc et build OK ; `main` recette tarifaire 13/20.
+- CI GitHub verte sur la branche (run 48840965540, commit `1792127`), y compris `deno check` et `npm audit`.
 
 ## Prochains chantiers recommandés (par priorité)
 

@@ -36,6 +36,6 @@ Environnement : conteneur Linux, Node 22.23.5, npm 10.9.9, Bun 1.4.4. Deno indis
 | `npm test` | 30/30 réussis |
 | `npm run lint` | 0 erreur |
 | `npm run build` | OK |
-| CI GitHub | Voir `MISSION_TRACKING.md` (résultat du run sur le commit poussé) |
+| CI GitHub, run 48840965540 sur `1792127` | **Succès** : npm install (SheetJS 0.20.3 vérifié), `npm audit --audit-level=high`, 30 tests métier, `tsc`, `deno check` de l'Edge Function `revenue-api`, build Vite |
 
 Aucun test n'a été supprimé ni désactivé.
