@@ -395,3 +395,13 @@ Environnement : conteneur Linux, Node 22.23.5, SheetJS 0.18.5 en local (0.20.3 e
 Nouveaux tests (fixtures synthétiques, structure exacte des fichiers réels, fuseau forcé à Paris avant le chargement de SheetJS) : `src/domain/realExportFormats.test.ts` (5), `mandatoryScenarios.test.ts` S20-bis, `importedData.test.ts` (nuits au-delà de la capacité). Chaque nouveau test a été vérifié en échec sur le code antérieur. Suite complète : **225/225** (UTC et Europe/Paris), `tsc --noEmit` sans erreur ; CI verte sur `3475683` avec SheetJS 0.20.3 (un premier passage rouge sur `3c6d161` : la 0.20 réinterprète les objets Date, d’où des dates stockées en chaînes ISO).
 
 Non fait : backtest (aucune nuit passée dans l'export, aucun réalisé) ; import réel dans une base (migrations non appliquées) ; vérification avec SheetJS 0.20.3 en local (CI uniquement).
+
+## 15. Carnet attendu (11/12/2026)
+
+Environnement : identique au §14. Fichier réel lu en local uniquement ; rien n'a été écrit sur le Supabase réel.
+
+- `src/domain/expectedOnTheBooks.test.ts` : 8 tests sur jeu fictif (survie par tranche, censure, repli tous canaux, prorata, tranche non estimée, brut/attendu par nuit, avertissements, annulation sans date, périmètre). Tous passent.
+- Suite complète : **233/233**, `tsc --noEmit` sans erreur. `deno check` de la route : en CI seulement (Deno absent du conteneur).
+- Rendu du panneau (React, rendu serveur local sur l'export réel) : s'affiche sans erreur ; aucun test navigateur.
+- Passage sur l'export réel : chiffres agrégés dans `docs/EXPECTED_ON_THE_BOOKS.md` §3. Aucune validation : pas de nuit passée, donc pas de backtest. La prévision des nuits du 15 au 24/12 y est consignée pour un contrôle hors échantillon.
+

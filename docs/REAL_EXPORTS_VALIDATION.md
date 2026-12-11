@@ -47,6 +47,12 @@ l'hôtel, aucune n'est établie : réservations spéculatives de grossistes jama
 D-EDGE non mis à jour après annulation dans le PMS, surréservation contractuelle, capacité
 déclarée erronée, ou réservations d'un autre établissement sous le même identifiant D-EDGE.
 
+**Explication de l'exploitant (11/12/2026)** : réservations faites pour des demandes de visa,
+annulées vers J-3. Les données la confirment en partie (annulations tardives concentrées sur
+Agoda). Réponse produit : carnet attendu affiché à côté du brut, `docs/EXPECTED_ON_THE_BOOKS.md`.
+Le modèle intégré prend désormais le canal dans « Partenaire de distribution » (et non plus
+« Origine », qui ne distingue que Channel Manager / Booking Engine / GDS).
+
 ### Couverture : D-EDGE n'est pas tout l'hôtel
 
 Le site web ne représente que 43 réservations (2,7 %) et il n'y a aucune réservation directe

@@ -64,17 +64,18 @@ Version du moteur : `pricing_v3_1_room_type` (le repli change des résultats).
 
 ## 5. Indicateurs et budget : `GET /hotels/{id}/performance-summary?from=&to=`
 
-Trois blocs, chacun avec sa source :
+Quatre blocs, chacun avec sa source :
 
 - `performance` : indicateurs tirés des réservations détaillées (carnet à l'instant de l'appel) ;
 - `realised` : réalisé des nuitées **passées**, lu dans l'historique journalier importé (`hotel_historical_daily`, import historique) ; chambres disponibles = disponibles déclarées, sinon parc − hors service ; agrégat par sommes puis ratios ; dates passées sans réalisé listées (`missingDates`) ;
 - `budget` : écart à l'objectif, sur le réalisé pour une nuitée passée, sinon sur le carnet de la source de référence (`basis` : `realised`, `on_the_books` ou `mixed`).
+- `expectedOnTheBooks` (11/12/2026) : carnet brut et carnet attendu par nuit future et par canal, sur la source de référence, sinon sur la source la plus fournie avec `perimeter: "partial_source"` ; taux estimés sur les réservations de l'année écoulée (deuxième lecture de fenêtre ; en échec, `status: "unavailable"` sans faire échouer la route). Méthode et limites : `docs/EXPECTED_ON_THE_BOOKS.md`.
 
 Indicateurs de `performance`, calculés avec le référentiel KPI unique, sur la source de référence, à l'état connu au moment de l'appel : par nuitée, chambres OTB, CA net, ADR, TO, annulées, options ; sur la période, ADR, TO, durée moyenne de séjour, taux d'annulation (nuitées annulées / nuitées réservées brutes), délai moyen pondéré (inconnu si une réservation n'a pas de date de réservation).
 
 Budget : dernière version de chaque objectif. Objectif journalier comparé au jour ; objectif mensuel comparé **seulement si chaque jour du mois a une valeur** (réalisé ou carnet de référence). Un budget mensuel n'est jamais réparti par jour (ce serait inventer une saisonnalité). Un carnet D-EDGE seul n'est jamais comparé au budget.
 
-Paramètre facultatif `referenceSource` pour forcer la source. Aucun écran ne consomme encore cette route.
+Paramètre facultatif `referenceSource` pour forcer la source. Consommée par la page Rapports.
 
 ## 6. Traçabilité
 

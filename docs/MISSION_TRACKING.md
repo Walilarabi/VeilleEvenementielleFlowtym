@@ -125,6 +125,11 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Anomalie de données, non résolue : D-EDGE porte jusqu'à 207 chambres actives par nuit pour 45 chambres, alors que l'hôtel est encore en vente ce jour-là. Question posée à Wali.
 - Backtest : impossible (aucune nuit passée, aucun réalisé). Preuves : 225/225 ; tests de format sur fixtures synthétiques reproduisant la structure exacte, en heure de Paris.
 
+### 11/12/2026 (nuit) — Carnet attendu (réservations « visa » annulées à J-3)
+- Wali confirme l'anomalie : réservations pour visas, annulées vers J-3. Ajout d'un carnet attendu déterministe (survie par canal et par délai avant l'arrivée, estimée sur les annulations observées), affiché à côté du carnet brut dans Rapports, avec méthode et limites : `docs/EXPECTED_ON_THE_BOOKS.md`.
+- Sur l'export réel : nuit du 21/12, 207 chambres brutes → 33,8 attendues (en plafond) ; Agoda porte 119 des 207 et 45 des 67 annulations à 1-4 jours de l'arrivée. Biais majeur déclaré : taux des tranches courtes mesurés sur 4 jours d'arrivées en pleine vague, probablement trop pessimistes pour janvier-mars.
+- Correctif : canal du modèle D-EDGE = « Partenaire de distribution ». Le moteur lit toujours le carnet brut (branchement seulement après backtest). Leviers par canal listés comme hypothèses.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
@@ -137,6 +142,8 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 
 Liste consolidée et ordonnée : `docs/FINAL_REPORT.md` §27 (vos actions) et §26 (partenaires). Le détail historique ci-dessous reste valable.
 
+
+- **Carnet attendu** : envoyer un export D-EDGE sans filtre d'arrivée (12 mois de séjours passés) et un nouvel export vers le 23/12 pour confronter la prévision consignée dans `docs/EXPECTED_ON_THE_BOOKS.md` §3 aux arrivées réelles ; vérifier la politique d'annulation des tarifs Agoda.
 
 - **Phase 10** : fournir un export réel anonymisé (sans noms clients) de la liste des réservations Topsys et de D-EDGE, et le fichier de budget de l'hôtel, pour valider les formats. Ne pas les déposer dans le dépôt GitHub (public). Appliquer `20261211170000_manual_data_ingestion.sql` sur la même branche Supabase/preprod que les autres migrations, après avoir vérifié l'absence de doublons dans les snapshots (`docs/MANUAL_DATA_INGESTION.md` §9, point 5).
 
