@@ -1,0 +1,47 @@
+# FLOWTYM RMS — Suivi de mission
+
+Fichier de reprise : toute session qui reprend la mission lit ce fichier en premier.
+
+## Cadre
+
+- Branche de travail : `feat/flowtym-rms-next-generation` (créée le 11/12/2026 depuis `a849c3c`).
+- Interdits : fusion dans `main`, déploiement production, migration destructive ou migration sur la base live, achat, envoi de tarifs réels vers PMS/Channel Manager, suppression de branche, force push, secret dans GitHub, bouton factice, donnée fictive présentée comme réelle, intégration déclarée opérationnelle sans preuve, résultat de test inventé.
+- Déploiement : le projet Vercel `mon-flowtym-rms` crée une preview protégée par SSO à chaque push de branche. La CI `revenue-backend-ci.yml` ne déploie rien.
+- Le dépôt est **public** : aucune donnée hôtelière réelle, aucun export client, aucun e-mail personnel ne doit y être commité.
+
+## Avancement par phase
+
+| Phase | État | Référence |
+|---|---|---|
+| 1. Récupération Google AI Studio et consolidation | **Socle établi, récupération partielle** | `docs/GOOGLE_AI_STUDIO_RECOVERY.md` |
+| 2. Audit produit exhaustif | Non commencé | |
+| 3. Design premium | Non commencé | |
+| 4. Moteur de recommandation | Analysé partiellement (audit du 15/11) | `docs/RMS_INTEGRAL_CTO_AUDIT.md` §6 |
+| 5–9. Connectivité Lighthouse, D-EDGE, PMS, Hub, UI | Non commencé (catalogues archivés) | `docs/archive/` |
+| 10–12. Mode manuel, n8n, réconciliation | Imports Lighthouse et planning PMS existants dans le socle | |
+| 13. Référentiel KPI | `src/domain/revenueMetrics.ts` testé, à étendre | |
+| 14–19 | Non commencé | |
+
+## Journal
+
+### 11/12/2026 — Phase 1
+- 11 branches et 8 PR ouvertes cartographiées : trois lignées divergentes (voir le document de récupération).
+- Socle retenu : lignée sécurisée `a849c3c` (Edge Function JWT + RLS testée), pas `main`.
+- Corrigé : clé Google Maps codée en dur retirée du code ; notification d'opportunités fictives démontée ; toast « tarif appliqué » mensonger retiré ; CI étendue à la branche ; e-mails personnels retirés de la doc.
+- Référence de tests : socle 30/30, tsc et build OK ; `main` recette tarifaire 13/20.
+
+## Prochains chantiers recommandés (par priorité)
+
+1. **Planning tarifaire et configuration tarifaire** (reprendre l'UI AI Studio de `main`, la persistance passe par une migration RLS et `revenue-api` ; corriger les 7 tests en échec de la recette avant reprise).
+2. **Ingestion des données réelles** de Folkestone Opéra (planning Topsys, Lighthouse, puis D-EDGE réservations) dans un environnement Supabase isolé (branche ou preprod), pour disposer enfin de données exploitables.
+3. **Moteur de recommandation** : corriger la granularité date × typologie × plan identifiée le 15/11, séparer score de couverture et confiance.
+4. **Audit produit page par page** (phase 2) avec captures, en partant de ce socle.
+5. **Connectivity Hub** et page connectivité : reprendre l'UI des connecteurs de `main` sans leurs états simulés.
+
+## Actions humaines en attente
+
+- Restreindre ou régénérer la clé Google Maps exposée dans l'historique public, puis la fournir via `VITE_GOOGLE_MAPS_API_KEY` dans Vercel.
+- Vérifier dans Vercel quelle branche est configurée comme production pour `mon-flowtym-rms`.
+- Activer la protection contre les mots de passe compromis dans Supabase Auth.
+- Fournir l'export D-EDGE réservations (ou un historique PMS) pour permettre pickup, prévisions et backtests.
+- Donner accès au projet Supabase `aliploqizujgovnlgjvg` au connecteur, ou créer une branche/preprod, pour vérifier l'état live et tester les migrations hors production.

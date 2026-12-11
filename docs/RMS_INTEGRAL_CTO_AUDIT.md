@@ -183,7 +183,7 @@ Projet RMS vérifié : `aliploqizujgovnlgjvg`.
 
 - 1 organisation, 1 hôtel : Folkestone Opéra, Paris, France, 45 chambres, EUR, Europe/Paris.
 - Latitude et longitude de l'hôtel : NULL.
-- 2 comptes : `walilarabi@gmail.com` (super_admin) et `direction.commerciale.bh@gmail.com` (revenue_manager).
+- 2 comptes : un super_admin (propriétaire) et un revenue_manager (direction commerciale). Adresses e-mail retirées du dépôt public (minimisation RGPD).
 - 1 membership explicite pour le compte revenue_manager sur Folkestone Opéra.
 - 10 concurrents actifs déjà enregistrés.
 - 24 migrations appliquées.
