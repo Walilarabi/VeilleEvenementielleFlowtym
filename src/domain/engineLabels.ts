@@ -18,6 +18,7 @@ const STRATEGY_LABELS: Record<string, string> = {
   PRICING_V2_EXCEPTIONAL: "Demande exceptionnelle",
   HOLD_INSUFFICIENT_DATA: "Maintien : données insuffisantes",
   HOLD_DATA_CONFLICT: "Maintien : données contradictoires",
+  HOLD_ROOM_TYPE_ORDER: "Maintien : hiérarchie entre typologies à arbitrer",
 };
 
 export const DEMAND_LEVEL_LABELS: Record<DemandLevel, string> = {

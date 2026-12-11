@@ -1,5 +1,5 @@
 /**
- * FLOWTYM RMS — moteur de recommandation tarifaire (pricing_v3_2_room_type).
+ * FLOWTYM RMS — moteur de recommandation tarifaire (pricing_v3_3_room_type).
  *
  * Fonction pure : elle ne lit ni la base ni l'horloge. L'Edge Function charge
  * les données, appelle `generateRoomTypeRecommendations` avec un instant
@@ -28,7 +28,7 @@ import { buildEventSignals, parseEventSignalConfig, type EventImpactInput, type 
 import { calendarContextFor, type SchoolZone } from "./frenchCalendar.ts";
 
 /** v3.2 : signal événementiel recalé (jamais baissier), fenêtre d'impact, exclusions datées, contexte calendaire. */
-export const ENGINE_VERSION = "pricing_v3_2_room_type";
+export const ENGINE_VERSION = "pricing_v3_3_room_type";
 export const SIGNAL_KEYS: RoomTypeSignalKey[] = ["occupancy", "pickup", "event", "compset", "market_demand"];
 export type PickupWindowKey = "24h" | "3d" | "7d";
 const PICKUP_WINDOWS: PickupWindowKey[] = ["24h", "3d", "7d"];
@@ -886,6 +886,65 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         explanation,
         evidence,
       });
+    }
+  }
+  return enforceRoomTypeOrder(results, input.currency);
+}
+
+/**
+ * Garde-fou de hiérarchie entre typologies (v3.3).
+ *
+ * Pour une même nuit, l'ordre des tarifs actuels entre typologies (Standard < Supérieure
+ * < Suite…) est la hiérarchie commerciale observée. Chaque typologie étant recommandée
+ * avec ses propres signaux (occupation, pickup), deux propositions indépendantes pouvaient
+ * inverser cet ordre (Standard relevée au-dessus d'une Supérieure baissée). Règle : une
+ * proposition qui rendrait une typologie au moins aussi chère qu'une typologie
+ * aujourd'hui plus chère (ou moins chère qu'une typologie aujourd'hui moins chère) est
+ * retenue au tarif actuel, ainsi que la proposition en conflit, jusqu'à ce que plus aucune
+ * inversion ne subsiste. Les tarifs actuels étant ordonnés, la boucle se termine toujours.
+ * Les typologies à tarif actuel égal ne sont pas ordonnées entre elles. Aucun tarif n'est
+ * recalculé : le moteur ne fabrique pas un compromis, il signale le conflit au revenue manager.
+ */
+function enforceRoomTypeOrder(results: CellResult[], currency: string): CellResult[] {
+  const byDate = new Map<string, CellRecommendation[]>();
+  for (const cell of results) {
+    if (cell.status !== "recommendation") continue;
+    const list = byDate.get(cell.stayDate);
+    if (list) list.push(cell); else byDate.set(cell.stayDate, [cell]);
+  }
+  for (const cells of byDate.values()) {
+    if (cells.length < 2) continue;
+    for (let guard = 0; guard <= cells.length; guard++) {
+      let changed = false;
+      for (const a of cells) {
+        for (const b of cells) {
+          if (a.currentBar >= b.currentBar) continue; // a est aujourd'hui strictement moins chère que b
+          if (a.decision.suggestedBar < b.decision.suggestedBar) continue;
+          for (const [held, other] of [[a, b], [b, a]] as const) {
+            if (held.decision.deltaAmount === 0) continue;
+            const proposed = held.decision.suggestedBar;
+            held.decision = {
+              ...held.decision,
+              sufficient: false,
+              requestedPct: 0,
+              suggestedBar: held.currentBar,
+              deltaAmount: 0,
+              deltaPct: 0,
+              strategyCode: "HOLD_ROOM_TYPE_ORDER",
+            };
+            held.explanation = `MAINTENIR : la proposition ${held.roomType.name} de ${held.currentBar} à ${proposed} ${currency}` +
+              ` inverserait la hiérarchie avec ${other.roomType.name} (actuel ${other.currentBar} ${currency},` +
+              ` proposé ${other.decision.suggestedBar} ${currency}). Tarif maintenu, arbitrage du revenue manager requis.`;
+            held.reasons = [...held.reasons, `Hiérarchie des typologies : conflit avec ${other.roomType.code}`];
+            held.evidence = {
+              ...held.evidence,
+              roomTypeOrder: { heldBecauseOf: other.roomType.code, proposedBeforeGuard: proposed, rule: "current_rate_order_preserved" },
+            };
+            changed = true;
+          }
+        }
+      }
+      if (!changed) break;
     }
   }
   return results;

@@ -359,7 +359,17 @@ export function deriveReservationSnapshots(events: ReservationEventRow[], option
     const ofThisExport = ref.filter((e) => ms(e.observed_at) === exportMs);
     const coverageStart = ofThisExport.reduce((m, e) => (e.arrival_date < m ? e.arrival_date : m), "9999-12-31");
     const coverageEnd = ofThisExport.reduce((m, e) => (e.departure_date > m ? e.departure_date : m), "0000-01-01");
-    const covered = options.dates.filter((d) => d >= coverageStart && d < coverageEnd);
+    // Une réservation modifiée ou déplacée dans cet export renseigne aussi sur ses anciennes
+    // nuitées : elle n'y est plus. Sans cela, une nuitée vidée par une modification restait
+    // hors couverture et le moteur relisait l'export précédent (réservation fantôme).
+    const previous = currentStates(ref, exportMs - 1);
+    const vacated = new Set<string>();
+    for (const e of ofThisExport) {
+      const before = previous.get(`${e.source_system}|${e.reservation_key}`);
+      if (before) for (const d of nightsOf(before.arrival_date, before.departure_date)) vacated.add(d);
+    }
+    const inCoverage = (d: string) => (d >= coverageStart && d < coverageEnd) || vacated.has(d);
+    const covered = options.dates.filter(inCoverage);
     if (!covered.length) continue;
 
     const rooms = new Map<string, number>();            // `${roomTypeId|hotel}|${date}`
@@ -378,7 +388,7 @@ export function deriveReservationSnapshots(events: ReservationEventRow[], option
       const perNight = revenueUsable ? (stayRevenue as number) / nights.length : null;
       const knownRoomType = state.room_type_id && options.roomTypeIds.includes(state.room_type_id) ? state.room_type_id : null;
       for (const d of nights) {
-        if (!wanted.has(d) || d < coverageStart || d >= coverageEnd) continue;
+        if (!wanted.has(d) || !inCoverage(d)) continue;
         const targets = knownRoomType ? ["hotel", knownRoomType] : ["hotel"];
         if (!knownRoomType) unmapped.add(d);
         for (const t of targets) {
