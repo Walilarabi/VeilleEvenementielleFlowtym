@@ -1,0 +1,8 @@
+N° résa;Réf. canal;Statut;Date de création;Date d'annulation;Arrivée;Départ;Nuits;Chambres;Pax;Type de chambre;Plan tarifaire;Canal;Montant hébergement;Devise;Nom client
+SYN-1001;BKG-55501;Confirmée;02/11/2026 09:14;;20/12/2026;22/12/2026;2;1;2;Double Classique;BAR;Booking.com;318,00;EUR;Client Fictif A
+SYN-1002;EXP-77702;Annulée;03/11/2026 18:40;05/11/2026 08:02;21/12/2026;24/12/2026;3;1;1;Twin Classique;NRF;Expedia;402,30;EUR;Client Fictif B
+SYN-1003;;Confirmée;05/11/2026 11:00;;27/12/2026;28/12/2026;1;2;4;Double Classique;BAR;Direct;380,00;EUR;Client Fictif C
+SYN-1004;BKG-55504;No show;06/11/2026 07:30;;01/12/2026;02/12/2026;1;1;2;Double Supérieure;BAR;Booking.com;169,00;EUR;Client Fictif D
+SYN-1005;;Option;07/11/2026 15:20;;10/01/2027;12/01/2027;2;1;2;Twin Classique;BAR;Téléphone;290,00;EUR;Client Fictif E
+SYN-1001;BKG-55501;Confirmée;02/11/2026 09:14;;20/12/2026;22/12/2026;2;1;2;Double Classique;BAR;Booking.com;318,00;EUR;Client Fictif A
+SYN-1006;;Confirmée;08/11/2026 10:00;;15/01/2027;14/01/2027;;1;2;Double Classique;BAR;Direct;150,00;EUR;Client Fictif F
