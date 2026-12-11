@@ -9,3 +9,4 @@ coverage/
 
 # Exports hôteliers réels pour backtest : ne jamais commiter (dépôt public)
 backtest-data/
+scripts/perf/.bench-dist/

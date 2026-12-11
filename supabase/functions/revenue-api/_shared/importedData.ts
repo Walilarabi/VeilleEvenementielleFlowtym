@@ -354,20 +354,47 @@ export function deriveReservationSnapshots(events: ReservationEventRow[], option
   const unmappedDates = new Set<string>();
   const unknownRevenueDates = new Set<string>();
 
+  // États tenus à jour en un seul passage chronologique (au lieu de tout rescanner à chaque
+  // export : 2,5 s pour 8 000 réservations × 30 exports, voir scripts/perf/computeBench.ts).
+  const chronological = ref.map((e) => ({ e, t: ms(e.observed_at) as number })).sort((a, b) => a.t - b.t);
+  const states = new Map<string, ReservationEventRow>();
+  let cursor = 0;
+  const nightsCache = new Map<string, string[]>();
+  const nightsOfCached = (arrival: string, departure: string) => {
+    const k = `${arrival}|${departure}`;
+    let n = nightsCache.get(k);
+    if (!n) { n = nightsOf(arrival, departure); nightsCache.set(k, n); }
+    return n;
+  };
+  const applyUntil = (limitMs: number, inclusive: boolean, collect?: ReservationEventRow[]) => {
+    while (cursor < chronological.length && (inclusive ? chronological[cursor].t <= limitMs : chronological[cursor].t < limitMs)) {
+      const { e } = chronological[cursor++];
+      collect?.push(e);
+      const key = `${e.source_system}|${e.reservation_key}`;
+      const prev = states.get(key);
+      if (!prev || isNewerObservation(e, prev)) states.set(key, e);
+    }
+  };
+
   for (const exportAt of exportTimes) {
     const exportMs = ms(exportAt) as number;
-    const ofThisExport = ref.filter((e) => ms(e.observed_at) === exportMs);
+    applyUntil(exportMs, false);
+    const ofThisExport: ReservationEventRow[] = [];
+    // État juste avant cet export, pour les réservations que l'export modifie.
+    const before = new Map<string, ReservationEventRow>();
+    for (let i = cursor; i < chronological.length && chronological[i].t === exportMs; i++) {
+      const key = `${chronological[i].e.source_system}|${chronological[i].e.reservation_key}`;
+      const prev = states.get(key);
+      if (prev && !before.has(key)) before.set(key, prev);
+    }
+    applyUntil(exportMs, true, ofThisExport);
     const coverageStart = ofThisExport.reduce((m, e) => (e.arrival_date < m ? e.arrival_date : m), "9999-12-31");
     const coverageEnd = ofThisExport.reduce((m, e) => (e.departure_date > m ? e.departure_date : m), "0000-01-01");
     // Une réservation modifiée ou déplacée dans cet export renseigne aussi sur ses anciennes
     // nuitées : elle n'y est plus. Sans cela, une nuitée vidée par une modification restait
     // hors couverture et le moteur relisait l'export précédent (réservation fantôme).
-    const previous = currentStates(ref, exportMs - 1);
     const vacated = new Set<string>();
-    for (const e of ofThisExport) {
-      const before = previous.get(`${e.source_system}|${e.reservation_key}`);
-      if (before) for (const d of nightsOf(before.arrival_date, before.departure_date)) vacated.add(d);
-    }
+    for (const prev of before.values()) for (const d of nightsOfCached(prev.arrival_date, prev.departure_date)) vacated.add(d);
     const inCoverage = (d: string) => (d >= coverageStart && d < coverageEnd) || vacated.has(d);
     const covered = options.dates.filter(inCoverage);
     if (!covered.length) continue;
@@ -378,10 +405,10 @@ export function deriveReservationSnapshots(events: ReservationEventRow[], option
     for (const roomTypeId of [...options.roomTypeIds, "hotel"]) {
       for (const d of covered) { rooms.set(`${roomTypeId}|${d}`, 0); revenue.set(`${roomTypeId}|${d}`, 0); }
     }
-    for (const state of currentStates(ref, exportMs).values()) {
+    for (const state of states.values()) {
       if (!ON_THE_BOOKS_STATUSES.has(state.status)) continue;
       const roomCount = toNumber(state.rooms_count) ?? 1;
-      const nights = nightsOf(state.arrival_date, state.departure_date);
+      const nights = nightsOfCached(state.arrival_date, state.departure_date);
       const stayRevenue = toNumber(state.room_revenue);
       const revenueUsable = state.revenue_basis === "net_of_tax" && stayRevenue !== null &&
         norm(state.currency || options.hotelCurrency) === norm(options.hotelCurrency) && nights.length > 0;
