@@ -6,11 +6,16 @@ on:
       - feat/hoptym-revenue-backend
       - feat/google-ai-studio-recovery
       - feat/rms-integral-cto-rebuild
+      - feat/flowtym-rms-next-generation
   pull_request:
     branches:
       - main
       - feat/supabase-auth-protected-app
       - feat/revenue-ui-api-integration
+      - feat/flowtym-rms-next-generation
+
+permissions:
+  contents: read
 
 jobs:
   validate:
