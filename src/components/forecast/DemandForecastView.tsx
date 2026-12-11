@@ -5,6 +5,7 @@ import { Hotel, EventItem } from '../../types';
 import { useAuth } from '../../auth/AuthProvider';
 import { generateBaselineForecast, getHotelForecasts } from '../../services/revenueApiClient';
 import { calculateOccupancyPct } from '../../domain/revenueMetrics';
+import { readAllPages, truncatedReadMessage } from '../../../supabase/functions/revenue-api/_shared/pagedRead.ts';
 
 interface DemandForecastViewProps {
   hotel?: Hotel;
@@ -75,15 +76,17 @@ export const DemandForecastView: React.FC<DemandForecastViewProps> = ({ hotel, o
     try {
       const [forecastResult, otbResult] = await Promise.all([
         getHotelForecasts(supabase, hotel.id, range.from, range.to),
-        supabase.from('hotel_reservation_snapshots')
-          .select('stay_date,snapshot_at,rooms_otb,room_type_id')
+        // Lecture paginée : un .limit(5000) était coupé à 1 000 lignes par Supabase, sans erreur.
+        readAllPages<any>(() => supabase.from('hotel_reservation_snapshots')
+          .select('id,stay_date,snapshot_at,rooms_otb,room_type_id')
           .eq('hotel_id', hotel.id).is('room_type_id', null)
           .in('source_status', ['live', 'imported', 'real'])
           .gte('stay_date', range.from).lte('stay_date', range.to)
-          .order('snapshot_at', { ascending: false }).limit(5000),
+          .order('snapshot_at', { ascending: false }).order('id'), { maxRows: 100_000 }),
       ]);
+      if (otbResult.status === 'truncated') throw new Error(truncatedReadMessage('Carnet (OTB)', otbResult.maxRows));
       setRows((forecastResult.data ?? []) as ForecastRow[]);
-      setOtb(otbResult.error ? [] : ((otbResult.data ?? []) as OtbRow[]));
+      setOtb(otbResult.error ? [] : (otbResult.rows as OtbRow[]));
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Lecture des prévisions impossible.');
     } finally {

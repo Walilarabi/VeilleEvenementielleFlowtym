@@ -7,6 +7,7 @@
  * Schéma requis : supabase/migrations/20261211170000_manual_data_ingestion.sql.
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { readAllPages, truncatedReadMessage } from "../../supabase/functions/revenue-api/_shared/pagedRead.ts";
 import type { DatasetId } from "../domain/ingestion/datasets";
 import type { ImportTemplate } from "../domain/ingestion/columnMapping";
 import { canonicalImportContent, type NormalizedRecord, type RowIssue } from "../domain/ingestion/importPreview";
@@ -261,24 +262,31 @@ export async function deleteImportTemplate(supabase: SupabaseClient, templateId:
 
 export interface Provenance { sourceSystem: string; observedAt: string }
 
+/** Plafond explicite des lectures de la grille (au-delà : erreur affichée, jamais une grille partielle). */
+const GRID_MAX_ROWS = 100_000;
+
 export interface DailyPerformanceValue {
   totalRooms: number | null; outOfOrderRooms: number | null; roomsAvailable: number | null; roomsSold: number | null;
   roomRevenue: number | null; currentBar: number | null; provenance: Provenance | null;
 }
 
 export async function loadLatestDailyPerformance(supabase: SupabaseClient, hotelId: string, from: string, to: string): Promise<Map<string, DailyPerformanceValue>> {
+  // Lecture paginée : Supabase coupe chaque réponse à 1 000 lignes sans erreur. Une valeur saisie
+  // une seule fois (ex. parc total) disparaissait de la grille après quelques dizaines d'exports.
   const [inv, res] = await Promise.all([
-    supabase.from("hotel_inventory_snapshots")
-      .select("stay_date,snapshot_at,source_system,total_rooms,out_of_order_rooms,rooms_available,rooms_sold,current_bar")
+    readAllPages<any>(() => supabase.from("hotel_inventory_snapshots")
+      .select("id,stay_date,snapshot_at,source_system,total_rooms,out_of_order_rooms,rooms_available,rooms_sold,current_bar")
       .eq("hotel_id", hotelId).is("room_type_id", null).gte("stay_date", from).lte("stay_date", to)
-      .order("snapshot_at", { ascending: false }).limit(5000),
-    supabase.from("hotel_reservation_snapshots")
-      .select("stay_date,snapshot_at,source_system,rooms_otb,booked_revenue")
+      .order("snapshot_at", { ascending: false }).order("id"), { maxRows: GRID_MAX_ROWS }),
+    readAllPages<any>(() => supabase.from("hotel_reservation_snapshots")
+      .select("id,stay_date,snapshot_at,source_system,rooms_otb,booked_revenue")
       .eq("hotel_id", hotelId).is("room_type_id", null).is("segment", null).is("channel", null)
-      .gte("stay_date", from).lte("stay_date", to).order("snapshot_at", { ascending: false }).limit(5000),
+      .gte("stay_date", from).lte("stay_date", to).order("snapshot_at", { ascending: false }).order("id"), { maxRows: GRID_MAX_ROWS }),
   ]);
   if (inv.error) throw toError("Lecture de l'inventaire impossible", inv.error);
   if (res.error) throw toError("Lecture des réservations agrégées impossible", res.error);
+  if (inv.status === "truncated") throw new Error(truncatedReadMessage("Inventaire", inv.maxRows));
+  if (res.status === "truncated") throw new Error(truncatedReadMessage("Réservations agrégées", res.maxRows));
   // Une saisie manuelle n'enregistre que les cellules modifiées : chaque mesure prend donc sa
   // dernière valeur connue (non nulle), avec la provenance de l'observation la plus récente utilisée.
   const out = new Map<string, DailyPerformanceValue>();
@@ -286,7 +294,7 @@ export async function loadLatestDailyPerformance(supabase: SupabaseClient, hotel
   const touch = (v: DailyPerformanceValue, sourceSystem: string, observedAt: string) => {
     if (!v.provenance || observedAt > v.provenance.observedAt) v.provenance = { sourceSystem, observedAt };
   };
-  for (const row of inv.data ?? []) {
+  for (const row of inv.rows) {
     const v = out.get(row.stay_date) ?? blank();
     const before = JSON.stringify(v);
     if (v.totalRooms === null && row.total_rooms !== null) v.totalRooms = row.total_rooms;
@@ -297,7 +305,7 @@ export async function loadLatestDailyPerformance(supabase: SupabaseClient, hotel
     if (JSON.stringify(v) !== before) touch(v, row.source_system, row.snapshot_at);
     out.set(row.stay_date, v);
   }
-  for (const row of res.data ?? []) {
+  for (const row of res.rows) {
     const v = out.get(row.stay_date) ?? blank();
     let used = false;
     if (v.roomRevenue === null && row.booked_revenue !== null) { v.roomRevenue = Number(row.booked_revenue); used = true; }
@@ -320,11 +328,12 @@ export interface CompetitorRateValue { amount: number | null; status: string; pr
 
 /** Dernière observation par concurrent et par date, toutes sources confondues (saisie, imports). */
 export async function loadLatestCompetitorRates(supabase: SupabaseClient, hotelId: string, from: string, to: string): Promise<Map<string, CompetitorRateValue>> {
-  const { data, error } = await supabase.from("hotel_competitor_rate_observations")
-    .select("competitor_name,stay_date,observed_at,source_system,rate_amount,availability_status,room_type_label,rate_plan_label,los_nights")
+  const { rows: data, error, status, maxRows } = await readAllPages<any>(() => supabase.from("hotel_competitor_rate_observations")
+    .select("id,competitor_name,stay_date,observed_at,source_system,rate_amount,availability_status,room_type_label,rate_plan_label,los_nights")
     .eq("hotel_id", hotelId).gte("stay_date", from).lte("stay_date", to)
-    .order("observed_at", { ascending: false }).limit(10000);
+    .order("observed_at", { ascending: false }).order("id"), { maxRows: GRID_MAX_ROWS });
   if (error) throw toError("Lecture des tarifs concurrents impossible", error);
+  if (status === "truncated") throw new Error(truncatedReadMessage("Tarifs concurrents", maxRows));
   const out = new Map<string, CompetitorRateValue>();
   for (const r of data ?? []) {
     // La grille de saisie affiche le tarif « standard » (sans précision de chambre / plan / durée).
@@ -338,10 +347,11 @@ export async function loadLatestCompetitorRates(supabase: SupabaseClient, hotelI
 export interface DemandValue { demandIndex: number | null; provenance: Provenance }
 
 export async function loadLatestMarketDemand(supabase: SupabaseClient, hotelId: string, from: string, to: string): Promise<Map<string, DemandValue>> {
-  const { data, error } = await supabase.from("hotel_market_demand_observations")
-    .select("stay_date,observed_at,source_system,demand_index")
-    .eq("hotel_id", hotelId).gte("stay_date", from).lte("stay_date", to).order("observed_at", { ascending: false }).limit(5000);
+  const { rows: data, error, status, maxRows } = await readAllPages<any>(() => supabase.from("hotel_market_demand_observations")
+    .select("id,stay_date,observed_at,source_system,demand_index")
+    .eq("hotel_id", hotelId).gte("stay_date", from).lte("stay_date", to).order("observed_at", { ascending: false }).order("id"), { maxRows: GRID_MAX_ROWS });
   if (error) throw toError("Lecture de la demande impossible", error);
+  if (status === "truncated") throw new Error(truncatedReadMessage("Demande marché", maxRows));
   const out = new Map<string, DemandValue>();
   for (const r of data ?? []) if (!out.has(r.stay_date) && r.demand_index !== null) out.set(r.stay_date, { demandIndex: Number(r.demand_index), provenance: { sourceSystem: r.source_system, observedAt: r.observed_at } });
   return out;

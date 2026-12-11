@@ -35,6 +35,7 @@ import {
   OFFICIAL_DAILY_COLUMNS,
 } from '../../services/historicalDataService';
 import { HistoricalDailyRecord, HistoricalDemandSnapshot, HistoricalImportLog } from '../../types/historicalData';
+import { readAllPages, truncatedReadMessage } from '../../../supabase/functions/revenue-api/_shared/pagedRead.ts';
 
 interface HistoricalDataImportViewProps {
   hotel: Hotel;
@@ -96,12 +97,13 @@ export const HistoricalDataImportView: React.FC<HistoricalDataImportViewProps> =
         } catch {
           backendError = "Le backend Revenue v2 n'est pas encore déployé sur Supabase. Le fichier peut être prévisualisé, mais l'import est désactivé pour éviter une écriture partielle.";
         }
-        const { data, error } = await supabase
+        // Lecture paginée : un .limit(5000) était coupé à 1 000 lignes par Supabase, sans erreur.
+        const { rows: data, error, status: readStatus } = await readAllPages<any>(() => supabase
           .from('hotel_historical_daily')
           .select('id,stay_date,raw_record')
           .eq('hotel_id', dbHotel.id)
-          .order('stay_date', { ascending: true })
-          .limit(5000);
+          .order('stay_date', { ascending: true }).order('id'), { maxRows: 50_000 });
+        if (readStatus === 'truncated') throw new Error(truncatedReadMessage("Historique Supabase", 50_000));
         if (error) throw new Error(`Lecture de l'historique Supabase impossible : ${error.message}`);
 
         const restored = (data ?? []).flatMap((row: any) => {
@@ -328,12 +330,13 @@ export const HistoricalDataImportView: React.FC<HistoricalDataImportViewProps> =
         snapshots,
       });
 
-      const { data, error } = await supabase
+      // Lecture paginée : un .limit(5000) était coupé à 1 000 lignes par Supabase, sans erreur.
+      const { rows: data, error, status: readStatus } = await readAllPages<any>(() => supabase
         .from('hotel_historical_daily')
         .select('id,stay_date,raw_record')
         .eq('hotel_id', databaseHotelId)
-        .order('stay_date', { ascending: true })
-        .limit(5000);
+        .order('stay_date', { ascending: true }).order('id'), { maxRows: 50_000 });
+      if (readStatus === 'truncated') throw new Error(truncatedReadMessage("Historique Supabase", 50_000));
       if (error) throw new Error(`Import enregistré, mais rechargement de l'historique impossible : ${error.message}`);
 
       const restored = (data ?? []).flatMap((row: any) => {
