@@ -29,6 +29,7 @@ export function jobDatasetLabel(jobType: string, metadata: Record<string, unknow
 export function jobTransportLabel(jobType: string): string {
   if (jobType.startsWith('manual_entry')) return 'Saisie manuelle';
   if (jobType.startsWith('n8n_import')) return 'n8n';
+  if (jobType.startsWith('api_import')) return 'API';
   if (jobType.startsWith('file_import') || jobType === 'pms_planning_import' || jobType === 'rate_shop_import') return 'Fichier';
   return '—';
 }

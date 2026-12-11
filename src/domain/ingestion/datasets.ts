@@ -149,19 +149,8 @@ export const PERSONAL_DATA_HEADER_PATTERNS = [
   "telephone", "tel", "phone", "mobile", "adresse", "address", "passeport", "passport", "carte", "card", "iban", "naissance", "birth",
 ];
 
-export const SOURCE_SYSTEMS: { id: string; label: string; family: "pms" | "channel_manager" | "rate_shopper" | "other" }[] = [
-  { id: "topsys", label: "Topsys (PMS)", family: "pms" },
-  { id: "mews", label: "Mews (PMS)", family: "pms" },
-  { id: "apaleo", label: "Apaleo (PMS)", family: "pms" },
-  { id: "medialog", label: "Medialog (PMS)", family: "pms" },
-  { id: "other_pms", label: "Autre PMS", family: "pms" },
-  { id: "dedge", label: "D-EDGE (channel manager / CRS)", family: "channel_manager" },
-  { id: "other_channel_manager", label: "Autre channel manager", family: "channel_manager" },
-  { id: "lighthouse", label: "Lighthouse (export)", family: "rate_shopper" },
-  { id: "other_rate_shopper", label: "Autre outil de veille tarifaire", family: "rate_shopper" },
-  { id: "spreadsheet", label: "Tableur interne de l'hôtel", family: "other" },
-  { id: "manual", label: "Saisie manuelle", family: "other" },
-];
+/** Liste unique, partagée avec l'Edge Function (Connectivity Hub). */
+export { SOURCE_SYSTEMS } from "../../../supabase/functions/revenue-api/_shared/connectivity/sourceSystems.ts";
 
 export function getField(dataset: DatasetId, key: string): FieldDefinition {
   const field = DATASETS[dataset].fields.find((f) => f.key === key);

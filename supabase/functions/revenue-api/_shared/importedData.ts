@@ -171,7 +171,7 @@ function isNewerObservation(a: ReservationEventRow, b: ReservationEventRow): boo
 }
 
 /** État courant de chaque réservation (dernière observation au plus tard à `atMs`), par source. */
-function currentStates(events: ReservationEventRow[], atMs: number): Map<string, ReservationEventRow> {
+export function currentStates(events: ReservationEventRow[], atMs: number): Map<string, ReservationEventRow> {
   const states = new Map<string, ReservationEventRow>();
   for (const e of events) {
     const t = ms(e.observed_at);

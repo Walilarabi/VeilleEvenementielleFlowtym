@@ -8,10 +8,12 @@ import {
   buildDailyActuals, buildReservationSourceReport, compareWithBudget, deriveReservationSnapshots, selectComparableCompetitorRates,
   selectMarketDemandObservations, selectReservationSnapshotOrigin, summarizeRealisedHistory, summarizeReservationPerformance,
 } from "./_shared/importedData.ts";
+import { handleIntegrationApi } from "./_shared/connectivity/integrationApi.ts";
+import { supabaseIntegrationStore } from "./_shared/connectivity/supabaseIntegrationStore.ts";
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info",
+  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info, idempotency-key, x-flowtym-client",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Content-Type": "application/json; charset=utf-8",
 };
@@ -226,6 +228,19 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       .order("name");
     if (error) return fail("Impossible de charger les hôtels", 400, error.message);
     return json({ ok: true, data });
+  }
+
+  // API d'intégration versionnée (Connectivity Hub) : docs/API_REFERENCE.md.
+  if (path.startsWith("/v1/")) {
+    const res = await handleIntegrationApi({
+      method: req.method, path, searchParams: url.searchParams, headers: req.headers, readJson: () => req.json(),
+    }, {
+      profile,
+      loadHotel: (id) => getHotel(supabase, id),
+      store: supabaseIntegrationStore(supabase),
+      now: () => new Date(),
+    });
+    return json(res.body, res.status);
   }
 
   const match = path.match(/^\/hotels\/([0-9a-f-]{36})(?:\/(.*))?$/i);
