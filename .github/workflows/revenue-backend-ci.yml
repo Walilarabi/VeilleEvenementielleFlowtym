@@ -45,3 +45,30 @@ jobs:
         run: deno check supabase/functions/revenue-api/index.ts
       - name: Production build
         run: npm run build
+
+  sql-migrations:
+    # Base PostgreSQL jetable du runner : applique toutes les migrations et lance les tests SQL
+    # autonomes (RLS, RPC, audit). Ne touche à aucun projet Supabase.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: localhost
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: postgres
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Apply migrations and run SQL tests
+        run: supabase/tests/local/run_sql_tests.sh
