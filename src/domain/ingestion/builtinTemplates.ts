@@ -47,7 +47,7 @@ export const DEDGE_BOOKING_EXPORT_TEMPLATE: ImportTemplate = {
     guests_count: "Adultes",
     room_type: "Type de chambre",
     rate_plan: "Tarif",
-    channel: "Origine",
+    channel: "Partenaire de distribution",
     room_revenue: "Montant total",
     currency: "Monnaie",
   },
