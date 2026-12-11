@@ -19,7 +19,8 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 | 4. Moteur de recommandation | **Refondu (pricing_v3_room_type, 11/12), validé sur synthétique uniquement** | `docs/RECOMMENDATION_ENGINE.md` |
 | 5–7. Recherche connectivité Lighthouse, D-EDGE, PMS | **Fait (documentaire, 11/12)** | `docs/LIGHTHOUSE_INTEGRATION.md`, `docs/DEDGE_INTEGRATION.md`, `docs/PMS_INTEGRATION_MATRIX.md` |
 | 8–9. Connectivity Hub, UI connectivité | Non commencé ; ordre d'intégration recommandé dans la matrice PMS §4 | |
-| 10–12. Mode manuel, n8n, réconciliation | Imports Lighthouse et planning PMS existants dans le socle | |
+| 10. Import de fichiers et saisie manuelle | **Fait (11/12), testé sur synthétique ; formats réels Topsys réservations et D-EDGE à valider** | `docs/MANUAL_DATA_INGESTION.md` |
+| 11–12. n8n, réconciliation | Non commencé (l'ingestion fichier prépare le transport `n8n_import`) | |
 | 13. Référentiel KPI | **Référentiel unique établi (11/12)** ; calculs hors référentiel inventoriés | `docs/KPI_DICTIONARY.md` |
 | 14–19 | Non commencé | |
 
@@ -51,6 +52,14 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Harnais de backtest en boucle ouverte + jeu synthétique étiqueté ; aucun backtest réel possible (aucune réservation en base).
 - KPI fabriqués retirés ou requalifiés : page Rapports (données figées présentées comme réelles), calendrier marché (ADR et ADR compset inventés, TO heuristique).
 
+### 11/12/2026 — Phase 10 (import de fichiers et saisie manuelle)
+- Assistant d'import générique (Excel, CSV, JSON) : détection et mapping des colonnes, contrôle avant écriture, doublons, incohérences, modèles réutilisables, rapport d'anomalies, historique, annulation auditée d'un import. Imports dédiés Topsys planning et Lighthouse conservés.
+- Saisie manuelle en tableau : performance journalière, tarifs concurrents, demande marché, objectifs budgétaires ; recopie, collage Excel. Pickup non saisissable (calculé).
+- Migration additive `20261211170000_manual_data_ingestion.sql` (renommée : collision de version avec `20261211150000`) : **écrite et testée en local, non appliquée**.
+- Colonnes de données personnelles détectées et jamais stockées.
+- Défaut préexistant corrigé : portefeuille hôtelier non rechargé après connexion.
+- Limite : le moteur et les KPI ne lisent pas encore les réservations détaillées, tarifs concurrents saisis, demande et budget.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
@@ -60,6 +69,8 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 5. **Connectivity Hub** et page connectivité : reprendre l'UI des connecteurs de `main` sans leurs états simulés.
 
 ## Actions humaines en attente
+
+- **Phase 10** : fournir un export réel anonymisé (sans noms clients) de la liste des réservations Topsys et de D-EDGE, et le fichier de budget de l'hôtel, pour valider les formats. Ne pas les déposer dans le dépôt GitHub (public). Appliquer `20261211170000_manual_data_ingestion.sql` sur la même branche Supabase/preprod que les autres migrations, après avoir vérifié l'absence de doublons dans les snapshots (`docs/MANUAL_DATA_INGESTION.md` §9, point 5).
 
 - Appliquer `20261211120000_rate_planning_configuration_inventory.sql` d'abord sur une branche Supabase ou une preprod (jamais directement en production), puis vérifier l'onglet Planning avec le planning Topsys importé.
 
