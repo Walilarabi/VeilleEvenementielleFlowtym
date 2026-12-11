@@ -392,6 +392,6 @@ Environnement : conteneur Linux, Node 22.23.5, SheetJS 0.18.5 en local (0.20.3 e
 | Lighthouse : tarif de l'hôtel les nuits « LOS2 » | 2 € | aucun tarif |
 | Moteur, carnet > capacité (essai à blanc, 30 nuits) | 14 baisses de 5 % sur des nuits « surréservées » | maintien, motif `otb_exceeds_capacity` |
 
-Nouveaux tests (fixtures synthétiques, structure exacte des fichiers réels, fuseau forcé à Paris avant le chargement de SheetJS) : `src/domain/realExportFormats.test.ts` (5), `mandatoryScenarios.test.ts` S20-bis, `importedData.test.ts` (nuits au-delà de la capacité). Chaque nouveau test a été vérifié en échec sur le code antérieur. Suite complète : **225/225** (UTC et Europe/Paris), `tsc --noEmit` sans erreur.
+Nouveaux tests (fixtures synthétiques, structure exacte des fichiers réels, fuseau forcé à Paris avant le chargement de SheetJS) : `src/domain/realExportFormats.test.ts` (5), `mandatoryScenarios.test.ts` S20-bis, `importedData.test.ts` (nuits au-delà de la capacité). Chaque nouveau test a été vérifié en échec sur le code antérieur. Suite complète : **225/225** (UTC et Europe/Paris), `tsc --noEmit` sans erreur ; CI verte sur `3475683` avec SheetJS 0.20.3 (un premier passage rouge sur `3c6d161` : la 0.20 réinterprète les objets Date, d’où des dates stockées en chaînes ISO).
 
 Non fait : backtest (aucune nuit passée dans l'export, aucun réalisé) ; import réel dans une base (migrations non appliquées) ; vérification avec SheetJS 0.20.3 en local (CI uniquement).
