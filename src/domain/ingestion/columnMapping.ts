@@ -138,12 +138,41 @@ export function suggestMapping(
 }
 
 /** Propose le jeu de données le plus probable pour une feuille. */
+/**
+ * Format « large » des relevés concurrents : une colonne Date puis une colonne par concurrent.
+ * Renvoie les colonnes non reconnues dont le contenu est surtout un prix ou un statut
+ * (« Complet », « Fermé »…). Vide si le fichier a une colonne Concurrent (format long).
+ */
+export function detectWideCompetitorColumns(headers: string[], rows: unknown[][], options: ParseOptions = DEFAULT_PARSE_OPTIONS): number[] {
+  const s = suggestMapping(headers, rows, "competitor_rates", options);
+  if (s.mapping.stay_date === null || s.mapping.stay_date === undefined) return [];
+  const priceLike = (c: number): boolean => {
+    const vals = rows.slice(0, 30).map((r) => r[c]).filter((v) => !isBlank(v));
+    if (vals.length === 0) return false;
+    const ok = vals.filter((v) => typeof v === "number" || /^[\d\s.,€]+$|complet|sold|épuisé|epuise|ferm|closed/i.test(String(v))).length;
+    return ok / vals.length >= 0.7;
+  };
+  const nameCol = s.mapping.competitor_name;
+  // Une vraie colonne « Concurrent » contient des noms ; si elle contient des prix, c'est un intitulé
+  // de concurrent (« Hôtel X ») pris à tort pour la colonne des noms.
+  if (nameCol !== null && nameCol !== undefined && !priceLike(nameCol)) return [];
+  const candidates = nameCol !== null && nameCol !== undefined ? [...s.unmappedColumns, nameCol].sort((a, b) => a - b) : s.unmappedColumns;
+  return candidates.filter((c) => {
+    if (c === s.mapping.rate_amount) return false;
+    if (isPersonalDataHeader(headers[c] ?? "")) return false;
+    return priceLike(c);
+  });
+}
+
 export function rankDatasets(headers: string[], rows: unknown[][], options: ParseOptions = DEFAULT_PARSE_OPTIONS): { dataset: DatasetId; score: number }[] {
+  const wide = detectWideCompetitorColumns(headers, rows, options);
   return (Object.keys(DATASETS) as DatasetId[])
     .map((dataset) => {
       const s = suggestMapping(headers, rows, dataset, options);
       const optional = s.suggestions.filter((x) => x.column !== null && !DATASETS[dataset].fields.find((f) => f.key === x.field)?.required).length;
-      return { dataset, score: Number((s.score + Math.min(optional, 6) * 0.03).toFixed(3)) };
+      // Une date + au moins deux colonnes de prix non reconnues : format large concurrents.
+      const wideBonus = dataset === "competitor_rates" && wide.length >= 2 ? 0.5 : 0;
+      return { dataset, score: Number((s.score + Math.min(optional, 6) * 0.03 + wideBonus).toFixed(3)) };
     })
     .sort((a, b) => b.score - a.score);
 }

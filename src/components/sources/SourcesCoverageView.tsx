@@ -18,7 +18,7 @@ import {
   FileSpreadsheet,
 } from 'lucide-react';
 import { EventSource, Venue, EventItem, Hotel } from '../../types';
-import { HotelDataExcelUploadSection } from './HotelDataExcelUploadSection';
+import { DataIngestionWorkspace } from '../ingestion/DataIngestionWorkspace';
 
 interface SourcesCoverageViewProps {
   sources: EventSource[];
@@ -28,6 +28,7 @@ interface SourcesCoverageViewProps {
   onTriggerSync?: () => void;
   onShowToast?: (msg: string) => void;
   onNavigateToPricing?: () => void;
+  onGoToPlanning?: () => void;
 }
 
 export const SourcesCoverageView: React.FC<SourcesCoverageViewProps> = ({
@@ -37,6 +38,7 @@ export const SourcesCoverageView: React.FC<SourcesCoverageViewProps> = ({
   hotel,
   onShowToast,
   onNavigateToPricing,
+  onGoToPlanning,
 }) => {
   // Afficher uniquement les sources réellement enregistrées et validées dans Supabase.
   const allSources = sources;
@@ -133,9 +135,9 @@ export const SourcesCoverageView: React.FC<SourcesCoverageViewProps> = ({
           {[
             {
               id: 'excel_uploads',
-              label: 'Upload Excel : Lighthouse, D-EDGE & PMS',
+              label: 'Import de fichiers et saisie manuelle',
               icon: FileSpreadsheet,
-              badge: 'Mode Alternatif Hors-API',
+              badge: 'Sans API',
             },
             {
               id: 'crawler',
@@ -183,17 +185,13 @@ export const SourcesCoverageView: React.FC<SourcesCoverageViewProps> = ({
         </div>
       </div>
 
-      {/* EXCEL UPLOADS SECTION (LIGHTHOUSE, D-EDGE, PMS) */}
+      {/* ALIMENTATION MANUELLE ET HYBRIDE : fichiers (Excel, CSV, JSON), saisie, historique, imports dédiés */}
       {activeSubTab === 'excel_uploads' && (
-        <HotelDataExcelUploadSection
+        <DataIngestionWorkspace
           hotel={hotel}
           onShowToast={onShowToast}
           onNavigateToPricing={onNavigateToPricing}
-          onDataImported={(sourceType, rowCount) => {
-            if (onShowToast) {
-              onShowToast(`${rowCount} observations réellement enregistrées depuis l'export ${sourceType.toUpperCase()}.`);
-            }
-          }}
+          onGoToPlanning={onGoToPlanning}
         />
       )}
 

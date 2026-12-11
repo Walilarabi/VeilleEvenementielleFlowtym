@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import * as XLSX from "xlsx";
 import { readTabularFile, readCsv, detectDelimiter, parseCsv, detectHeaderRow, detectSpecializedFormat, decodeText } from "./ingestion/tabularReader";
-import { suggestMapping, rankDatasets, templateFromMapping, applyTemplate, findMatchingTemplate, isPersonalDataHeader } from "./ingestion/columnMapping";
+import { suggestMapping, rankDatasets, templateFromMapping, applyTemplate, findMatchingTemplate, isPersonalDataHeader, detectWideCompetitorColumns } from "./ingestion/columnMapping";
 import { buildImportPreview, issuesToCsv, canonicalImportContent } from "./ingestion/importPreview";
 import { parseDateValue, parseNumberValue, parseDateTimeValue, parseMonthValue, DEFAULT_PARSE_OPTIONS } from "./ingestion/valueParsers";
 
@@ -121,7 +121,10 @@ test("tarifs concurrents au format large : « Complet » sans prix, cellule vide
   const sheet = readTabularFile(example("EXEMPLE_SYNTHETIQUE_tarifs_concurrents_large.csv"), "c.csv").sheets[0];
   const s = suggestMapping(sheet.headers, sheet.rows, "competitor_rates");
   assert.equal(sheet.headers[s.mapping.stay_date as number], "Date");
-  const wide = [1, 2, 3, 4];
+  // Détection automatique (régression trouvée en test navigateur : le fichier était proposé comme « performance »).
+  assert.equal(rankDatasets(sheet.headers, sheet.rows)[0].dataset, "competitor_rates");
+  const wide = detectWideCompetitorColumns(sheet.headers, sheet.rows);
+  assert.deepEqual(wide, [1, 2, 3, 4]);
   const p = buildImportPreview(sheet, "competitor_rates", { ...s.mapping, competitor_name: null, rate_amount: null }, opts({ wideCompetitorColumns: wide }));
   assert.deepEqual(p.blockingErrors, []);
   assert.equal(p.summary.emptyCellsIgnored, 1);

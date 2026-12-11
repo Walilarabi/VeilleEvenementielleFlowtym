@@ -150,6 +150,10 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const loadAccessibleHotels = async () => {
+      if (supabase && !user?.id) {
+        // Not signed in yet: the anonymous session cannot read hotels. Wait for login.
+        return;
+      }
       if (!supabase) {
         if (active) {
           setHotelsError('Connexion Supabase indisponible : aucun portefeuille hôtelier réel ne peut être chargé.');
@@ -200,7 +204,7 @@ export default function App() {
     };
     void loadAccessibleHotels();
     return () => { active = false; };
-  }, [supabase]);
+  }, [supabase, user?.id]);
 
   // View switch: 'calendar' vs 'table' (default to 'table' so Table View is immediately active)
   const [viewMode, setViewMode] = useState<'calendar' | 'table'>('table');
@@ -994,6 +998,7 @@ export default function App() {
               events={events}
               hotel={currentHotel}
               onNavigateToPricing={() => setActiveTab('pricing')}
+              onGoToPlanning={() => setActiveTab('planning')}
               onShowToast={showToast}
             />
           )}
