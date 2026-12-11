@@ -14,7 +14,7 @@ Toutes les preuves citées sont dans le dépôt et se rejouent avec les commande
 
 Le travail a produit un socle sérieux : un seul moteur de recommandation, pur, déterministe et rejouable ; un référentiel KPI unique partagé entre serveur et écrans ; l'inconnu n'est jamais remplacé par zéro ; un Connectivity Hub en Ports & Adapters avec API d'intégration v1 documentée en OpenAPI ; import de fichiers et saisie manuelle annulables ; isolation multi-hôtels prouvée par 287 contrôles SQL ; 203 tests métier, 6 suites SQL et les 25 scénarios obligatoires au vert.
 
-Ce que ce socle n'a **jamais** vu : une donnée réelle d'hôtel. L'unique hôtel réel (Folkestone Opéra, 45 chambres) n'a ni réservation ni historique en base. Aucun connecteur ne dépasse « testé avec simulation ». Les poids du moteur sont des hypothèses non calibrées : sur le jeu synthétique, seules 16 hausses sur 73 tombent sur une nuitée qui finit à 85 % ou plus. Et une limite de volume (10 000 lignes de réservations lues par génération) rendrait la génération inutilisable après 2 à 4 semaines d'exports quotidiens.
+Ce que ce socle n'a **jamais** vu : une donnée réelle d'hôtel. L'unique hôtel réel (Folkestone Opéra, 45 chambres) n'a ni réservation ni historique en base. Aucun connecteur ne dépasse « testé avec simulation ». Les poids du moteur sont des hypothèses non calibrées : sur le jeu synthétique, seules 16 hausses sur 73 tombent sur une nuitée qui finit à 85 % ou plus. Et une limite de volume (10 000 lignes de réservations lues par génération) rendrait la génération inutilisable après 2 à 4 semaines d'exports quotidiens. *Mise à jour du 12/12 : ce plafond était en fait de 1 000 lignes, sans erreur ; il est levé en lecture (B1, `TEST_REPORT.md` §13), sur données synthétiques.*
 
 Vendre ce produit aujourd'hui reviendrait à vendre une promesse d'intelligence tarifaire que rien ne démontre. Le chemin vers un GO est court techniquement, mais il passe par vous : données réelles, vérification de la base, accords partenaires (§27).
 
@@ -103,7 +103,7 @@ Classées par gravité ; le détail est dans le document cité.
 | Haute | Hiérarchie des typologies non protégée (Standard au-dessus de la Supérieure) | `TEST_REPORT.md` §12.4 |
 | Haute | Réservation fantôme après modification ou déplacement | idem |
 | Haute | Reconstitution du carnet à 2,55 s pour 8 000 réservations × 30 exports (limite Edge : 2 s CPU) | `TEST_REPORT.md` §12.5 |
-| **Bloquante, ouverte** | Plafond de 10 000 lignes de réservations par génération (B1) | `GO_NO_GO.md` |
+| **Corrigée en lecture le 12/12 (synthétique), suivi ouvert** | Plafond de lecture des réservations (B1) : en réalité 1 000 lignes sans erreur ; levé, croissance du stockage restante | `GO_NO_GO.md`, `TEST_REPORT.md` §13 |
 | Haute, ouverte | Clé Google Maps dans l'historique public | `GOOGLE_AI_STUDIO_RECOVERY.md` |
 | Moyenne, ouverte | Planning : toutes les observations PMS chargées ; horizon 60 jours | `RMS_ARCHITECTURE.md` §7 |
 | Moyenne, ouverte | Droits RM et admin à l'échelle de l'organisation (pas par hôtel) | `SECURITY_AUDIT.md` |

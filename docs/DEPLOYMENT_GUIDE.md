@@ -27,7 +27,8 @@
    L'inspection du 15/11 en comptait 24 ; le dépôt en contient 26 antérieures au 11/12. Toute migration du socle absente doit être appliquée **avant** celles du 11/12, dans l'ordre des horodatages.
 2. Exécuter `scripts/security/live_security_check.sql` (SELECT uniquement). Si la requête 2 renvoie une ligne (journal des décisions sans RLS), appliquer immédiatement le correctif minimal de `SECURITY_AUDIT.md` §1.
 3. Vérifier qu'il n'existe pas de doublons dans les photos de carnet (`MANUAL_DATA_INGESTION.md` §9, point 5), condition de l'index unique de `20261211170000`.
-4. Sauvegarde : confirmer le plan Supabase (Pro : sauvegardes quotidiennes conservées 7 jours ; PITR en option payante) et noter l'heure de la dernière sauvegarde.
+4. Noter le réglage *Project Settings > API > Max rows* (1 000 par défaut). Le code ne dépend plus de sa valeur (pagination), mais une valeur différente explique d'éventuels écarts avec les tests.
+5. Sauvegarde : confirmer le plan Supabase (Pro : sauvegardes quotidiennes conservées 7 jours ; PITR en option payante) et noter l'heure de la dernière sauvegarde.
 
 ## 3. Migrations (branche Supabase ou préproduction d'abord)
 
@@ -40,7 +41,8 @@ Dans cet ordre exact, une à une, en vérifiant l'absence d'erreur après chacun
 | 3 | `20261211170000_manual_data_ingestion.sql` | Tables d'import (réservations, tarifs concurrents, demande, budget), RPC `ingest_normalized_rows`, annulation d'import | Index unique sur les photos de carnet (§2.3) |
 | 4 | `20261211190000_expire_superseded_pending_recommendations.sql` | Expire les propositions en attente d'une ancienne version du moteur | **Doit précéder le déploiement de l'Edge Function** (sinon doublons de propositions) ; après n°2 |
 | 5 | `20261211213000_event_suggestion_publication.sql` | Propositions d'événements sourcées, publication par `super_admin` | Après n°4 |
-| 6 | `20261211230000_security_hardening_integration_role.sql` | RLS du journal des décisions, rôle `integration`, garde des décisions, limitation de débit, secrets | En dernier |
+| 6 | `20261211230000_security_hardening_integration_role.sql` | RLS du journal des décisions, rôle `integration`, garde des décisions, limitation de débit, secrets | Après n°5 |
+| 7 | `20261212090000_reservation_engine_window.sql` | Fonction `reservation_events_engine_window` (lecture compacte des réservations, sans plafond de lignes) et un index | Après n°3 ; à appliquer avant de déployer l'Edge Function (sinon voie de repli paginée, plus lente, avec l'ancienne limite du déplacement hors période) |
 
 Commande (CLI, sur la cible choisie) : `supabase db push` depuis la branche, ou coller chaque fichier dans le SQL Editor dans l'ordre. Chaque fichier est idempotent : le rejouer ne casse rien.
 

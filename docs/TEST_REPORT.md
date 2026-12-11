@@ -316,3 +316,65 @@ Non mesuré : temps de chargement réel des données (PostgREST/Supabase), Core 
 
 - Génération : 10 000 observations de réservations au plus pour la période (HTTP 413 au-delà) et tout l'historique des exports est relu. Bloquant pour des exports quotidiens (`GO_NO_GO.md`, B1).
 - Planning : toutes les observations PMS de la période sont chargées (pas seulement la dernière par cellule).
+
+## 13. Plafond de lecture des réservations (B1) et troncatures silencieuses (12/12/2026)
+
+Environnement : conteneur Linux, Node 22.23.5, Deno 2.9.9, PostgreSQL 16 local jetable, SheetJS 0.18.5 en local (0.20.3 en CI : `cdn.sheetjs.com` est bloqué dans ce conteneur). **Données synthétiques uniquement** (`src/domain/syntheticReservationHistory.ts`, identifiants `SYNTH-`). Rien n'a été exécuté contre le Supabase réel ni contre une Edge Function déployée ; aucune requête n'est passée par un vrai PostgREST.
+
+### 13.1 Constat
+
+Le plafond réel n'était pas de 10 000 lignes mais de **1 000, sans erreur**. Supabase coupe chaque réponse PostgREST au réglage « Max rows » du projet, 1 000 par défaut ([documentation `select`](https://supabase.com/docs/reference/javascript/select), confirmé par [supabase/discussions#3765](https://github.com/orgs/supabase/discussions/3765)). Un `.limit(10000)` renvoyait donc 1 000 lignes et le contrôle `rows.length >= 10000` (HTTP 413) ne se déclenchait jamais. Le réglage du projet réel n'a pas pu être vérifié d'ici (voir `MISSION_TRACKING.md`, actions humaines).
+
+Lectures concernées (toutes corrigées dans ce lot) :
+
+| Lecture | Avant | Effet silencieux |
+|---|---|---|
+| Réservations importées (génération, prévision, `performance-summary`, rapprochement `/v1`) | `.limit(10000)`, et en plus toutes les réobservations de chaque export | Observations les plus anciennes perdues ; en prévision, une lecture en échec retombait sur les photos importées sans le dire |
+| Sources de la génération (tarifs, inventaire, carnet, concurrents, marché, décisions, impacts d'événements) | `.limit(10000)` / sans borne | Observations perdues au-delà de 1 000 |
+| `GET recommendations-v2` | `.limit(5001)` avec `truncated: rows.length > 5000` | 6 typologies × 180 jours = 1 080 lignes : coupé à 1 000 avec `truncated: false` |
+| `GET recommendations`, `GET forecasts`, élasticité d'expérience | sans borne | coupés à 1 000 |
+| Prévision et backtest : historique journalier 3 ans, courbes de demande | `.limit(5000)` à `.limit(20000)` | 1 095 nuits d'historique : les plus anciennes perdues |
+| Historique pour l'impact d'un événement | `.limit(5000)` trié par date croissante | les nuits les **plus récentes** perdues |
+| Grille de saisie manuelle (inventaire, carnet, concurrents, demande) | `.limit(5000)` / `.limit(10000)` | une valeur saisie une fois (ex. parc total) disparaissait après quelques dizaines d'exports |
+| Écran Historique (rechargement), écran Prévisions (carnet) | `.limit(5000)` | coupés à 1 000 |
+| Rapport d'anomalies retéléchargé depuis l'historique des imports | 500 premières anomalies conservées, sans le dire | libellé corrigé (« 500 premières sur N ») |
+
+Défaut supplémentaire trouvé en chemin : la lecture ne prenait que les observations dont le séjour touche la période. Une réservation **déplacée hors de la période** restait donc comptée à ses anciennes dates (réservation fantôme). Corrigé : toutes les observations d'une réservation qui a touché la période sont prises.
+
+Défaut supplémentaire trouvé par le test de volume : le CA reconstitué arrondi au centime dépendait de l'ordre de lecture des lignes (écarts de 0,01 €). Corrigé : sommation dans un ordre fixe (clé de réservation).
+
+### 13.2 Correctif
+
+- Migration **`20261212090000_reservation_engine_window.sql`** (additive : une fonction, un index ; non appliquée au Supabase réel) : `reservation_events_engine_window(hotel, début, fin, asOf, since)` renvoie **une seule valeur jsonb** (non soumise au plafond de lignes) : état de chaque réservation juste avant `since`, seules observations qui changent quelque chose ensuite, couverture de chaque export, statistiques par source, effectifs de contrôle. `security invoker` : la RLS s'applique.
+- `_shared/reservationWindow.ts` : appel, validation des effectifs (incohérence = erreur, jamais résultat partiel), voie de repli paginée si la migration n'est pas appliquée (signalée par `mode`), même compactage en TypeScript.
+- `_shared/pagedRead.ts` (`readAllPages`) : pagination `.range()` qui avance du nombre de lignes reçues (robuste à un plafond serveur plus bas que la page), tri total terminé par `id`, dédoublonnage par `id`, plafond **explicite** (200 000 lignes par source, 50 000 pour l'historique) au-delà duquel la route répond 413 avec la source nommée. Utilisé par toutes les lectures du tableau ci-dessus, côté Edge Function et côté navigateur.
+- `deriveReservationSnapshots` et `buildReservationSourceReport` acceptent la couverture des exports et les statistiques calculées en base.
+
+### 13.3 Résultats
+
+| Contrôle | Résultat |
+|---|---|
+| `npm test` | **218/218** (203 + 15) |
+| `npm run lint`, `npx vite build`, `deno check supabase/functions/revenue-api/index.ts` | OK |
+| Suite SQL locale (`run_sql_tests.sh`) | **7/7** : les 6 précédents + `RESERVATION_ENGINE_WINDOW_OK` (compactage, déplacement hors période, couverture, état courant, `asOf`, RLS inter-organisation, `anon` refusé) |
+| `pagedRead.test.ts` (5 tests) | `.limit(10000)` sous plafond de 1 000 → 1 000 lignes sans erreur (constat) ; `readAllPages` lit 25 000 lignes sous des plafonds serveur de 1 000, 500 et 137 ; insertion concurrente : ni perte ni doublon ; au-delà du plafond : `truncated`, aucune ligne rendue |
+| `reservationWindow.test.ts` (8 tests) | 128 893 observations (4 000 réservations × 30 exports) : carnet reconstitué **identique** sur l'historique brut et la fenêtre compacte (tout l'historique et fenêtre pickup), rapport de sources et indicateurs identiques, fantôme de déplacement corrigé, réponse SQL incohérente refusée, voie de repli complète sous plafond de 1 000 |
+| `importVolume.test.ts` (2 tests) | Excel synthétique de **60 000 réservations** : 60 000 lignes lues, 60 000 enregistrements contrôlés, 60 lots de 1 000 envoyés à la RPC (tous ≤ 5 000), job « completed » avec 60 000 écrites ; génération 3,4 s, lecture 2,0 s, contrôle 0,5 s, écriture simulée 0,3 s. Fichier de 100 001 lignes : refus explicite |
+
+Volume contre PostgreSQL (`scripts/perf/reservationWindowVolume.ts`, horizon 180 jours = maximum du moteur, sorties copiées telles quelles) :
+
+| Historique synthétique | Ancienne lecture devait lire | Appel | Fonction SQL | Réponse | Observations transmises | Carnet |
+|---|---|---|---|---|---|---|
+| 6 000 résas × 30 exports (193 554 obs.) | 150 377 | fenêtre pickup | 854 ms | 4,08 Mo | 6 563 (5 464 états + 1 099 changements) | 2 264 lignes identiques |
+| | | tout l'historique | 892 ms | 5,23 Mo | 8 425 | 7 643 lignes identiques |
+| | | état courant (indicateurs) | 919 ms | — | 5 636 | indicateurs identiques |
+| 6 000 résas × 90 exports (480 527 obs.) | 251 990 | fenêtre pickup | 1 539 ms | 2,87 Mo | 4 591 | 5 420 lignes identiques |
+| | | tout l'historique | 1 610 ms | 5,40 Mo | 8 648 | 50 634 lignes identiques |
+| | | état courant | 1 545 ms | — | 4 042 | indicateurs identiques |
+
+### 13.4 Ce qui reste (honnêtement)
+
+- **Le stockage croît toujours en réservations × exports** : chaque export complet réinsère chaque réservation. La fonction lit ce volume côté base (≈ 0,85 s pour 154 000 observations parcourues, ≈ 1,5 s pour 275 000, croissance linéaire) mais ne le transmet plus. Projection non mesurée : un an d'exports quotidiens « toutes réservations » atteindrait plusieurs millions de lignes par hôtel et plusieurs secondes par appel. Mesure à prendre côté exploitation : export quotidien limité aux séjours à venir et aux réservations modifiées récemment ; l'historique complet n'est importé qu'une fois. Le dédoublonnage à l'import (ne pas réécrire une réservation inchangée) est le correctif de fond, mais il casse l'import de fichiers dans le désordre et l'annulation d'import tels qu'ils sont conçus : chantier à part, à faire sur de vrais exports.
+- Temps mesurés en local (PostgreSQL 16, `work_mem` 4 Mo, conteneur partagé) : pas sur Supabase.
+- Le comportement du plafond PostgREST est reproduit par un faux client, pas mesuré sur un vrai PostgREST.
+- Lighthouse : l'import refuse toujours au-delà de 10 000 observations par extraction ; c'est un refus explicite, pas une troncature.

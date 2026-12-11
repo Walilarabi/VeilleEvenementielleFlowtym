@@ -113,6 +113,12 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Bloquant identifié, non corrigé : plafond de 10 000 lignes de réservations par génération (B1), franchi en 2 à 4 semaines d'exports quotidiens.
 - Documents : `RMS_ARCHITECTURE`, `DEPLOYMENT_GUIDE`, `ROLLBACK_PLAN`, `GO_NO_GO`, `USER_GUIDE`, `FINAL_REPORT`. Verdict : NO GO commercial, socle prêt pour un pilote en préproduction sous conditions.
 
+### 12/12/2026 — Plafond de lecture des réservations (B1) et troncatures silencieuses
+- Constat : le plafond réel était **1 000 lignes sans erreur** (réglage « Max rows » de Supabase), pas 10 000 ; le contrôle 413 ne se déclenchait jamais. Même troncature silencieuse dans une trentaine d'autres lectures (recommandations, prévisions, historique 3 ans, grille de saisie, rapprochement…). Défauts trouvés en chemin : fantôme d'une réservation déplacée hors période ; CA reconstitué dépendant de l'ordre de lecture (± 0,01 €).
+- Fait : fonction SQL `reservation_events_engine_window` (migration `20261212090000`, additive, **non appliquée**) qui ne transmet que l'état initial, les changements et la couverture des exports ; `readAllPages` (pagination robuste, plafond explicite, 413 nommé) sur toutes les lectures concernées ; libellé du rapport d'anomalies tronqué.
+- Preuves (synthétiques) : 218/218, SQL 7/7, carnet identique à l'historique brut jusqu'à 480 527 observations en PostgreSQL local, Excel de 60 000 réservations lu et écrit en entier (`TEST_REPORT.md` §13).
+- Reste : stockage en réservations × exports (lecture côté base linéaire, ≈ 1,5 s à 275 000 observations parcourues) ; dédoublonnage à l'import à concevoir sur de vrais exports ; rien mesuré sur Supabase.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
@@ -138,6 +144,8 @@ Liste consolidée et ordonnée : `docs/FINAL_REPORT.md` §27 (vos actions) et §
 - Appliquer `20261211150000_recommendation_reproposal_after_decision.sql` sur la même branche Supabase/preprod, puis renseigner dans `pricing_v1` une courbe `occupancy_pace_curve` et `pickup_scale_pct_of_capacity` (voir `docs/RECOMMENDATION_ENGINE.md` §8).
 - Restreindre ou régénérer la clé Google Maps exposée dans l'historique public, puis la fournir via `VITE_GOOGLE_MAPS_API_KEY` dans Vercel.
 - Vérifier dans Vercel quelle branche est configurée comme production pour `mon-flowtym-rms`.
+- Appliquer `20261212090000_reservation_engine_window.sql` (après `20261211170000`) sur la même branche Supabase/preprod avant de déployer l'Edge Function ; relever *Project Settings > API > Max rows*.
+- Export D-EDGE quotidien : se limiter aux séjours à venir et aux réservations modifiées récemment ; l'historique complet ne s'importe qu'une fois (le stockage croît en réservations × exports, `TEST_REPORT.md` §13.4).
 - Activer la protection contre les mots de passe compromis dans Supabase Auth.
 - **Sécurité (phase 17)** : exécuter `scripts/security/live_security_check.sql` dans le SQL Editor (lecture seule) et transmettre le résultat ; si la requête 2 renvoie une ligne, appliquer le correctif minimal de `docs/SECURITY_AUDIT.md` §1. Appliquer `20261211230000` après les autres migrations, sur branche ou préproduction d'abord. Vérifier l'inscription publique désactivée, l'offre de sauvegarde, et décider des droits par hôtel pour les groupes (`SECURITY_AUDIT.md` §8).
 - Fournir l'export D-EDGE réservations (ou un historique PMS) pour permettre pickup, prévisions et backtests.

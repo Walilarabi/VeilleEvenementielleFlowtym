@@ -27,6 +27,8 @@ L'ancien code (Edge Function v17 et frontend antérieur) fonctionne avec les 6 m
 
 Retrait complet d'un objet (exceptionnel) : migration relue, nommée `…_revert_<objet>.sql`, qui retire uniquement les politiques ou fonctions fautives. Jamais de `drop table` sur des tables contenant des données saisies ou importées.
 
+- **`20261212090000` (lecture compacte des réservations)** : additive. Retour arrière sans perte : `drop function public.reservation_events_engine_window(uuid,date,date,timestamptz,timestamptz); drop index if exists public.hotel_reservation_events_export_idx;` L'Edge Function bascule alors d'elle-même sur la lecture paginée de repli (signalée dans la preuve).
+
 ## 4. Après un retour arrière
 
 - `scripts/security/live_security_check.sql` : résultat vide.
