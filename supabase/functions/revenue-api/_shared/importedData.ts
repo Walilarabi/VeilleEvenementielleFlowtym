@@ -767,13 +767,13 @@ export interface RealisedPerformance {
  * importé. Chambres disponibles = chambres disponibles déclarées, sinon parc
  * commercialisable − hors service. Agrégat par sommes puis ratios
  * (`summarizePerformance`) ; CA inconnu sur un jour = CA, ADR et RevPAR de la
- * période inconnus. Sources `fixture` et `simulation` exclues.
+ * période inconnus. Statuts admis : `real` et `imported` (contrainte de hotel_historical_daily, qui ne connaît pas `live`) ; `fixture` et `simulation` exclues.
  */
 export function summarizeRealisedHistory(rows: HistoricalDailyRow[], options: { asOf: string; startDate: string; endDate: string }): RealisedPerformance {
   const today = new Date(ms(options.asOf) ?? NaN).toISOString().slice(0, 10);
   const latest = new Map<string, HistoricalDailyRow>();
   for (const r of rows) {
-    if (!["live", "imported"].includes(r.source_status)) continue;
+    if (!["real", "imported"].includes(r.source_status)) continue;
     if (r.stay_date < options.startDate || r.stay_date > options.endDate || r.stay_date >= today) continue;
     const prev = latest.get(r.stay_date);
     if (!prev || (ms(r.updated_at) ?? 0) > (ms(prev.updated_at) ?? 0)) latest.set(r.stay_date, r);

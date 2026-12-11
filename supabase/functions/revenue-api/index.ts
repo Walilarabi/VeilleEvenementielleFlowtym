@@ -132,7 +132,7 @@ async function performanceSummary(supabase: any, hotel: Hotel, url: URL): Promis
   // Réalisé des nuitées passées : historique journalier importé (import historique v2).
   const historyResult = await supabase.from("hotel_historical_daily")
     .select("stay_date,total_marketable_rooms,available_rooms,out_of_order_rooms,rooms_sold,accommodation_revenue,source_status,updated_at")
-    .eq("hotel_id", hotel.id).in("source_status", ["live", "imported"]).gte("stay_date", range.from).lte("stay_date", range.to)
+    .eq("hotel_id", hotel.id).in("source_status", ["real", "imported"]).gte("stay_date", range.from).lte("stay_date", range.to)
     .limit(IMPORTED_SOURCE_LIMIT);
   if (historyResult.error) return fail("Lecture de l'historique réalisé impossible", 400, historyResult.error.message);
   const roomCount = numberOrNull(hotel.room_count);

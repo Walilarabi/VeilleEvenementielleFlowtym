@@ -174,13 +174,15 @@ test("imported daily history is the realised figure for past nights, aggregated 
     hist("2026-02-01", 20, 2000),
     hist("2026-02-02", 5, 400, { out_of_order_rooms: 5 }),
     hist("2026-02-03", 10, 900, { source_status: "simulation" }),   // exclu
+    hist("2026-02-04", 10, 900, { source_status: "real" }),         // statut de la table historique : admis
+    hist("2026-02-05", 10, 900, { source_status: "live" }),         // statut inexistant dans cette table : ignoré
     hist("2026-03-10", 25, 2500),                                    // nuitée du jour : pas encore réalisée
   ];
   const r = summarizeRealisedHistory(rows, { asOf: ASOF, startDate: "2026-02-01", endDate: "2026-03-10" });
-  assert.deepEqual(r.daily.map((d) => d.stayDate), ["2026-02-01", "2026-02-02"]);
+  assert.deepEqual(r.daily.map((d) => d.stayDate), ["2026-02-01", "2026-02-02", "2026-02-04"]);
   assert.equal(r.daily[1].availableRoomNights, 20);
-  assert.equal(r.period!.adr, 2400 / 25);                  // somme puis ratio, pas moyenne d'ADR
-  assert.equal(r.period!.occupancyPct, 25 / 45 * 100);
+  assert.equal(r.period!.adr, 3300 / 35);                  // somme puis ratio, pas moyenne d'ADR
+  assert.equal(r.period!.occupancyPct, 35 / 70 * 100);
   assert.ok(r.missingDates.includes("2026-02-03"));
   assert.ok(!r.missingDates.includes("2026-03-10"));
   const unknownRevenue = summarizeRealisedHistory([hist("2026-02-01", 20, null)], { asOf: ASOF, startDate: "2026-02-01", endDate: "2026-02-01" });
