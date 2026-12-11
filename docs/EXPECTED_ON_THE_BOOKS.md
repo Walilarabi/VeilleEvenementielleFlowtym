@@ -135,7 +135,7 @@ inutilisables).
   le délai » est contredite par les données.
 - **Canaux : l'exploitant a en partie raison.** Les séjours de 7 nuits achetés en octobre passent
   surtout par Agoda (55 sur 84) ; ceux achetés en novembre se répartissent (Agoda 136,
-  Didatravel 95, Expedia 79, autres 69, Booking.com 16) : déplacement vers d'autres canaux
+  Didatravel 95, Expedia 79, autres 53, Booking.com 16) : déplacement vers d'autres canaux
   plausible, non prouvé (une seule photo). Mais les annulations à J-3 restent concentrées sur
   Agoda (45 sur 67) ; les grossistes annulent surtout plus tôt. Le site de l'hôtel (WIHP) :
   0 annulation tardive sur 43 réservations. Booking.com : 17 des 27 réservations encore
