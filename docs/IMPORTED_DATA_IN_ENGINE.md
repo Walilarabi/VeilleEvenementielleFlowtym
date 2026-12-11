@@ -84,4 +84,5 @@ Non validé :
 - la couverture d'un export est déduite de ses dates (première arrivée, dernier départ). Un export filtré autrement (par date de réservation par exemple) fausserait les zéros. Il faudrait déclarer la période couverte à l'import ;
 - un export complet qui omet une réservation supprimée sans statut d'annulation la laisse dans le carnet ;
 - les changements de dates d'un séjour ne sont visibles qu'entre deux exports ;
+- ~~la prévision baseline ignorait le carnet~~ : corrigé le 11/12 par un plancher au carnet confirmé (`docs/CONNECTIVITY_ARCHITECTURE.md` §10) ;
 - la route `performance-summary` et les nouvelles lectures de la génération n'ont pas été exécutées contre PostgREST ici (vérification `deno check` seulement) ; un harnais local Deno + PostgREST existe dans le fil d'audit produit.

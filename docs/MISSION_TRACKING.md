@@ -18,9 +18,9 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 | 3. Design premium | **Priorités 1 à 3 de l'audit faites, 4 en partie (11/12), synthétique uniquement** | `docs/REVENUE_COCKPIT.md` |
 | 4. Moteur de recommandation | **Refondu (pricing_v3_room_type, 11/12), validé sur synthétique uniquement** | `docs/RECOMMENDATION_ENGINE.md` |
 | 5–7. Recherche connectivité Lighthouse, D-EDGE, PMS | **Fait (documentaire, 11/12)** | `docs/LIGHTHOUSE_INTEGRATION.md`, `docs/DEDGE_INTEGRATION.md`, `docs/PMS_INTEGRATION_MATRIX.md` |
-| 8–9. Connectivity Hub, UI connectivité | Non commencé ; ordre d'intégration recommandé dans la matrice PMS §4 | |
+| 8–9. Connectivity Hub, UI connectivité | **Hub fait côté serveur (11/12) : ports & adapters, registre à maturité prouvée, API v1 + OpenAPI, adaptateur Apaleo en lecture simulé.** Aucun connecteur au-delà de « simulé ». UI connectivité (phase 9) non faite | `docs/CONNECTIVITY_ARCHITECTURE.md`, `docs/API_REFERENCE.md` |
 | 10. Import de fichiers et saisie manuelle | **Fait (11/12), testé sur synthétique ; formats réels Topsys réservations et D-EDGE à valider** | `docs/MANUAL_DATA_INGESTION.md` |
-| 11–12. n8n, réconciliation | Non commencé (l'ingestion fichier prépare le transport `n8n_import`) | |
+| 11–12. n8n, réconciliation | **Préparé (11/12)** : 3 workflows n8n importables jamais exécutés dans n8n ; réconciliation réservations / carnet / tarifs concurrents testée sur synthétique | `docs/N8N_WORKFLOWS.md`, `docs/DATA_RECONCILIATION.md` |
 | 13. Référentiel KPI | **Référentiel unique établi (11/12)** ; branché sur les réservations importées et le budget (`performance-summary`) ; second moteur et KPI fabriqués sans appelant supprimés | `docs/KPI_DICTIONARY.md`, `docs/IMPORTED_DATA_IN_ENGINE.md` |
 | 14 | Non commencé | |
 | 15. Revenue Cockpit | **Flowboard transformé en cockpit (11/12)** | `docs/REVENUE_COCKPIT.md` |
@@ -69,7 +69,7 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Supprimés : second moteur `predictiveRevenueEngine.ts` (et son bouton), troisième générateur de prix dans l'import Lighthouse (`generateLighthouseAIAlerts`, BAR + 25 € codé en dur), générateurs D-EDGE/Lighthouse fictifs, deux graphiques non montés à données inventées.
 - Corrigés (signalés par le fil d'audit produit) : 3 routes GET toujours en 404, génération en échec sur jointure ambiguë, compteur `generated` faux.
 - Migration additive `20261211190000_expire_superseded_pending_recommendations.sql` (doublons de propositions après changement de version) : **écrite et testée en local, non appliquée** ; à appliquer avant de déployer l'Edge Function.
-- Ouvert : la prévision baseline ignore le carnet (elle a prévu 61 % sur des dates déjà à 82 % d'OTB dans le harnais du fil d'audit) ; un plancher au carnet ou un modèle pickup additif est nécessaire.
+- ~~Ouvert : la prévision baseline ignore le carnet~~ : **corrigé le 11/12** (plancher au carnet confirmé, voir `docs/CONNECTIVITY_ARCHITECTURE.md` §10). Reste : un modèle pickup additif, qui exige des photos de carnet historiques.
 - Détail : `docs/IMPORTED_DATA_IN_ENGINE.md`, tests `docs/TEST_REPORT.md` §6.
 
 ### 11/12/2026 — Phase 2 (audit produit page par page)
@@ -83,19 +83,29 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Aucune route, migration ou règle du moteur modifiée. Captures avant/après sur données synthétiques hors dépôt.
 - Reste : regrouper les trois veilles, tension de marché avec carnet, compteurs Veille événementielle, vue mobile carte de Décisions RM.
 
+### 11/12/2026 — Phases 8, 11 et 12 (Connectivity Hub, API v1, n8n, réconciliation)
+- Hub en Ports & Adapters dans `supabase/functions/revenue-api/_shared/connectivity/` : modèle canonique (5 jeux), registre de 15 connecteurs avec maturité prouvée (prévu, préparé, simulé, testé en sandbox, validé en réel), priorité des sources par jeu, réconciliation, historique unifié sur `data_ingestion_jobs`. Import de fichier et saisie manuelle déclarés comme adaptateurs, non réécrits.
+- API d'intégration v1 entrante uniquement (`/v1/…`) : dépôt idempotent (clé ou empreinte), historique, fraîcheur par flux, réconciliation. Spec OpenAPI 3.1 générée du code, validée par Redocly, tests de contrat.
+- Adaptateur Apaleo en lecture (réservations) : **simulé**, construit d'après un client tiers car la doc Apaleo n'était pas joignable d'ici ; non testé en sandbox.
+- 3 workflows n8n importables (dépôt par webhook, tarifs concurrents par courriel CSV, alerte de fraîcheur), jeton utilisateur, aucun secret.
+- Prévision baseline : plancher au carnet confirmé (défaut 61 % prévu / 82 % OTB corrigé).
+- Aucune migration ajoutée ; Edge Function non déployée ; aucune route exécutée contre une vraie base. `src/services/dedgeConnectivityService.ts` (sans importeur) supprimé.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
 2. **Ingestion des données réelles** de Folkestone Opéra (planning Topsys, Lighthouse, puis D-EDGE réservations) dans un environnement Supabase isolé (branche ou preprod), pour disposer enfin de données exploitables.
 3. ~~Moteur de recommandation~~ : **refondu le 11/12**. Restent : calibrage sur l'historique réel (courbe de montée en charge, échelles), suppression du second moteur `predictiveRevenueEngine.ts`, reconstruction de la page Rapports sur les données importées.
 4. ~~Audit produit page par page~~ : **fait le 11/12** ; suite = priorités design de `docs/PRODUCT_AUDIT.md` §5 (Flowboard cockpit RMS en premier).
-5. **Connectivity Hub** et page connectivité : reprendre l'UI des connecteurs de `main` sans leurs états simulés.
+5. ~~Connectivity Hub~~ : **fait côté serveur le 11/12**. Reste la page connectivité (phase 9) branchée sur `/v1/connectors`, `connectivity-status` et `reconciliation`, sans reprendre les états simulés de `main`.
 
 ## Actions humaines en attente
 
 - **Phase 10** : fournir un export réel anonymisé (sans noms clients) de la liste des réservations Topsys et de D-EDGE, et le fichier de budget de l'hôtel, pour valider les formats. Ne pas les déposer dans le dépôt GitHub (public). Appliquer `20261211170000_manual_data_ingestion.sql` sur la même branche Supabase/preprod que les autres migrations, après avoir vérifié l'absence de doublons dans les snapshots (`docs/MANUAL_DATA_INGESTION.md` §9, point 5).
 
 - Appliquer `20261211120000_rate_planning_configuration_inventory.sql` d'abord sur une branche Supabase ou une preprod (jamais directement en production), puis vérifier l'onglet Planning avec le planning Topsys importé.
+
+- Connectivity Hub : ouvrir un compte développeur Apaleo (gratuit) pour tester l'adaptateur en sandbox ; décider de la création d'un rôle « intégration » limité à l'ingestion avant de brancher n8n (aujourd'hui un compte technique n8n est un revenue manager complet).
 
 - Connectivité (détail dans `docs/PMS_INTEGRATION_MATRIX.md` §5) : savoir si le Topsys du pilote est la version « My apaleo » ; demander l'accord écrit d'affichage et le prix de l'add-on API à Lighthouse ; ouvrir une demande de partenariat RMS D-EDGE ; contacter Medialog, THAÏS et Septeo.
 

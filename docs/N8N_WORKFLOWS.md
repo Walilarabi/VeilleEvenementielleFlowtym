@@ -1,6 +1,11 @@
 # Passerelle n8n
 
-État : **préparé**. Les trois workflows sont des fichiers JSON importables, vérifiés par `src/domain/n8nWorkflows.test.ts` (structure, connexions, absence de secret, routes présentes dans la spec OpenAPI, exécution du code JavaScript des nœuds Code sur des entrées simulées). Ils n'ont **jamais été exécutés dans une vraie instance n8n** ni contre une vraie base FLOWTYM. Les numéros de version des nœuds (Webhook 2, HTTP Request 4.2, Set 3.4, Code 2…) suivent la documentation n8n ; une instance plus ancienne peut refuser l'import.
+État : **préparé, exécuté localement contre un faux FLOWTYM**. Les trois workflows sont des fichiers JSON importables, vérifiés de deux façons :
+
+- `src/domain/n8nWorkflows.test.ts` : structure, connexions, absence de secret, routes présentes dans la spec OpenAPI, exécution du code JavaScript des nœuds Code sur des entrées simulées ;
+- essai manuel le 11/12/2026 dans un **vrai n8n 2.50.9** (Node 24, base SQLite locale) : les trois fichiers s'importent sans erreur (`n8n import:workflow`). Le 01 (webhook, serveur n8n démarré) et le 03 (déclenché par un nœud de test ajouté à une copie) ont tourné de bout en bout contre un **serveur factice** qui imite l'authentification Supabase et l'API v1, et un faux serveur SMTP. Détail dans `TEST_REPORT.md` §9.
+
+Ils n'ont **jamais tourné contre une vraie base FLOWTYM**, et le 02 (IMAP) n'a pas été exécuté faute de boîte de test. Les versions de nœuds sont celles acceptées par n8n 2.50.9 ; une instance n8n 1.x ancienne peut refuser l'import.
 
 n8n ne contient aucune logique métier : il transporte. Toute validation, idempotence et écriture passe par l'API v1 ([API_REFERENCE.md](API_REFERENCE.md)), donc par les mêmes contrôles que l'import de fichier.
 
@@ -10,7 +15,7 @@ Fichiers dans `n8n/workflows/`.
 
 | Fichier | Déclencheur | Ce qu'il fait |
 |---|---|---|
-| `flowtym-01-depot-webhook.json` | Webhook POST `flowtym-depot`, protégé par en-tête | Reçoit `{ dataset, sourceSystem, observedAt, records[], runKey?, options? }` (seules `options.onInvalid` et `options.dryRun` sont relayées), découpe en lots de 1 000, envoie chaque lot à `POST /v1/hotels/{id}/ingest/{dataset}`, renvoie à l'émetteur le résultat par lot. Toute réponse autre que 200/201 arrête l'exécution avec le motif et les 5 premières anomalies. |
+| `flowtym-01-depot-webhook.json` | Webhook POST `flowtym-depot`, protégé par en-tête | Reçoit `{ dataset, sourceSystem, observedAt, records[], runKey?, options? }` (seules `options.onInvalid` et `options.dryRun` sont relayées), découpe en lots de 1 000, envoie chaque lot à `POST /v1/hotels/{id}/ingest/{dataset}`, renvoie à l'émetteur le résultat par lot. Toute réponse autre que 200/201 arrête l'exécution avec le motif et les 5 premières anomalies ; l'émetteur reçoit alors `500 {"message":"Error in workflow"}` et le détail se lit dans l'exécution n8n. Sans le bon en-tête : 403. |
 | `flowtym-02-tarifs-concurrents-courriel-csv.json` | Boîte IMAP | Lit les CSV joints (séparateur `;`), les traduit en `competitor_rates` canoniques (`other_rate_shopper`, `observedAt` = date du courriel, mode `skip_invalid`), envoie, contrôle. |
 | `flowtym-03-surveillance-fraicheur.json` | Toutes les heures | Lit `GET /v1/hotels/{id}/connectivity-status` et envoie un courriel si un flux est en retard (`late`) ou si son dernier envoi a échoué. Rien à signaler : aucun courriel. |
 
@@ -62,6 +67,6 @@ curl -X POST "https://<votre-n8n>/webhook/flowtym-depot" \
 ## 3. Ce qui n'est pas fait
 
 - Aucun workflow ne lit directement Topsys, D-EDGE ou Lighthouse : sans API documentée et accord éditeur, n8n ne peut que relayer des fichiers ou des courriels que ces outils envoient déjà.
-- Pas d'exécution réelle dans n8n (pas d'instance disponible ici). À faire lors de l'installation pilote, en notant le résultat dans `TEST_REPORT.md`.
+- Pas d'exécution contre une vraie base FLOWTYM, ni du workflow 02 (IMAP). À faire lors de l'installation pilote, en notant le résultat dans `TEST_REPORT.md`.
 - Pas de rôle « intégration » restreint.
 - Aucun workflow d'écriture sortante (tarifs, disponibilités) : volontairement absent.

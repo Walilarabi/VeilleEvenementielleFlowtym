@@ -74,4 +74,4 @@ Les points 1 à 3 relevaient de la couche API : signalés au fil moteur/données
 
 Corrigé par ce fil, revérifié sur le harnais : routes GET en 404 (`a93ed1a`), jointure ambiguë (`a93ed1a`), compteur `generated` (`a93ed1a`), doublons de propositions après changement de version (`900f1c9`, migration `20261211190000` non appliquée en réel), réalisé importé absent de `performance-summary` (`900f1c9`), statut `real` ignoré (`9938fa4`).
 
-Ouvert : prévision baseline qui ignore le carnet ; tension de marché sans le carnet ; `FOLKESTONE_PRIMARY_COMPSET_NAMES` ; profil d'inventaire « Folkestone » par défaut (§4).
+Ouvert : ~~prévision baseline qui ignore le carnet~~ (corrigé le 11/12, plancher au carnet) ; tension de marché sans le carnet ; `FOLKESTONE_PRIMARY_COMPSET_NAMES` ; profil d'inventaire « Folkestone » par défaut (§4).
