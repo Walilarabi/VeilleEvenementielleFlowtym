@@ -103,6 +103,7 @@ export function buildOpenApiSpec(): Json {
           "409": { $ref: "#/components/responses/Error" },
           "413": { $ref: "#/components/responses/Error" },
           "422": { $ref: "#/components/responses/ValidationFailed" },
+          "429": { $ref: "#/components/responses/Error" },
           "500": { $ref: "#/components/responses/Error" },
           "502": { $ref: "#/components/responses/Error" },
         },
@@ -167,13 +168,13 @@ export function buildOpenApiSpec(): Json {
             { name: "from", in: "query", required: true, schema: { type: "string", format: "date" } },
             { name: "to", in: "query", required: true, schema: { type: "string", format: "date" }, description: "92 jours au plus après from" },
           ],
-          responses: { "200": { description: "Rapport de réconciliation" }, "400": { $ref: "#/components/responses/Error" }, "404": { $ref: "#/components/responses/Error" } },
+          responses: { "200": { description: "Rapport de réconciliation" }, "400": { $ref: "#/components/responses/Error" }, "403": { $ref: "#/components/responses/Error" }, "404": { $ref: "#/components/responses/Error" } },
         },
       },
     },
     components: {
       securitySchemes: {
-        supabaseJwt: { type: "http", scheme: "bearer", bearerFormat: "JWT", description: "Jeton d'accès Supabase d'un compte d'intégration dédié (rôle revenue manager ou administrateur de l'hôtel). Obtenu par POST /auth/v1/token?grant_type=password." },
+        supabaseJwt: { type: "http", scheme: "bearer", bearerFormat: "JWT", description: "Jeton d'accès Supabase d'un compte d'intégration dédié (rôle « integration », rattaché aux seuls hôtels qu'il alimente ; à défaut revenue manager ou administrateur). Obtenu par POST /auth/v1/token?grant_type=password." },
         supabaseApiKey: { type: "apiKey", in: "header", name: "apikey", description: "Clé publique (anon / publishable) du projet Supabase. Jamais la clé service." },
       },
       parameters: {

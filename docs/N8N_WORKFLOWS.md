@@ -34,8 +34,8 @@ Prérequis : une instance n8n 1.x récente ou 2.x (auto-hébergée ou cloud), la
 ### 2.1 Compte technique FLOWTYM
 
 1. Créer dans Supabase Auth un utilisateur dédié (ex. `n8n@<domaine de l'hôtel>`), mot de passe long et unique.
-2. Lui donner dans FLOWTYM un profil `revenue_manager` limité à l'organisation et à l'hôtel concernés.
-3. Limite assumée : ce compte peut tout faire ce qu'un revenue manager peut faire, pas seulement déposer des données. Un rôle « intégration » restreint à l'ingestion reste à créer. En attendant : un compte par hôtel, mot de passe en coffre, rotation à chaque départ d'un intervenant.
+2. Lui donner le rôle **`integration`** et le rattacher aux seuls hôtels qu'il alimente (requêtes SQL dans `SECURITY_AUDIT.md` §3 ; exige la migration `20261211230000`). Ne **jamais** lui donner `revenue_manager` : ce rôle couvre tous les hôtels de l'organisation et permet de décider des tarifs.
+3. Ce compte peut déposer des lots et suivre ses propres envois (workflows 01, 02, 03), rien d'autre : pas de lecture des recommandations, pas de décision, pas d'annulation d'import (elle se fait dans l'écran d'historique des imports, par un humain). Mot de passe en coffre, rotation à chaque départ d'un intervenant.
 
 ### 2.2 Identifiants dans n8n
 

@@ -221,6 +221,11 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
 
   const url = new URL(req.url);
   const path = url.pathname.replace(/^\/functions\/v1\/revenue-api/, "").replace(/\/$/, "") || "/";
+  // Compte technique (n8n, scripts) : uniquement l'API d'intégration v1. La RLS l'empêche déjà de
+  // lire ou décider ; ce refus explicite évite qu'il atteigne les routes métier.
+  if (profile.role === "integration" && path !== "/health" && !path.startsWith("/v1/")) {
+    return fail("Compte d'intégration : seule l'API /v1 est autorisée", 403);
+  }
   if (req.method === "GET" && path === "/health") {
     return json({ ok: true, service: "flowtym-revenue-api", userRole: profile.role, timestamp: new Date().toISOString() });
   }

@@ -24,7 +24,9 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 | 13. Référentiel KPI | **Référentiel unique établi (11/12)** ; branché sur les réservations importées et le budget (`performance-summary`) ; second moteur et KPI fabriqués sans appelant supprimés | `docs/KPI_DICTIONARY.md`, `docs/IMPORTED_DATA_IN_ENGINE.md` |
 | 14 | Non commencé | |
 | 15. Revenue Cockpit | **Flowboard transformé en cockpit (11/12)** | `docs/REVENUE_COCKPIT.md` |
-| 16–19 | Non commencé | |
+| 16 | Non commencé | |
+| 17. Sécurité et architecture multi-hôtels | **Audit fait et correctifs écrits (11/12)** : 1 défaut critique dans les migrations (journal des décisions sans RLS), rôle `integration`, garde des décisions, limitation de débit, secrets ; scénario 25 prouvé en local. Migration `20261211230000` **non appliquée** ; base réelle non vérifiée | `docs/SECURITY_AUDIT.md` |
+| 18–19 | Non commencé | |
 
 ## Journal
 
@@ -91,6 +93,13 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Prévision baseline : plancher au carnet confirmé (défaut 61 % prévu / 82 % OTB corrigé).
 - Aucune migration ajoutée ; Edge Function non déployée ; aucune route exécutée contre une vraie base. `src/services/dedgeConnectivityService.ts` (sans importeur) supprimé.
 
+### 11/12/2026 — Phase 17 (sécurité et isolation multi-hôtels)
+- Critique, dans les migrations : `rm_decision_audit_logs` n'a jamais eu la RLS activée ; avec la clé publique, n'importe qui pouvait lire, falsifier ou effacer le journal des décisions de tous les hôtels. Base réelle probablement protégée (advisor du 15/11 sans erreur RLS), à confirmer par `scripts/security/live_security_check.sql`.
+- Migration additive `20261211230000_security_hardening_integration_role.sql` : RLS du journal, rôle `integration` (compte n8n limité à l'ingestion, sur ses hôtels rattachés), décisions tarifaires impossibles hors `record_rm_decision`, journal au nom de l'appelant, limitation de débit des jobs (429), secrets en clair refusés dans `integration_connections`, journal événementiel isolé par hôtel, `anon` sans droit, nouveaux comptes Auth en `analyst`. **Écrite et testée en local, non appliquée.**
+- Edge Function : compte `integration` limité à `/v1`, réconciliation refusée, 429. `vercel.json` : en-têtes de sécurité (sans CSP).
+- Preuve du scénario 25 : `supabase/tests/multi_hotel_isolation.sql` (dans la CI).
+- Ouvert : droits par hôtel pour les revenue managers de groupes, journal des changements de rôles, CSP, limites de lecture, sauvegardes non vérifiées.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
@@ -114,5 +123,6 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Restreindre ou régénérer la clé Google Maps exposée dans l'historique public, puis la fournir via `VITE_GOOGLE_MAPS_API_KEY` dans Vercel.
 - Vérifier dans Vercel quelle branche est configurée comme production pour `mon-flowtym-rms`.
 - Activer la protection contre les mots de passe compromis dans Supabase Auth.
+- **Sécurité (phase 17)** : exécuter `scripts/security/live_security_check.sql` dans le SQL Editor (lecture seule) et transmettre le résultat ; si la requête 2 renvoie une ligne, appliquer le correctif minimal de `docs/SECURITY_AUDIT.md` §1. Appliquer `20261211230000` après les autres migrations, sur branche ou préproduction d'abord. Vérifier l'inscription publique désactivée, l'offre de sauvegarde, et décider des droits par hôtel pour les groupes (`SECURITY_AUDIT.md` §8).
 - Fournir l'export D-EDGE réservations (ou un historique PMS) pour permettre pickup, prévisions et backtests.
 - Donner accès au projet Supabase `aliploqizujgovnlgjvg` au connecteur, ou créer une branche/preprod, pour vérifier l'état live et tester les migrations hors production.

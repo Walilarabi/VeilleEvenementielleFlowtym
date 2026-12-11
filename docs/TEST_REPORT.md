@@ -193,3 +193,15 @@ Données synthétiques uniquement. Aucune migration ajoutée ni appliquée, Edge
 - n8n 2.50.9 local (Node 24.24.0, SQLite, hors dépôt) : import des 3 workflows réussi. Workflow 01 publié, serveur démarré : sans en-tête d'accès → 403 ; avec en-tête, 1 500 lignes `market_demand` → 2 envois de 1 000 et 500 au faux FLOWTYM, jeton demandé une fois, en-têtes `Authorization: Bearer`, `X-Flowtym-Client: n8n`, `Idempotency-Key` `essai-local-01-market_demand-0` puis `-1`, options réduites à `dryRun` (une option non prévue a été écartée), réponse 200 avec le résultat des deux lots ; jeu de données inconnu → 500 « Error in workflow ». Workflow 03 exécuté (copie avec un déclencheur de test) : jeton, `GET connectivity-status`, un seul flux en retard sur deux → un courriel reçu par le faux SMTP avec la bonne ligne. Défaut trouvé et corrigé : n8n ajoutait sa signature publicitaire au courriel d'alerte (`appendAttribution: false`).
 - Non testé : workflow 02 (IMAP), API v1 contre PostgREST et la vraie RPC `ingest_normalized_rows`, adaptateur Apaleo en sandbox, plancher de prévision sur la route déployée.
 
+
+## 10. Sécurité et isolation multi-hôtels, phase 17 (11/12/2026)
+
+Base PostgreSQL 16 locale jetable (fondation + 31 migrations), données synthétiques. Rien n'a été exécuté contre la base Supabase réelle. Détail des constats : `docs/SECURITY_AUDIT.md`.
+
+- Émulation Supabase rendue plus fidèle : `supabase_auth_shim.sql` accorde désormais aussi à `anon` les droits par défaut sur `public`, comme Supabase. Les quatre tests SQL existants restent verts avec ce changement.
+- `supabase/tests/multi_hotel_isolation.sql` (scénario 25), ajouté à `run_sql_tests.sh` : **réussi** (`MULTI_HOTEL_ISOLATION_OK`). 287 contrôles de lecture table × utilisateur (7 profils, 2 organisations, 3 hôtels, toutes les tables et vues portant `hotel_id`), écritures croisées, rôle `integration` (16 contrôles), intégrité des décisions, secrets en clair, limitation de débit (121e job refusé), `anon` refusé sur 41 tables.
+- Contre-épreuve sur la base **sans** la migration `20261211230000` : un revenue manager de l'organisation B lit le journal des décisions de l'hôtel A1 (tarif et motif), y insère une fausse décision ; `anon` lit, modifie et supprime ce journal. Avec la migration : 0 ligne lue, insertion refusée.
+- Migration `20261211230000` rejouée deux fois de suite sans erreur (idempotente). Déclencheur Auth redéfini testé : un nouveau compte reçoit `analyst`.
+- `scripts/security/live_security_check.sql` exécuté sur la base locale corrigée : aucune anomalie.
+- `npm test` : 161 tests, 161 réussis (+2 : rôle `integration` sur l'API v1, 429). `npm run lint` : aucune erreur. `deno check` (Deno 2.9.9) : réussi. `npx vite build` : réussi. Spec OpenAPI régénérée (429 sur le dépôt, 403 sur la réconciliation).
+- Non testé : Edge Function contre PostgREST avec un compte `integration`, en-têtes `vercel.json` sur une preview, base réelle.

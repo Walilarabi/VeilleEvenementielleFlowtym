@@ -159,6 +159,29 @@ test("request guards: role, dataset, source, observedAt, size, idempotency key, 
   assert.equal(store.jobs.length, 0);
 });
 
+test("integration role: may ingest and follow its sync runs, may not read reconciliation", async () => {
+  const store = new MemoryStore();
+  const call = (r: ApiRequest) => handleIntegrationApi(r, ctx(store, "integration"));
+  const res = await call(req("POST", ingestPath("market_demand"), demandBody(), { "X-Flowtym-Client": "n8n" }));
+  assert.equal(res.status, 201);
+  assert.equal((await call(req("GET", `/v1/hotels/${HOTEL.id}/sync-runs`))).status, 200);
+  assert.equal((await call(req("GET", `/v1/hotels/${HOTEL.id}/connectivity-status`))).status, 200);
+  const rec = await call(req("GET", `/v1/hotels/${HOTEL.id}/reconciliation?from=2027-01-01&to=2027-01-31`));
+  assert.equal(rec.status, 403);
+  assert.equal(rec.body.error, "FORBIDDEN");
+  // Un hôtel non rattaché est invisible (la RLS ne le renvoie pas) : 404, comme un hôtel inexistant.
+  assert.equal((await call(req("POST", `/v1/hotels/22222222-2222-4222-8222-222222222222/ingest/market_demand`, demandBody()))).status, 404);
+});
+
+test("database rate limit on ingestion jobs is reported as 429, without writing", async () => {
+  const store = new MemoryStore();
+  store.createJob = async () => { throw new Error("RATE_LIMITED"); };
+  const res = await handleIntegrationApi(req("POST", ingestPath("market_demand"), demandBody()), ctx(store, "integration"));
+  assert.equal(res.status, 429);
+  assert.equal(res.body.error, "RATE_LIMITED");
+  assert.equal(store.written.length, 0);
+});
+
 test("a write failure closes the job as failed and is reported, never as success", async () => {
   const store = new MemoryStore();
   store.failWrite = true;

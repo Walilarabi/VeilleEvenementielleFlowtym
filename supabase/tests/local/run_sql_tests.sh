@@ -27,3 +27,6 @@ echo "$out" | grep -q "SUPERSEDED_VERSIONS_OK"
 out=$(psql -v ON_ERROR_STOP=1 -q -At -d "${DB}" -f supabase/tests/event_suggestion_publication.sql)
 echo "$out"
 echo "$out" | grep -q "EVENT_SUGGESTION_PUBLICATION_OK"
+out=$(psql -v ON_ERROR_STOP=1 -q -At -d "${DB}" -f supabase/tests/multi_hotel_isolation.sql 2>&1)
+echo "$out"
+echo "$out" | grep -q "MULTI_HOTEL_ISOLATION_OK"

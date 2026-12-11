@@ -89,6 +89,13 @@ const err = (status: number, code: string, message: string, extra: Record<string
   ({ status, body: { ok: false, apiVersion: API_VERSION, error: code, message, ...extra } });
 
 const MANAGER_ROLES = ["super_admin", "admin", "revenue_manager"];
+/**
+ * Rôle du compte technique n8n / scripts (migration 20261211230000) : dépôt de lots et suivi de
+ * ses propres envois, sur les seuls hôtels rattachés. La base l'impose (RLS) ; ce contrôle évite
+ * des réponses vides trompeuses et donne un refus explicite.
+ */
+export const INTEGRATION_ROLE = "integration";
+const INGEST_ROLES = [...MANAGER_ROLES, INTEGRATION_ROLE];
 const isDate = (v: string | null): v is string => !!v && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v + "T00:00:00Z"));
 
 export async function handleIntegrationApi(req: ApiRequest, ctx: ApiContext): Promise<ApiResponse> {
@@ -111,7 +118,7 @@ export async function handleIntegrationApi(req: ApiRequest, ctx: ApiContext): Pr
   if (req.method === "POST") {
     const ingest = action.match(/^ingest\/([a-z_]+)$/);
     if (!ingest) return err(404, "ROUTE_NOT_FOUND", "Route inconnue");
-    if (!MANAGER_ROLES.includes(ctx.profile.role)) return err(403, "FORBIDDEN", "Droits revenue manager ou administrateur requis");
+    if (!INGEST_ROLES.includes(ctx.profile.role)) return err(403, "FORBIDDEN", "Droits revenue manager, administrateur ou compte d'intégration requis");
     return await ingestRoute(req, ctx, hotel, ingest[1]);
   }
   if (req.method !== "GET") return err(405, "METHOD_NOT_ALLOWED", "Méthode non autorisée");
@@ -139,6 +146,9 @@ export async function handleIntegrationApi(req: ApiRequest, ctx: ApiContext): Pr
     return ok({ hotelId: hotel.id, asOf: now.toISOString(), feeds: summarizeFeeds(jobs, now), basedOnLastJobs: jobs.length });
   }
   if (action === "reconciliation") {
+    // Le rapprochement lit des données (tarifs Lighthouse, réservations de toutes sources) hors du
+    // périmètre du compte d'intégration : la RLS les lui masque, le rapport serait faux.
+    if (ctx.profile.role === INTEGRATION_ROLE) return err(403, "FORBIDDEN", "Le rapprochement est réservé aux utilisateurs de l'hôtel");
     const from = req.searchParams.get("from"), to = req.searchParams.get("to");
     if (!isDate(from) || !isDate(to) || from > to) return err(400, "INVALID_RANGE", "from et to obligatoires (AAAA-MM-JJ)");
     const days = (Date.parse(to) - Date.parse(from)) / 86_400_000;
@@ -236,6 +246,9 @@ async function ingestRoute(req: ApiRequest, ctx: ApiContext, hotel: ApiHotel, da
     })).id;
   } catch (e) {
     if ((e as { code?: string }).code === "23505") return err(409, "IN_PROGRESS", "Un envoi identique vient d'être reçu ; réessayer plus tard");
+    if (/RATE_LIMITED/.test(e instanceof Error ? e.message : String(e))) {
+      return err(429, "RATE_LIMITED", "Trop d'envois en 10 minutes pour ce compte ; regrouper les lignes (5 000 par lot) et réessayer plus tard", { retryAfterSeconds: 600 });
+    }
     throw e;
   }
 
