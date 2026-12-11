@@ -404,4 +404,4 @@ Environnement : identique au §14. Fichier réel lu en local uniquement ; rien n
 - Suite complète : **233/233**, `tsc --noEmit` sans erreur. `deno check` de la route : en CI seulement (Deno absent du conteneur).
 - Rendu du panneau (React, rendu serveur local sur l'export réel) : s'affiche sans erreur ; aucun test navigateur.
 - Passage sur l'export réel : chiffres agrégés dans `docs/EXPECTED_ON_THE_BOOKS.md` §3. Aucune validation : pas de nuit passée, donc pas de backtest. La prévision des nuits du 15 au 24/12 y est consignée pour un contrôle hors échantillon.
-
+- Rapport Topsys PDF (11/12) : lecture locale ponctuelle par coordonnées, chambres typées occupées = 45 − « Libres » sur 28 nuits sur 28. Aucun code produit, aucun test : ce n'est pas un import.

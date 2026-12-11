@@ -130,6 +130,9 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Sur l'export réel : nuit du 21/12, 207 chambres brutes → 33,8 attendues (en plafond) ; Agoda porte 119 des 207 et 45 des 67 annulations à 1-4 jours de l'arrivée. Biais majeur déclaré : taux des tranches courtes mesurés sur 4 jours d'arrivées en pleine vague, probablement trop pessimistes pour janvier-mars.
 - Correctif : canal du modèle D-EDGE = « Partenaire de distribution ». Le moteur lit toujours le carnet brut (branchement seulement après backtest). Leviers par canal listés comme hypothèses.
 
+### 11/12/2026 (nuit) — Rapport Topsys « NUMEROS » (PDF)
+- Planning chambres Topsys 11/12-07/01, lu hors produit (coordonnées des caractères), contrôlé 28/28 nuits contre la ligne « Libres ». 21/12 : 21 chambres réelles occupées au PMS, 24 lignes fictives, 207 actives D-EDGE, 33,8 attendues. Occupation réelle 15-31/12 : 46,8 %. PDF non importable de façon fiable (noms, aucun identifiant) : demander l'export Excel/CSV. `docs/REAL_EXPORTS_VALIDATION.md` §6.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.

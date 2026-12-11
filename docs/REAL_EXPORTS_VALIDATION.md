@@ -140,3 +140,62 @@ l'autre.
    tarifs concurrents n'existe que si FLOWTYM le constitue.
 6. **Budget** mensuel (nuitées, ADR, CA).
 7. La base des montants D-EDGE (TTC ? commission incluse ?) et la liste des plans nets.
+
+## 6. Rapport Topsys « NUMEROS » (planning chambres), reçu le 11/12/2026
+
+**Ce que c'est.** PDF de 3 pages produit par Topsys v8.5.72, imprimé le 11/12/2026 à 17:59 :
+planning chambre par chambre du 11/12/2026 au 07/01/2027 (28 nuits). Chaque ligne est une
+chambre, chaque séjour une barre portant le **nom du client** (donnée personnelle : jamais
+recopiée, fichier jamais versionné). En tête : une ligne « Libres » (chambres libres par nuit),
+« Lib-Allot » (identique), des lignes « Saisons », « Prix-réf. » (71 partout) et « Scénarios »
+sans valeur exploitable. Aucune référence de réservation, aucun canal, aucun tarif, aucun montant.
+
+**Lignes.** 44 chambres typées (DCAD 13, DCLA 13, TCLA 8, DDLX 5, TDLX 2, TRCL 2, TRDL 1) et
+46 lignes « FICT » ou sans type (chambres fictives : non comptées dans « Libres »). La ligne
+« Libres » vaut 45 − chambres typées occupées sur les 28 nuits : une chambre du parc n'apparaît
+pas comme ligne (non expliqué).
+
+**Lecture.** Faite hors produit, en local, par les coordonnées des caractères du PDF (colonnes
+de dates à pas constant). Contrôle interne : chambres typées occupées = 45 − « Libres » sur les
+**28 nuits sur 28**. Agrégats seulement.
+
+| Nuit | Chambres réelles occupées (PMS) | Lignes fictives occupées | D-EDGE actives (export 22:41) | D-EDGE attendues |
+|---|---:|---:|---:|---:|
+| 11/12 | 35 | 0 | 13 | 13 |
+| 15/12 | 24 | 0 | 49 | 16,9 |
+| 18/12 | 19 | 6 | 94 | 20,1 |
+| 21/12 | 21 | 24 | 207 | 33,8 |
+| 24/12 | 21 | 29 | 202 | 31,3 |
+| 28/12 | 19 | 21 | 129 | 19,7 |
+| 31/12 | 12 | 19 | 94 | 13,7 |
+| 03/01 | 5 | 17 | 70 | 10,1 |
+| 07/01 | 4 | 9 | 57 | 7,7 |
+
+Du 15/12 au 07/01 (24 nuits ; les 11-14/12 sont écartées car l'export D-EDGE ne contient pas les
+séjours arrivés avant le 11/12) : 376 nuitées réelles au PMS, 394 sur lignes fictives,
+**2 854 actives sur D-EDGE**, 468 attendues par le carnet attendu. Occupation réelle PMS
+15-31/12 : 46,8 % ; 01-07/01 : 12 %.
+
+**Ce que cela dit, et ne dit pas.**
+- L'écart D-EDGE moins PMS (environ 2 480 nuitées, lignes fictives exclues) mesure les
+  réservations que l'hôtel n'a pas mises en chambre. Il dépasse largement les seuls séjours de
+  7 nuits : le 21/12, D-EDGE compte encore 78 chambres actives hors séjours de 7 nuits pour
+  21 chambres réelles occupées au PMS.
+- Le carnet attendu (33,8 le 21/12) est au-dessus des chambres réelles du PMS (21), alors que le
+  PMS contient aussi des réservations hors D-EDGE : soit le carnet attendu est trop optimiste,
+  soit le tri manuel écarte des réservations qui viendront. Impossible à trancher sans
+  rapprochement réservation par réservation.
+- Les lignes fictives (jusqu'à 29 chambres le 24/12, séjours souvent longs : 13 à 18 nuits pour
+  11 des 33 séjours complets visibles) : leur rôle est inconnu (réservations suspectes saisies
+  à part ? non affectées ? groupes ?). Question posée à l'exploitant.
+- Lighthouse : avec 21 chambres réelles sur 45 le 21/12 et un tarif déjà 21,5 % sous la médiane
+  du compset en décembre, l'hôtel est réellement à moitié vide en fin d'année. Rien dans ces
+  données ne mesure l'effet d'une baisse de prix (aucune élasticité observée).
+
+**Import produit : non.** Ce PDF n'est pas importable de façon fiable : mise en page dépendante
+de la version Topsys, noms de clients mêlés aux occupations, aucun identifiant de réservation
+pour le rapprochement, convention de dessin (« > » = dernière nuit) déduite et non documentée.
+La lecture ci-dessus est un contrôle ponctuel, pas un parseur. À demander en Excel ou CSV :
+la liste des réservations Topsys (référence, référence canal, canal, dates, chambres, statut,
+montant, sans nom) et l'état d'occupation journalier.
+
