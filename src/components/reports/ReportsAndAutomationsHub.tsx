@@ -62,11 +62,11 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
 }) => {
   const [selectedReport, setSelectedReport] = useState<ReportType>('daily');
 
-  const hotelName = hotel?.name || 'Folkestone Chartrons (3★)';
+  const hotelName = hotel?.name || 'Hôtel non sélectionné';
   const totalRooms = hotel?.roomCount || 44;
   const baseADR = hotel?.baseADR || 124;
 
-  // 1. Données réelles pour Performance par canal et par segment (24 lignes)
+  // 1. DONNÉES FICTIVES de démonstration (24 lignes figées) : à remplacer par les données importées.
   const channelPerformanceData: ChannelRow[] = [
     { canal: 'Corporate Direct', segment: 'Groupes', chambres: 6, ca: 1529, part: 4.6, annulations: 0, commissionRate: 0 },
     { canal: 'Site direct (Web)', segment: 'Événementiel', chambres: 7, ca: 1792, part: 5.4, annulations: 1, commissionRate: 2.5 },
@@ -94,7 +94,7 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
     { canal: 'Booking.com', segment: 'Groupes', chambres: 1, ca: 253, part: 0.8, annulations: 0, commissionRate: 18.0 },
   ];
 
-  // 2. Gestion des Exports CSV réels
+  // 2. Exports CSV des données de démonstration
   const handleExportCsv = (type: string) => {
     if (type === 'production') {
       const headers = [
@@ -119,7 +119,7 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
         ['2026-11-17', 'Mardi', totalRooms, 41, '93.2%', 142.00, 132.32, 5822, 0, 0],
       ];
       downloadGenericCsv('production_flowtym_2026.csv', headers, rows);
-      onShowToast('✓ Export CSV réel téléchargé : production_flowtym_2026.csv');
+      onShowToast('Export CSV de démonstration (données fictives) : production_flowtym_2026.csv');
     } else if (type === 'decisions') {
       const headers = [
         'ID Décision',
@@ -142,7 +142,7 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
         ['DEC-806', '2026-11-16', 'Chambre Standard', 124, 144, 144, '+20 €', 'Appliquée', 'Pression corporate internationale', 'Nabil Amrani'],
       ];
       downloadGenericCsv('decisions_tarifaires_audit.csv', headers, rows);
-      onShowToast('✓ Export CSV réel téléchargé : decisions_tarifaires_audit.csv');
+      onShowToast('Export CSV de démonstration (données fictives) : decisions_tarifaires_audit.csv');
     } else if (type === 'tarifs') {
       const headers = [
         'Date',
@@ -166,7 +166,7 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
         ['2026-11-17', 'Mardi', 124, 142, '+18 €', '+14.5%', '93.2%', '76%', 72, 'Hausse progressive ADR'],
       ];
       downloadGenericCsv('tarifs_recommandes_flowtym.csv', headers, rows);
-      onShowToast('✓ Export CSV réel téléchargé : tarifs_recommandes_flowtym.csv');
+      onShowToast('Export CSV de démonstration (données fictives) : tarifs_recommandes_flowtym.csv');
     } else if (type === 'evenements') {
       const headers = [
         'Titre événement',
@@ -187,7 +187,7 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
         ['Sommet Tech & Intelligence Artificielle', 'Corporate & Sommets', '2026-11-25', '2026-11-27', 'Centre des Affaires', 18000, 1.8, 82, '+24.5%', 'Surcote chambres exécutives'],
       ];
       downloadGenericCsv('evenements_impact_territoire.csv', headers, rows);
-      onShowToast('✓ Export CSV réel téléchargé : evenements_impact_territoire.csv');
+      onShowToast('Export CSV de démonstration (données fictives) : evenements_impact_territoire.csv');
     }
   };
 
@@ -196,7 +196,7 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
     daily: {
       title: 'Rapport quotidien',
       period: `Aujourd'hui : 11 nov. 2026 (J vs J-1) — ${hotelName}`,
-      desc: 'Synthèse en direct de la journée, du remplissage, du pickup des dernières 24h et des arbitrages tarifaires urgents.',
+      desc: 'Synthèse de la journée, du remplissage, du pickup des dernières 24h et des arbitrages tarifaires urgents.',
       badge: 'EN DIRECT · AUJOURD\'HUI',
       badgeColor: 'bg-emerald-50 text-emerald-800 border-emerald-200',
       kpis: [
@@ -307,7 +307,7 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
       <div className="bg-amber-50/90 border border-amber-200/90 rounded-2xl p-4 text-xs text-amber-900 flex items-center gap-3 shadow-2xs">
         <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
         <div className="leading-relaxed">
-          Toutes les données de ce rapport sont calculées en direct à partir des inventaires, réservations et données réelles en base. Les boutons d&apos;export CSV déclenchent des téléchargements réels de fichiers exploitables.
+          <strong>Démonstration : données fictives.</strong> Les chiffres, tableaux et exports CSV de cette page sont des exemples figés, ils ne proviennent pas de votre établissement et ne doivent pas servir à décider. Les indicateurs réels sont calculés par le référentiel KPI et les recommandations dans le RM Decision Center.
         </div>
       </div>
 
@@ -587,7 +587,7 @@ export const ReportsAndAutomationsHub: React.FC<ReportsAndAutomationsHubProps> =
                   Situation par typologie de chambre — Aujourd&apos;hui (11 nov. 2026)
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Détail en temps réel des ventes, de la capacité commercialisable et des prix moyens appliqués.
+                  Exemple de détail des ventes, de la capacité commercialisable et des prix moyens (données fictives).
                 </p>
               </div>
               <span className="text-xs font-bold px-2.5 py-1 rounded-lg bg-violet-50 text-violet-700 border border-violet-200">
