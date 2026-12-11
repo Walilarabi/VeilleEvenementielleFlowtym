@@ -14,7 +14,7 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 | Phase | État | Référence |
 |---|---|---|
 | 1. Récupération Google AI Studio et consolidation | **Socle établi, récupération partielle** | `docs/GOOGLE_AI_STUDIO_RECOVERY.md` |
-| 2. Audit produit exhaustif | Non commencé | |
+| 2. Audit produit exhaustif | **Fait (11/12), 12 écrans, données synthétiques locales ; 9 écrans corrigés, priorités design listées** | `docs/PRODUCT_AUDIT.md` |
 | 3. Design premium | Non commencé | |
 | 4. Moteur de recommandation | **Refondu (pricing_v3_room_type, 11/12), validé sur synthétique uniquement** | `docs/RECOMMENDATION_ENGINE.md` |
 | 5–7. Recherche connectivité Lighthouse, D-EDGE, PMS | **Fait (documentaire, 11/12)** | `docs/LIGHTHOUSE_INTEGRATION.md`, `docs/DEDGE_INTEGRATION.md`, `docs/PMS_INTEGRATION_MATRIX.md` |
@@ -70,12 +70,18 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Ouvert : la prévision baseline ignore le carnet (elle a prévu 61 % sur des dates déjà à 82 % d'OTB dans le harnais du fil d'audit) ; un plancher au carnet ou un modèle pickup additif est nécessaire.
 - Détail : `docs/IMPORTED_DATA_IN_ENGINE.md`, tests `docs/TEST_REPORT.md` §6.
 
+### 11/12/2026 — Phase 2 (audit produit page par page)
+- Harnais local complet : PostgreSQL 16 + toutes les migrations, PostgREST, Edge Function servie par Deno, Vite ; données synthétiques étiquetées ; parcours Playwright des 12 écrans (RM et lecteur, 1440/1280/390 px).
+- Trouvé côté API et corrigé par le fil moteur : routes GET en 404 (aucune recommandation affichable), génération en échec (jointure ambiguë), compteur « générées » faux, doublons de version, réalisé importé ignoré.
+- Corrigé côté écrans : débordement horizontal sur toutes les pages, Décisions RM ajouté au menu, en-tête Pricing (faux badge « connectés », 45 ch. et Folkestone codés en dur, date figée), fiche hôtel vide qui effaçait catégorie et capacité, Prévisions reconstruite sur l'API, Rapports et Vacances scolaires reconstruits sur le réalisé réel (chiffres inventés retirés), onglet « Recommandations IA » mort retiré, libellés TO heuristique.
+- Reste : Flowboard sans indicateurs RMS, configuration moteur en JSON brut, doublons d'écrans ; voir `docs/PRODUCT_AUDIT.md` §5.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
 2. **Ingestion des données réelles** de Folkestone Opéra (planning Topsys, Lighthouse, puis D-EDGE réservations) dans un environnement Supabase isolé (branche ou preprod), pour disposer enfin de données exploitables.
 3. ~~Moteur de recommandation~~ : **refondu le 11/12**. Restent : calibrage sur l'historique réel (courbe de montée en charge, échelles), suppression du second moteur `predictiveRevenueEngine.ts`, reconstruction de la page Rapports sur les données importées.
-4. **Audit produit page par page** (phase 2) avec captures, en partant de ce socle.
+4. ~~Audit produit page par page~~ : **fait le 11/12** ; suite = priorités design de `docs/PRODUCT_AUDIT.md` §5 (Flowboard cockpit RMS en premier).
 5. **Connectivity Hub** et page connectivité : reprendre l'UI des connecteurs de `main` sans leurs états simulés.
 
 ## Actions humaines en attente

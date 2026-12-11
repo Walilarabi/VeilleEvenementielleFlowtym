@@ -153,3 +153,21 @@ Ce que couvrent les 19 tests : choix de la source de référence (PMS, D-EDGE se
 7. **`performance-summary` ignorait l'historique réalisé importé** (« aucune source » malgré 365 jours importés) : bloc `realised`.
 
 Non vérifié : formats réels Topsys et D-EDGE, projet Supabase réel, et le bloc `realised` contre PostgREST (ajouté après le passage du harnais). Aucun test supprimé ni désactivé.
+
+## 7. Audit produit page par page (11/12/2026)
+
+Exécuté localement sur données **synthétiques** (hôtel « Hôtel Synthétique Démo »), harnais hors dépôt : PostgreSQL 16 + toutes les migrations, PostgREST 12.2.12, Edge Function `revenue-api` du dépôt servie par Deno 2.9.9 (authentification émulée), Vite. Aucun appel au Supabase réel.
+
+| Contrôle | Résultat |
+|---|---|
+| `npm test` | 111/111 réussis (dont tests du fil moteur) |
+| `tsc --noEmit`, `npm run build` | OK |
+| Parcours Playwright des 12 écrans, rôle revenue manager | Aucune erreur console, aucune réponse HTTP ≥ 400 |
+| Largeur de défilement = largeur d'écran | 12/12 écrans à 1440, 1280 et 390 px (avant : 1610 px à 1440 px sur tous les écrans) |
+| Rapports, 30 derniers jours | 693 nuitées / 1 200, TO 57,75 %, ADR 151,85 €, RevPAR 87,69 € : identiques au contrôle SQL et à la réponse API |
+| Vacances scolaires, Toussaint 2026 | TO 51,3 %, ADR 140,36 € : identiques au SQL |
+| Prévisions | 4 méthodes × 60 dates calculées via `forecasts/baseline` ; rôle lecteur : « Lecture seule », pas de bouton de calcul |
+| Fiche hôtel | Formulaire pré-rempli (nom, ville, pays, adresse, 4 étoiles, 40 chambres) |
+| API revérifiée après correctifs du fil moteur (`a93ed1a`, `900f1c9`, `9938fa4`) | GET recommandations : 200 ; GET événements : 3 ; génération : 90 enregistrées = 90 cellules ; doublons de version : 90 expirées ; `performance-summary` : réalisé lu |
+
+Non vérifié : Supabase réel, données réelles, tablette écran par écran, lecteur d'écran. Aucun test n'a été supprimé ni désactivé.

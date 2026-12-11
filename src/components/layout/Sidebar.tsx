@@ -14,6 +14,7 @@ import {
   Sparkles,
   MapPin,
   CalendarRange,
+  ClipboardCheck,
 } from 'lucide-react';
 
 export type NavTab =
@@ -61,64 +62,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   onLogout,
   userInitials = 'NA',
-  userName = 'Nabil Amrani',
+  userName = '',
 }) => {
+  // Ordre du menu = ordre de travail quotidien du revenue manager : situation, décisions,
+  // tarifs, prévision, puis contexte marché, données et administration.
   const navItems: NavItem[] = [
-    {
-      id: 'flowboard',
-      label: 'Flowboard',
-      icon: LayoutGrid,
-    },
-    {
-      id: 'market',
-      label: 'Analyse du marché',
-      icon: Gauge,
-    },
-    {
-      id: 'pricing',
-      label: 'Pricing Intelligent',
-      icon: SlidersHorizontal,
-    },
-    {
-      id: 'planning',
-      label: 'Planning tarifaire',
-      icon: CalendarRange,
-    },
-    {
-      id: 'calendar',
-      label: 'Veille Événementielle',
-      icon: Calendar,
-    },
-    {
-      id: 'geo',
-      label: 'Veille géographique',
-      icon: MapPin,
-    },
-    {
-      id: 'forecast',
-      label: 'Demand Forecast',
-      icon: TrendingUp,
-    },
-    {
-      id: 'sources',
-      label: 'Données & Inventaire',
-      icon: Database,
-    },
-    {
-      id: 'connectivity',
-      label: 'Connectivité',
-      icon: Zap,
-    },
-    {
-      id: 'reports',
-      label: 'Reports',
-      icon: FileText,
-    },
-    {
-      id: 'settings',
-      label: 'Paramètres & Profil',
-      icon: Users,
-    },
+    { id: 'flowboard', label: 'Flowboard', icon: LayoutGrid },
+    { id: 'opportunities', label: 'Décisions RM', icon: ClipboardCheck },
+    { id: 'pricing', label: 'Pricing Intelligent', icon: SlidersHorizontal },
+    { id: 'planning', label: 'Planning tarifaire', icon: CalendarRange },
+    { id: 'forecast', label: 'Prévisions de demande', icon: TrendingUp },
+    { id: 'market', label: 'Analyse du marché', icon: Gauge },
+    { id: 'calendar', label: 'Veille Événementielle', icon: Calendar },
+    { id: 'geo', label: 'Veille géographique', icon: MapPin },
+    { id: 'sources', label: 'Données & Inventaire', icon: Database },
+    { id: 'connectivity', label: 'Connectivité', icon: Zap },
+    { id: 'reports', label: 'Rapports', icon: FileText },
+    { id: 'settings', label: 'Paramètres & Profil', icon: Users },
   ];
 
   return (

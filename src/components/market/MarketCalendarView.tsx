@@ -666,16 +666,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
             }`}
           >
             <Users className="w-4 h-4" />
-            <span>Impact Historique Vacances Scolaires & Segments</span>
-            <span
-              className={`text-[10px] px-2 py-0.5 rounded-full font-bold uppercase tracking-wider ${
-                activeMarketSubTab === 'school_holidays'
-                  ? 'bg-white/20 text-white'
-                  : 'bg-violet-100 text-violet-800'
-              }`}
-            >
-              Nouveau
-            </span>
+            <span>Vacances scolaires : réalisé de l’hôtel</span>
           </button>
 
           <button
@@ -936,7 +927,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-violet-800 flex items-center gap-1.5">
                 <Percent className="w-3.5 h-3.5 text-violet-600" />
-                TO Prévisionnel
+                TO indicatif (heuristique)
               </span>
               <span className="text-xs text-violet-600 font-semibold">{currentHotel.name}</span>
             </div>
@@ -944,7 +935,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
               {combinedAvgTO}%
             </div>
             <div className="text-[11px] text-violet-700 mt-1">
-              Moyenne estimée sur les 3 mois consécutifs
+              Déduit des seuls événements, sans le carnet de l’hôtel : ce n’est pas une prévision
             </div>
           </div>
         </div>
@@ -1008,7 +999,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
               className="text-xs font-semibold text-violet-700 hover:text-violet-900 hover:underline cursor-pointer flex items-center gap-1"
             >
               <Clock className="w-3.5 h-3.5" />
-              <span>Aujourd'hui (Nov. 2026 - Janv. 2027)</span>
+              <span>Revenir à aujourd'hui</span>
             </button>
           </div>
         </div>
@@ -1471,7 +1462,7 @@ export const MarketCalendarView: React.FC<MarketCalendarViewProps> = ({
                     yAxisId="right"
                     type="monotone"
                     dataKey="occupancy"
-                    name="TO Prévisionnel"
+                    name="TO indicatif (heuristique)"
                     stroke="#7c3aed"
                     strokeWidth={2}
                     strokeDasharray={chartViewMode === 'bars-combo' ? '4 4' : undefined}

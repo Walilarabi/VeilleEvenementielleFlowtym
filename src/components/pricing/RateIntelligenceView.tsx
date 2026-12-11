@@ -205,10 +205,10 @@ export const RM_COLUMN_DEFINITIONS: ColumnDefinition[] = [
 
   // D-EDGE Planning & Réservations
   { id: 'pickup', colNumber: '10', name: 'Pickup 24h (J-1)', group: 'dedge', groupLabel: 'D-EDGE Planning & Réservations', description: 'Accélération des réservations sur les dernières 24h', defaultVisible: true },
-  { id: 'dispo', colNumber: '11', name: 'Disponibilité (Stock)', group: 'dedge', groupLabel: 'D-EDGE Planning & Réservations', description: 'Chambres restantes à vendre sur la capacité totale de 45 ch.', defaultVisible: true },
+  { id: 'dispo', colNumber: '11', name: 'Disponibilité (Stock)', group: 'dedge', groupLabel: 'D-EDGE Planning & Réservations', description: 'Chambres restantes à vendre sur la capacité totale de l’hôtel', defaultVisible: true },
   { id: 'occ', colNumber: '12', name: 'Occupation OTB (%)', group: 'dedge', groupLabel: 'D-EDGE Planning & Réservations', description: 'Taux de remplissage actuel de l\'hôtel', defaultVisible: true },
   { id: 'adr', colNumber: '13', name: 'ADR Net Réalisé', group: 'dedge', groupLabel: 'D-EDGE Planning & Réservations', description: 'Prix moyen net hébergement des nuitées acquises', defaultVisible: true },
-  { id: 'revpar', colNumber: '14', name: 'RevPAR (45 ch.)', group: 'dedge', groupLabel: 'D-EDGE Planning & Réservations', description: 'Revenu par chambre disponible rapporté strictement à 45 chambres', defaultVisible: true },
+  { id: 'revpar', colNumber: '14', name: 'RevPAR', group: 'dedge', groupLabel: 'D-EDGE Planning & Réservations', description: 'Revenu par chambre disponible rapporté à la capacité de l’hôtel', defaultVisible: true },
   { id: 'lead_time', colNumber: '15', name: 'Lead Time', group: 'dedge', groupLabel: 'D-EDGE Planning & Réservations', description: 'Fenêtre d\'anticipation d\'achat dominante', defaultVisible: true },
 
   // Décision Revenue Management
@@ -465,6 +465,27 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
   const [isGeneratingApiRecommendations, setIsGeneratingApiRecommendations] = useState(false);
   const [savingDecisionId, setSavingDecisionId] = useState<string | null>(null);
   const [apiRecommendationError, setApiRecommendationError] = useState<string | null>(null);
+
+  // État réel des sources affiché dans l'en-tête (remplace un badge « connecté » et une date codés en dur).
+  const [sourceStatus, setSourceStatus] = useState<{ activeConnections: number; competitors: number; lastCompetitorObservation: string | null } | null>(null);
+  useEffect(() => {
+    if (!supabase || !hotel?.id) return;
+    let active = true;
+    (async () => {
+      const [connections, competitors, lastObservation] = await Promise.all([
+        supabase.from('integration_connections').select('id', { count: 'exact', head: true }).eq('hotel_id', hotel.id).eq('connection_status', 'active'),
+        supabase.from('competitor_hotels').select('id', { count: 'exact', head: true }).eq('hotel_id', hotel.id).eq('is_active', true),
+        supabase.from('lighthouse_rate_observations').select('observed_at').eq('hotel_id', hotel.id).order('observed_at', { ascending: false }).limit(1),
+      ]);
+      if (!active) return;
+      setSourceStatus({
+        activeConnections: connections.error ? 0 : connections.count ?? 0,
+        competitors: competitors.error ? 0 : competitors.count ?? 0,
+        lastCompetitorObservation: lastObservation.error ? null : (lastObservation.data?.[0]?.observed_at ?? null),
+      });
+    })();
+    return () => { active = false; };
+  }, [supabase, hotel?.id]);
 
   const enrichApiRecommendations = async (client: any, hotelId: string, rows: PersistedRMRecommendation[]) => {
     const [roomTypesResult, ratePlansResult] = await Promise.all([
@@ -1024,7 +1045,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
 
           {/* Sub-Navigation & Actions */}
           <div className="flex flex-wrap items-center gap-2.5">
-            <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-1 rounded-xl text-xs font-bold">
+            <div className="flex max-w-full items-center overflow-x-auto bg-slate-100 dark:bg-slate-800 p-1 rounded-xl text-xs font-bold">
               <button
                 onClick={() => setActiveSubTab('grid')}
                 className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer flex items-center gap-1.5 ${
@@ -1134,19 +1155,26 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
             <span className="flex items-center gap-1.5 font-bold text-slate-900">
               <Building className="w-3.5 h-3.5 text-violet-600" />
               <span>{hotel.name}</span>
-              <span className="text-slate-400 font-normal">({hotel.roomCount || HOTEL_TOTAL_ROOMS} ch. • {hotel.city})</span>
+              <span className="text-slate-400 font-normal">({hotel.roomCount ? `${hotel.roomCount} ch.` : 'capacité non renseignée'} • {hotel.city})</span>
             </span>
             <span className="text-slate-300">|</span>
-            <span className="flex items-center gap-1.5 text-emerald-700 font-semibold bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span>D-EDGE CRS & Lighthouse Connectés (5 concurrents directs suivis)</span>
-            </span>
+            {sourceStatus && (sourceStatus.activeConnections > 0 ? (
+              <span className="flex items-center gap-1.5 text-emerald-700 font-semibold bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                <span>{sourceStatus.activeConnections} connexion(s) active(s) · {sourceStatus.competitors} concurrent(s) suivi(s)</span>
+              </span>
+            ) : (
+              <span className="flex items-center gap-1.5 text-slate-600 font-semibold bg-slate-50 px-2 py-0.5 rounded-md border border-slate-200">
+                <span className="w-2 h-2 rounded-full bg-slate-400" />
+                <span>Aucune connexion API active · données issues des imports · {sourceStatus.competitors} concurrent(s) suivi(s)</span>
+              </span>
+            ))}
           </div>
 
           <div className="flex items-center gap-3 text-[11px] text-slate-500">
-            <span>Date d’observation : <strong>04 novembre 2026</strong></span>
+            <span>Dernier relevé concurrentiel : <strong>{sourceStatus?.lastCompetitorObservation ? new Date(sourceStatus.lastCompetitorObservation).toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'short' }) : 'aucun'}</strong></span>
             <span>•</span>
-            <span className="text-violet-700 font-bold">Capacité Totale : {HOTEL_TOTAL_ROOMS} chambres</span>
+            <span className="text-violet-700 font-bold">Capacité totale : {hotel.roomCount ? `${hotel.roomCount} chambres` : 'non renseignée'}</span>
           </div>
         </div>
       </div>
@@ -1168,21 +1196,6 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
         <LighthouseCompetitiveIntelligenceView
           hotel={hotel}
           onShowToast={onShowToast}
-          onApplyRecommendationToRMS={(dateStr, rate, reason) => {
-            const matched = records.find((r) => r.dateStr === dateStr);
-            const targetRecId = matched ? matched.id : `rec-${dateStr}`;
-            modifyRateSuggestion(
-              hotel.id,
-              targetRecId,
-              rate,
-              1,
-              'custom',
-              `Recommandation Veille Concurrentielle Lighthouse : ${reason}`,
-              'Wali Larabi'
-            );
-            setRecords(getRateIntelligenceRecords(hotel.id));
-            onShowToast(`✓ Tarif conseillé de ${rate}€ validé et enregistré pour le ${dateStr}`);
-          }}
         />
       ) : activeSubTab === 'grid' ? (
         <>
@@ -1258,7 +1271,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                             <details className="mt-2 text-left">
                               <summary className="cursor-pointer text-[10px] font-semibold text-violet-700">Voir les preuves et les facteurs</summary>
                               <div className="mt-2 space-y-1 rounded-lg bg-slate-50 p-2 text-[10px] text-slate-600 dark:bg-slate-950 dark:text-slate-300">
-                                {recommendation.evidence?.marketDemand && <><p>Demande marché : {recommendation.evidence.marketDemand.index ?? '—'}/100 · {recommendation.evidence.marketDemand.sourceChannel} · LOS {recommendation.evidence.marketDemand.los ?? '—'} · {recommendation.evidence.marketDemand.guests ?? '—'} personne(s)</p><p>Évolution de la demande Lighthouse (valeurs source) : J-1 {recommendation.evidence.marketDemand.evolution1d ?? '—'} · J-3 {recommendation.evidence.marketDemand.evolution3d ?? '—'} · J-7 {recommendation.evidence.marketDemand.evolution7d ?? '—'}</p><p>Prix le plus bas Folkestone relevé sur ce canal : {recommendation.evidence.marketDemand.hotelLowestRate ?? '—'} · Statut : {recommendation.evidence.marketDemand.hotelAvailabilityStatus ?? '—'}</p><p>Rang marché : {recommendation.evidence.marketDemand.hotelMarketRank ?? '—'}/{recommendation.evidence.marketDemand.hotelMarketRankTotal ?? '—'} · Disponibles : {recommendation.evidence.marketDemand.totalAvailableHotels ?? '—'} · Épuisés : {recommendation.evidence.marketDemand.totalSoldOutHotels ?? '—'}</p><p>Plage de prix du panel Lighthouse : {recommendation.evidence.marketDemand.lighthouseCompsetMin ?? '—'} – {recommendation.evidence.marketDemand.lighthouseCompsetMax ?? '—'} · Moyenne : {recommendation.evidence.marketDemand.lighthouseCompsetAverage ?? '—'}</p></>}
+                                {recommendation.evidence?.marketDemand && <><p>Demande marché : {recommendation.evidence.marketDemand.index ?? '—'}/100 · {recommendation.evidence.marketDemand.sourceChannel} · LOS {recommendation.evidence.marketDemand.los ?? '—'} · {recommendation.evidence.marketDemand.guests ?? '—'} personne(s)</p><p>Évolution de la demande Lighthouse (valeurs source) : J-1 {recommendation.evidence.marketDemand.evolution1d ?? '—'} · J-3 {recommendation.evidence.marketDemand.evolution3d ?? '—'} · J-7 {recommendation.evidence.marketDemand.evolution7d ?? '—'}</p><p>Prix le plus bas de l'hôtel relevé sur ce canal : {recommendation.evidence.marketDemand.hotelLowestRate ?? '—'} · Statut : {recommendation.evidence.marketDemand.hotelAvailabilityStatus ?? '—'}</p><p>Rang marché : {recommendation.evidence.marketDemand.hotelMarketRank ?? '—'}/{recommendation.evidence.marketDemand.hotelMarketRankTotal ?? '—'} · Disponibles : {recommendation.evidence.marketDemand.totalAvailableHotels ?? '—'} · Épuisés : {recommendation.evidence.marketDemand.totalSoldOutHotels ?? '—'}</p><p>Plage de prix du panel Lighthouse : {recommendation.evidence.marketDemand.lighthouseCompsetMin ?? '—'} – {recommendation.evidence.marketDemand.lighthouseCompsetMax ?? '—'} · Moyenne : {recommendation.evidence.marketDemand.lighthouseCompsetAverage ?? '—'}</p></>}
                                 <p>Chambres OTB : {recommendation.evidence?.roomsOtb ?? '—'} · Stock PMS : {recommendation.evidence?.roomsAvailablePms ?? '—'} · Capacité typologie : {recommendation.evidence?.roomType?.roomsCount ?? '—'}</p><p>Capacité totale hôtel : {recommendation.evidence?.hotelRoomCount ?? '—'} · Somme des typologies : {recommendation.evidence?.totalRoomTypeCapacity ?? '—'} · Toutes renseignées : {recommendation.evidence?.allRoomTypeCountsConfigured ? 'oui' : 'non'}</p>
                                 <p>Lead time : {recommendation.evidence?.leadTimeDays ?? '—'} jours · ADR réservé : {recommendation.evidence?.bookedAdr ?? '—'} · CA réservé : {recommendation.evidence?.bookedRevenue ?? '—'}</p>
                                 <p>Nouvelles réservations : {recommendation.evidence?.newRoomsBooked ?? '—'} · Annulations : {recommendation.evidence?.cancelledRooms ?? '—'} · Annulations cumulées : {recommendation.evidence?.cancellationCount ?? '—'}</p>
@@ -1601,7 +1614,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                     onChange={(e) => setSelectedRoomCategory(e.target.value as RoomCategory)}
                     className="bg-transparent text-slate-700 dark:text-slate-300 font-semibold focus:outline-hidden cursor-pointer"
                   >
-                    <option value="all">Toutes chambres (45 ch.)</option>
+                    <option value="all">Toutes chambres{hotel.roomCount ? ` (${hotel.roomCount} ch.)` : ''}</option>
                     <option value="classique">Classique Double (23 ch.)</option>
                     <option value="superieure">Supérieure (8 ch.)</option>
                     <option value="deluxe_famille">Deluxe / Famille (14 ch.)</option>
@@ -1850,9 +1863,9 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
                   </button>
 
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-600 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200">
-                    <span>Grand Hôtel Folkestone Opéra</span>
+                    <span>{hotel.name}</span>
                     <span className="text-slate-300">•</span>
-                    <span>45 Chambres</span>
+                    <span>{hotel.roomCount ? `${hotel.roomCount} chambres` : 'capacité non renseignée'}</span>
                   </div>
                 </div>
               </div>

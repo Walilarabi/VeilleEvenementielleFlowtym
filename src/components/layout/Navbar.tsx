@@ -142,27 +142,28 @@ export const Navbar: React.FC<NavbarProps> = ({
               <div className="w-1.5 h-1.5 rounded-full bg-white/95" />
             </div>
           </div>
-          <div>
+          <div className="hidden sm:block">
             <div className="flex items-center gap-2">
               <span className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100">Flowtym</span>
               <span className="text-xs font-semibold px-2 py-0.5 rounded bg-violet-100/70 dark:bg-violet-950/80 text-violet-700 dark:text-violet-300 border border-transparent dark:border-violet-800/60">
-                Event Intelligence
+                RMS
               </span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 hidden sm:block">
-              Veille & anticipation de la demande hôtelière
+              Revenue Management &amp; veille de la demande
             </p>
           </div>
         </div>
 
         {/* Center: Hotel Portfolio Selector */}
-        <div className="flex items-center gap-3">
-          <div className="relative flex items-center bg-slate-50 dark:bg-slate-800/90 border border-slate-200/90 dark:border-slate-700 rounded-lg px-3 py-1.5 hover:border-slate-300 dark:hover:border-slate-600 transition-colors">
+        <div className="flex items-center gap-3 min-w-0 flex-1">
+          <div className="relative flex min-w-0 max-w-[360px] items-center bg-slate-50 dark:bg-slate-800/90 border border-slate-200/90 dark:border-slate-700 rounded-lg px-3 py-1.5 hover:border-slate-300 dark:hover:border-slate-600 transition-colors">
             <Building2 className="w-4 h-4 text-violet-600 dark:text-violet-400 mr-2 shrink-0" />
             <select
               value={selectedHotelId}
               onChange={(e) => onSelectHotel(e.target.value)}
-              className="bg-transparent text-xs font-medium text-slate-800 dark:text-slate-100 pr-6 focus:outline-none cursor-pointer appearance-none"
+              aria-label="Établissement affiché"
+              className="min-w-0 w-full truncate bg-transparent text-xs font-medium text-slate-800 dark:text-slate-100 pr-6 focus:outline-none cursor-pointer appearance-none"
             >
               <option value="all">Tous les hôtels (Portfolio Groupe — {hotels.length} établissements)</option>
               {hotels.map((hotel) => (
@@ -175,7 +176,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
 
           {currentHotel && (
-            <div className="hidden lg:flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-800/70 border border-slate-200/60 dark:border-slate-700/70 rounded-lg px-2.5 py-1.5">
+            <div className="hidden 2xl:flex shrink-0 whitespace-nowrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-800/70 border border-slate-200/60 dark:border-slate-700/70 rounded-lg px-2.5 py-1.5">
               <span>Segment: <strong className="text-slate-700 dark:text-slate-200 font-semibold">{currentHotel.segment}</strong></span>
               <span className="text-slate-300 dark:text-slate-600">|</span>
               <span>ADR Base: <strong className="text-slate-700 dark:text-slate-200 font-semibold tabular-nums">{currentHotel.baseADR}€</strong></span>
@@ -184,7 +185,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
 
         {/* Right: Quick Search, Theme Switcher, Fullscreen, Proposals & Profile */}
-        <div className="flex items-center gap-1.5 sm:gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {/* Quick Search / Command Palette button (Ctrl+K) */}
           {onOpenCommandPalette && (
             <button
@@ -218,7 +219,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             ) : (
               <Moon className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
             )}
-            <span className="hidden xl:inline whitespace-nowrap">
+            <span className="hidden 2xl:inline whitespace-nowrap">
               {isDark ? 'Mode Clair' : 'Mode Sombre'}
             </span>
           </button>
@@ -282,6 +283,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           <button
             onClick={onOpenSuggestions}
             title={`${pendingSuggestionsCount} suggestions d'événements à valider`}
+            aria-label={`${pendingSuggestionsCount} suggestions d'événements à valider`}
             className="relative p-2 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
           >
             <Bell className="w-4 h-4" />
@@ -316,7 +318,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             {showProfileMenu && (
               <div className="absolute right-0 mt-2 w-60 bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-200 dark:border-slate-700 p-2 text-xs space-y-1.5 animate-in fade-in z-50">
                 <div className="px-3 py-2 border-b border-slate-100 dark:border-slate-800">
-                  <div className="font-bold text-slate-900 dark:text-slate-100">{user?.name || 'Wali Larabi'}</div>
+                  <div className="font-bold text-slate-900 dark:text-slate-100">{user?.name || 'Utilisateur'}</div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{user?.email || 'wali.larabi@flowtym.com'}</div>
                 </div>
 

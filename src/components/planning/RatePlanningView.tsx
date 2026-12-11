@@ -94,7 +94,7 @@ export const RatePlanningView: React.FC<Props> = ({ hotel, onShowToast, onGoToIm
               </div>
             </div>
           </div>
-          <div className="inline-flex items-center gap-1.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl p-1">
+          <div className="inline-flex max-w-full items-center gap-1.5 overflow-x-auto bg-slate-50 dark:bg-slate-800/60 rounded-xl p-1">
             {tabs.map((t) => (
               <button key={t.id} type="button" onClick={() => setSection(t.id)}
                 className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap ${section === t.id ? 'bg-violet-600 text-white' : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'}`}>

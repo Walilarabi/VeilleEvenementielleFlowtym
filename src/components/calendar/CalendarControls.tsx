@@ -329,10 +329,6 @@ export const CalendarControls: React.FC<CalendarControlsProps> = ({
             <span>Filtres</span>
           </button>
 
-          <div className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200/80 rounded-xl">
-            <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-            <span>Base de démonstration</span>
-          </div>
         </div>
       </div>
 

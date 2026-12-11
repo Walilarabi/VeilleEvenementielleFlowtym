@@ -68,6 +68,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ selectedHotelId, onS
   const [newCompetitor, setNewCompetitor] = useState({ name: '', address: '', stars: '', distanceKm: '' });
 
   const activeHotel = useMemo(() => hotels.find(h => h.id === hotelId) ?? null, [hotels, hotelId]);
+  // Pré-remplit la fiche avec les valeurs enregistrées : sans cela le formulaire s'affichait vide
+  // et un enregistrement effaçait la catégorie et le nombre de chambres.
+  useEffect(() => {
+    if (!activeHotel) return;
+    setHotelProfileForm({
+      name: activeHotel.name ?? '',
+      city: activeHotel.city ?? '',
+      country: activeHotel.country ?? '',
+      address: activeHotel.address ?? '',
+      stars: activeHotel.stars == null ? '' : String(activeHotel.stars),
+      roomCount: activeHotel.room_count == null ? '' : String(activeHotel.room_count),
+    });
+  }, [activeHotel]);
   const configuredRoomTypeCount = roomTypes.filter((room: any) => room.rooms_count !== null && room.rooms_count !== undefined).length;
   const totalConfiguredRoomTypeCapacity = roomTypes.reduce((sum: number, room: any) => sum + (Number(room.rooms_count) || 0), 0);
   const hotelTotalRooms = hotelProfileForm.roomCount === '' ? null : Number(hotelProfileForm.roomCount);

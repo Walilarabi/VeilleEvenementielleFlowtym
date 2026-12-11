@@ -1019,6 +1019,7 @@ export default function App() {
               events={events}
               onSelectEvent={setSelectedEvent}
               onGoToMarket={() => setActiveTab('market')}
+              onGoToImport={() => setActiveTab('sources')}
             />
           )}
 

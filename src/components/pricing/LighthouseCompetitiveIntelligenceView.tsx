@@ -96,6 +96,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
   onShowToast,
   onApplyRecommendationToRMS,
 }) => {
+  const hotelLabel = hotel?.name ?? 'Mon hôtel';
   // Aucune donnée synthétique au démarrage : seules les extractions réellement importées sont affichées.
   const [dataset, setDataset] = useState<LighthouseExtractionDataset>(() => createEmptyLighthouseDataset());
   const [extractionsHistory, setExtractionsHistory] = useState<LighthouseExtractionDataset[]>([]);
@@ -558,7 +559,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
             }`}
           >
             <Building2 className="w-3.5 h-3.5" />
-            <span>2. Positionnement Folkestone vs. Médianes</span>
+            <span>2. Positionnement {hotelLabel} vs. Médianes</span>
           </button>
 
           <button
@@ -574,21 +575,6 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
             <span>3. Tableau de Bord Synthétique & Courbes</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setActiveSubTab('ai_recommendations')}
-            className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 relative ${
-              activeSubTab === 'ai_recommendations'
-                ? 'bg-amber-600 text-white shadow-xs'
-                : 'bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100'
-            }`}
-          >
-            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-            <span>4. Recommandations IA ({marketSummary?.allAiAlerts.length ?? 0})</span>
-            {(marketSummary?.allAiAlerts.length ?? 0) > 0 && (
-              <span className="w-2 h-2 rounded-full bg-rose-500" />
-            )}
-          </button>
         </div>
 
         <span className="text-[11px] text-slate-400 hidden md:inline">
@@ -681,7 +667,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                   <th className="py-3 px-3.5 sticky left-0 bg-slate-50 dark:bg-slate-800/60 z-10 w-32">Date & Jour</th>
                   <th className="py-3 px-3 text-center w-28">Demande Marché</th>
                   <th className="py-3 px-3.5 bg-violet-50/90 dark:bg-violet-950/45 text-violet-900 dark:text-violet-200 border-x border-violet-200 dark:border-violet-800/70 text-center w-48">
-                    Folkestone Opéra ★ (Réf)
+                    {hotelLabel} ★ (Réf)
                   </th>
                   {dataset.records[0]?.competitors.map((comp) => (
                     <th key={comp.id} className="py-3 px-3 text-center min-w-[170px]">
@@ -805,7 +791,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
               <strong>Distinction Essentielle entre les Deux Médianes :</strong>
               <p className="text-[11px] leading-relaxed text-amber-800">
                 1. <strong>Médiane Lighthouse (Officielle)</strong> : Valeur fournie directement dans l’onglet Aperçu de Lighthouse.<br />
-                2. <strong>Médiane recalculée par Flowtym</strong> : Calculée avec rigueur en excluant Folkestone Opéra, les hôtels indisponibles ou épuisés, et les valeurs non numériques.
+                2. <strong>Médiane recalculée par Flowtym</strong> : Calculée avec rigueur en excluant votre hôtel, les hôtels indisponibles ou épuisés, et les valeurs non numériques.
               </p>
             </div>
           </div>
@@ -817,13 +803,13 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                 <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 font-bold uppercase text-[10px] tracking-wider">
                   <th className="py-3 px-3.5 sticky left-0 bg-slate-50 dark:bg-slate-800/60 z-10">Date & Jour</th>
                   <th className="py-3 px-3 text-center">Demande</th>
-                  <th className="py-3 px-3 text-center bg-violet-50 text-violet-900">Folkestone Opéra</th>
+                  <th className="py-3 px-3 text-center bg-violet-50 text-violet-900">{hotelLabel}</th>
                   <th className="py-3 px-3 text-center">Médiane Lighthouse (Off.)</th>
                   <th className="py-3 px-3 text-center font-black text-indigo-900 bg-indigo-50/60">
                     Médiane Flowtym (Recalc.)
                   </th>
                   <th className="py-3 px-3 text-center">Écart Médianes</th>
-                  <th className="py-3 px-3 text-center">Écart Folkestone vs. Médiane</th>
+                  <th className="py-3 px-3 text-center">Écart {hotelLabel} vs. Médiane</th>
                   <th className="py-3 px-3 text-center">Fourchette Compset (Min — Max)</th>
                   <th className="py-3 px-3 text-center">Disponibilité</th>
                   <th className="py-3 px-3 text-center">Rang</th>
@@ -1005,7 +991,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
             {/* C. MON HÔTEL : FOLKESTONE OPÉRA */}
             <div className="bg-white p-5 rounded-3xl border border-violet-200 shadow-2xs space-y-3 bg-gradient-to-b from-violet-50/30 to-white">
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-black uppercase tracking-wider text-violet-700">C. Folkestone Opéra</span>
+                <span className="text-[10px] font-black uppercase tracking-wider text-violet-700">C. {hotelLabel}</span>
                 <Building2 className="w-4 h-4 text-violet-600" />
               </div>
               <div>
@@ -1087,7 +1073,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Folkestone vs Médianes
+                  {hotelLabel} vs Médianes
                 </button>
                 <button
                   type="button"
@@ -1138,7 +1124,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                     <Line
                       type="monotone"
                       dataKey="folkestoneRate"
-                      name="Folkestone Opéra (Réf)"
+                      name={`${hotelLabel} (Réf)`}
                       stroke="#7c3aed"
                       strokeWidth={3}
                       dot={{ r: 4, fill: '#7c3aed' }}
@@ -1194,7 +1180,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                     <Line
                       type="monotone"
                       dataKey="folkestoneRate"
-                      name="Folkestone Opéra"
+                      name={hotelLabel}
                       stroke="#7c3aed"
                       strokeWidth={3}
                     />
@@ -1226,11 +1212,11 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                     <YAxis tick={{ fontSize: 11 }} unit="€" />
                     <RechartsTooltip />
                     <Legend wrapperStyle={{ fontSize: '11px', paddingTop: '10px' }} />
-                    <Bar dataKey="evo1d" name="Évolution Folkestone vs. Hier (€)" fill="#8b5cf6" />
+                    <Bar dataKey="evo1d" name={`Évolution ${hotelLabel} vs. hier (€)`} fill="#8b5cf6" />
                     <Line
                       type="monotone"
                       dataKey="evo7d"
-                      name="Évolution Folkestone sur 7 jours (€)"
+                      name={`Évolution ${hotelLabel} sur 7 jours (€)`}
                       stroke="#f43f5e"
                       strokeWidth={2}
                     />
@@ -1242,91 +1228,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
         </div>
       )}
 
-      {/* VIEW 4: RECOMMANDATIONS IA (SECTION 7 - CAS 1 À 5) */}
-      {activeSubTab === 'ai_recommendations' && (
-        <div className="space-y-4">
-          <div className="bg-gradient-to-r from-amber-500/10 via-violet-500/10 to-transparent dark:bg-none dark:bg-slate-900 border border-amber-200/80 dark:border-amber-800/60 p-5 rounded-3xl space-y-2">
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-5 h-5 text-amber-600" />
-              <h3 className="font-bold text-slate-900 dark:text-slate-100 text-sm">
-                Moteur de Recommandations Tarifaires IA (Règles de Revenue Management Déterministes)
-              </h3>
-            </div>
-            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed max-w-4xl">
-              Analyse automatique continue des tensions de marché et détection des 5 situations critiques (CAS 1 à 5). Conformément aux principes de Flowtym RMS, aucune modification n&apos;est appliquée automatiquement dans D-EDGE CRS : chaque recommandation reste soumise à la validation expresse du Revenue Manager.
-            </p>
-          </div>
-
-          {/* List of AI Alerts */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {marketSummary?.allAiAlerts.map((alert) => (
-              <div
-                key={alert.id}
-                className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200/90 dark:border-slate-800 p-5 shadow-2xs space-y-3 hover:border-violet-300 dark:hover:border-violet-600/70 transition-all"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <span
-                      className={`text-[9px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full inline-block ${
-                        alert.priority === 'critique'
-                          ? 'bg-rose-100 text-rose-800 border border-rose-200'
-                          : alert.priority === 'haute'
-                          ? 'bg-amber-100 text-amber-800 border border-amber-200'
-                          : 'bg-blue-100 text-blue-800 border border-blue-200'
-                      }`}
-                    >
-                      {alert.caseType.replace('_', ' ')} · Priorité {alert.priority}
-                    </span>
-                    <h4 className="font-bold text-slate-900 dark:text-slate-100 text-sm">{alert.title}</h4>
-                    <span className="text-[11px] text-violet-700 dark:text-violet-300 font-semibold block">
-                      Date ciblée : {alert.dateStr}
-                    </span>
-                  </div>
-
-                  {alert.suggestedActionRate && (
-                    <div className="text-right shrink-0 bg-violet-50 dark:bg-violet-950/40 border border-violet-200/80 dark:border-violet-800/70 px-2.5 py-1.5 rounded-xl">
-                      <span className="text-[9px] uppercase font-bold text-violet-600 dark:text-violet-400 block">Tarif Conseillé</span>
-                      <strong className="text-sm font-black text-violet-950">{alert.suggestedActionRate} €</strong>
-                    </div>
-                  )}
-                </div>
-
-                <div className="p-2.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl text-xs space-y-1.5">
-                  <div>
-                    <span className="text-slate-400 font-bold text-[10px] uppercase block">Données Déclencheuses :</span>
-                    <span className="text-slate-700 dark:text-slate-300 font-medium">{alert.triggerData}</span>
-                  </div>
-                  <div>
-                    <span className="text-slate-400 font-bold text-[10px] uppercase block">Constat :</span>
-                    <p className="text-slate-600 dark:text-slate-400 leading-snug">{alert.constat}</p>
-                  </div>
-                  <div>
-                    <span className="text-violet-700 dark:text-violet-300 font-bold text-[10px] uppercase block">Recommandation RM :</span>
-                    <p className="text-violet-900 dark:text-violet-200 font-semibold leading-snug">{alert.recommandation}</p>
-                  </div>
-                </div>
-
-                {/* Validation button */}
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (onApplyRecommendationToRMS && alert.suggestedActionRate) {
-                        onApplyRecommendationToRMS(alert.dateStr, alert.suggestedActionRate, alert.recommandation);
-                      }
-                      onShowToast(`✓ Recommandation pour le ${alert.dateStr} validée`);
-                    }}
-                    className="px-3.5 py-1.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-bold transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                    <span>Appliquer cette recommandation</span>
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      {/* Recommandations : uniquement dans le Centre de décisions RM (moteur unique de l'Edge Function). */}
 
       {/* MODAL 1: DÉTAIL D'UNE DATE INSPECTÉE */}
       {inspectedRecord && (
@@ -1363,7 +1265,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
                   </span>
                 </div>
                 <div className="p-3 bg-violet-50 rounded-2xl border border-violet-200">
-                  <span className="text-[10px] text-violet-600 font-bold block uppercase">Folkestone Opéra</span>
+                  <span className="text-[10px] text-violet-600 font-bold block uppercase">{hotelLabel}</span>
                   <strong className="text-lg font-black text-violet-950">
                     {inspectedRecord.folkestone.rate !== null ? `${inspectedRecord.folkestone.rate} €` : inspectedRecord.folkestone.statusLabel}
                   </strong>
@@ -1380,7 +1282,7 @@ export const LighthouseCompetitiveIntelligenceView: React.FC<LighthouseCompetiti
 
               {/* Évolutions temporelles Folkestone */}
               <div className="bg-slate-50 p-3 rounded-2xl border border-slate-200 space-y-2">
-                <h4 className="font-bold text-slate-800 text-xs">Évolutions Tarifaires Folkestone Opéra</h4>
+                <h4 className="font-bold text-slate-800 text-xs">Évolutions tarifaires {hotelLabel}</h4>
                 <div className="grid grid-cols-3 gap-2 text-center text-xs">
                   <div className="p-2 bg-white rounded-xl border border-slate-200">
                     <span className="text-[10px] text-slate-400 block">vs. Hier</span>
