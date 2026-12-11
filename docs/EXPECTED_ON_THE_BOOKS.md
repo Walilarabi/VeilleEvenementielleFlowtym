@@ -156,6 +156,27 @@ de futures annulations : l'effet sur les vrais clients n'est pas mesurable avec 
 (quelques jours d'arrivées jugées seulement). Prochaine étape technique : stratifier le carnet
 attendu par durée de séjour en plus du canal.
 
+## 5 ter. Pratique actuelle de l'hôtel et prochaine étape (11/12/2026)
+
+L'exploitant indique ne **pas saisir** les réservations qu'il juge suspectes dans le PMS (Topsys)
+et réalimenter à la main l'inventaire sur D-EDGE. Conséquences :
+
+- Le carnet du PMS est le carnet auquel l'hôtel croit ; l'écart D-EDGE moins PMS est la liste
+  des réservations qu'il a écartées. Cela explique que l'hôtel reste en vente avec 207 chambres
+  réservées sur D-EDGE, et conforte la règle existante : le PMS fait foi, D-EDGE n'est jamais
+  additionné (`docs/IMPORTED_DATA_IN_ENGINE.md` §2).
+- Tant que l'export Topsys manque, le carnet attendu calculé sur D-EDGE est un **substitut**
+  (périmètre partiel), pas le carnet de l'hôtel.
+- Risque de cette pratique : une réservation écartée dont le client se présente n'a pas de
+  chambre (délogement), et l'inventaire réalimenté peut être revendu deux fois. Rien dans les
+  données actuelles ne permet d'en mesurer la fréquence.
+
+Prochaine étape, dès réception de la liste de réservations Topsys : rapprocher D-EDGE et PMS par
+référence canal (déjà prévu par `importedData`, réservations partielles « non retrouvées »), ce
+qui donne la liste des réservations écartées par l'hôtel, puis mesurer la fiabilité de ce tri :
+réservations écartées qui se présentent quand même, réservations saisies qui s'annulent. Le carnet
+attendu sera alors calculé sur le PMS (source de référence) et pourra être comparé au tri manuel.
+
 ## 6. Tests
 
 `src/domain/expectedOnTheBooks.test.ts` (8 tests, jeu fictif) : survie par tranche, censure des
