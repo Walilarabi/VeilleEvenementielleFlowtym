@@ -48,8 +48,6 @@ const DemandForecastView = React.lazy(() => import('./components/forecast/Demand
 const DateDetailModal = React.lazy(() => import('./components/events/DateDetailModal').then((module) => ({ default: module.DateDetailModal })));
 const HotelConnectivityHub = React.lazy(() => import('./components/connectivity/HotelConnectivityHub').then((module) => ({ default: module.HotelConnectivityHub })));
 const RateIntelligenceView = React.lazy(() => import('./components/pricing/RateIntelligenceView').then((module) => ({ default: module.RateIntelligenceView })));
-const RateOpportunityPushNotification = React.lazy(() => import('./components/notifications/RateOpportunityPushNotification').then((module) => ({ default: module.RateOpportunityPushNotification })));
-import { PushOpportunityAlert } from './services/pushNotificationService';
 const ReportsAndAutomationsHub = React.lazy(() => import('./components/reports/ReportsAndAutomationsHub').then((module) => ({ default: module.ReportsAndAutomationsHub })));
 import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
 const CommandPaletteModal = React.lazy(() => import('./components/modals/CommandPaletteModal').then((module) => ({ default: module.CommandPaletteModal })));
@@ -1090,22 +1088,10 @@ export default function App() {
         hotel={currentHotel}
         events={allEventsWithHolidays}
         onSelectEvent={setSelectedEvent}
-        onApplyRecommendation={(dateStr, rate) => {
-          showToast(`Tarif recommandé de ${rate}€ validé et appliqué pour le ${dateStr}`);
-        }}
       />
 
-      {/* Top-Right Visual Push Notification for Major Rate Opportunities */}
-      <RateOpportunityPushNotification
-        onNavigateToPricing={(alert: PushOpportunityAlert) => {
-          setActiveTab('pricing');
-          showToast(`Navigation vers Pricing Intelligence : ${alert.title} (+${alert.gapEur}€)`);
-        }}
-        onApplyRecommendedRate={(alert: PushOpportunityAlert) => {
-          showToast(`✓ Tarif conseillé de ${alert.recommendedRate}€ appliqué pour le ${alert.dateStr} (+${alert.gapEur}€)`);
-        }}
-        onShowToast={showToast}
-      />
+      {/* Push d'opportunités tarifaires : désactivé tant qu'il n'est pas alimenté par les recommandations persistées
+          (l'ancienne version affichait des opportunités d'exemple codées en dur, voir docs/GOOGLE_AI_STUDIO_RECOVERY.md). */}
 
       {/* Command Palette Modal (Ctrl+K / ⌘K) */}
       <CommandPaletteModal

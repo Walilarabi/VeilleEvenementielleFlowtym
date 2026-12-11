@@ -5,8 +5,6 @@
 
 import { setOptions, importLibrary } from '@googlemaps/js-api-loader';
 
-// Fallback key provided by the user in this session
-const FALLBACK_KEY = 'AIzaSyBxfqsOZHfVcTTv8J8lmm5fv_K98lB72HQ';
 
 let isConfigured = false;
 let loadPromise: Promise<typeof google> | null = null;
@@ -16,7 +14,11 @@ export function getGoogleMapsApiKey(): string {
   if (envKey && envKey.trim().length > 0 && !envKey.includes('MY_GOOGLE_MAPS_API_KEY')) {
     return envKey.trim();
   }
-  return FALLBACK_KEY;
+  return '';
+}
+
+export function hasGoogleMapsApiKey(): boolean {
+  return getGoogleMapsApiKey().length > 0;
 }
 
 export function loadGoogleMaps(): Promise<typeof google> {
@@ -27,6 +29,9 @@ export function loadGoogleMaps(): Promise<typeof google> {
   loadPromise = (async () => {
     if (!isConfigured) {
       const key = getGoogleMapsApiKey();
+      if (!key) {
+        throw new Error('Clé Google Maps absente : renseignez VITE_GOOGLE_MAPS_API_KEY (clé restreinte par référent HTTP).');
+      }
       setOptions({
         key,
         v: 'weekly',
