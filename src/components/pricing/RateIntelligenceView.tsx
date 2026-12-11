@@ -106,7 +106,7 @@ import {
 import { exportCompleteHistoricalExcel } from '../../services/excelHistoricalExportService';
 import { useAuth } from '../../auth/AuthProvider';
 import { resolveAccessibleRmsHotel } from '../../services/lighthouseImportService';
-import { getHotelRecommendations, getRecommendationsV2Status, generatePricingRecommendations, submitRevenueDecision } from '../../services/revenueApiClient';
+import { getHotelRecommendations, getRecommendationsV2Status, generatePricingRecommendations } from '../../services/revenueApiClient';
 import { LighthouseCompetitiveIntelligenceView } from './LighthouseCompetitiveIntelligenceView';
 import { HistoricalDataImportView } from './HistoricalDataImportView';
 import { BacktestingValidationDashboard } from './BacktestingValidationDashboard';
@@ -435,6 +435,8 @@ interface RateIntelligenceViewProps {
   onSelectEvent?: (event: EventItem) => void;
   onGoToExcelUpload?: () => void;
   onShowToast: (msg: string) => void;
+  /** Ouvre Décisions RM, seul écran où l'on décide d'un tarif. */
+  onGoToDecisions?: () => void;
   initialTab?: 'grid' | 'lighthouse' | 'historical' | 'backtest' | 'learning';
 }
 
@@ -442,6 +444,7 @@ export type PeriodDuration = '7d' | '14d' | '30d' | '60d' | '90d' | 'all';
 
 export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
   hotel,
+  onGoToDecisions,
   events = [],
   onSelectEvent,
   onGoToExcelUpload,
@@ -463,7 +466,6 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
   const [apiRecommendations, setApiRecommendations] = useState<PersistedRMRecommendation[]>([]);
   const [isLoadingApiRecommendations, setIsLoadingApiRecommendations] = useState(true);
   const [isGeneratingApiRecommendations, setIsGeneratingApiRecommendations] = useState(false);
-  const [savingDecisionId, setSavingDecisionId] = useState<string | null>(null);
   const [apiRecommendationError, setApiRecommendationError] = useState<string | null>(null);
 
   // État réel des sources affiché dans l'en-tête (remplace un badge « connecté » et une date codés en dur).
@@ -582,31 +584,6 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
       onShowToast(`Calcul Revenue impossible : ${message}`);
     } finally {
       setIsGeneratingApiRecommendations(false);
-    }
-  };
-
-  const handlePersistedRecommendationDecision = async (
-    recommendation: PersistedRMRecommendation,
-    action: 'accept' | 'reject',
-  ) => {
-    if (!supabase || !realHotelId || !recommendationsApiReady) return;
-    setSavingDecisionId(recommendation.id);
-    try {
-      await submitRevenueDecision(supabase, realHotelId, {
-        rateIntelligenceId: recommendation.id,
-        action,
-        ...(action === 'accept' ? { appliedRate: Number(recommendation.suggested_bar) } : {}),
-        reasonCode: action === 'accept' ? 'RM_ACCEPTED' : 'RM_REJECTED',
-        reasonText: action === 'accept'
-          ? 'Recommandation acceptée par le Revenue Manager ; aucune publication automatique.'
-          : 'Recommandation refusée par le Revenue Manager.',
-      });
-      await refreshApiRecommendations(realHotelId);
-      onShowToast(action === 'accept' ? 'Décision d’acceptation enregistrée.' : 'Décision de refus enregistrée.');
-    } catch (error) {
-      onShowToast(`Décision non enregistrée : ${error instanceof Error ? error.message : 'erreur inconnue'}`);
-    } finally {
-      setSavingDecisionId(null);
     }
   };
 
@@ -1202,7 +1179,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
           <section className="rounded-2xl border border-slate-200 bg-white shadow-2xs overflow-hidden">
             <div className="flex flex-col gap-3 border-b border-slate-100 p-4 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <h2 className="text-sm font-bold text-slate-900">Recommandations persistées — API Revenue</h2>
+                <h2 className="text-sm font-bold text-slate-900">Recommandations du moteur</h2>
                 <p className="mt-1 text-xs text-slate-500">Source : daily_rate_intelligence • calcul backend • approbation humaine obligatoire • aucune publication D-EDGE automatique</p>
               </div>
               <button
@@ -1220,101 +1197,44 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
               </div>
             )}
             {isLoadingApiRecommendations ? (
-              <div role="status" className="p-6 text-center text-xs text-slate-500">Chargement des recommandations persistées…</div>
+              <div role="status" className="p-6 text-center text-xs text-slate-500">Chargement des recommandations…</div>
             ) : apiRecommendations.length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
-                Aucune recommandation persistée pour les 90 prochains jours. Le calcul restera bloqué tant que les paramètres pricing_v1 et les sources réelles nécessaires ne sont pas disponibles.
+                Aucune recommandation pour les 90 prochains jours. Le calcul reste bloqué tant que la configuration du moteur (Paramètres › Revenue Management) et les sources nécessaires ne sont pas disponibles.
               </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[1450px] text-left text-xs">
-                  <thead className="bg-slate-50 text-[10px] uppercase tracking-wide text-slate-500">
-                    <tr>
-                      <th className="px-3 py-3">Séjour</th>
-                      <th className="px-3 py-3">Typologie</th>
-                      <th className="px-3 py-3">Plan tarifaire</th>
-                      <th className="px-3 py-3 text-right">BAR actuel</th>
-                      <th className="px-3 py-3 text-right">BAR proposé</th>
-                      <th className="px-3 py-3 text-right">Écart</th>
-                      <th className="px-3 py-3 text-right">Demande</th>
-                      <th className="px-3 py-3 text-right">Occupation</th>
-                      <th className="px-3 py-3 text-right">Pickup 24h / 3j / 7j</th>
-                      <th className="px-3 py-3 text-right">Médiane marché LH</th>
-                      <th className="px-3 py-3 text-right">Médiane CompSet</th>
-                      <th className="px-3 py-3 text-right">Confiance</th>
-                      <th className="px-3 py-3">Qualité / statut</th>
-                      <th className="px-3 py-3 text-right">Décision</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {apiRecommendations.map((recommendation) => {
-                      const pending = recommendation.recommendation_status === 'pending';
-                      const valid = recommendation.data_quality_status === 'valid';
-                      return (
-                        <tr key={recommendation.id} className="align-top">
-                          <td className="px-3 py-3 font-semibold text-slate-800">{recommendation.stay_date}</td>
-                          <td className="px-3 py-3"><div className="font-semibold">{recommendation.room_type_name ?? 'Typologie inconnue'}</div><div className="text-[10px] text-slate-500">{recommendation.room_type_code ?? recommendation.room_type_id ?? '—'}</div></td>
-                          <td className="px-3 py-3"><div className="font-semibold">{recommendation.rate_plan_name ?? 'Plan inconnu'}</div><div className="text-[10px] text-slate-500">{recommendation.rate_plan_code ?? recommendation.rate_plan_id ?? '—'}</div></td>
-                          <td className="px-3 py-3 text-right tabular-nums">{formatRevenueValue(recommendation.current_bar)} {recommendation.currency}</td>
-                          <td className="px-3 py-3 text-right font-bold tabular-nums text-violet-700">{formatRevenueValue(recommendation.suggested_bar)} {recommendation.currency}</td>
-                          <td className="px-3 py-3 text-right tabular-nums">{formatRevenueValue(recommendation.delta_amount)} ({formatRevenueValue(recommendation.delta_pct, 1)}%)</td>
-                          <td className="px-3 py-3 text-right tabular-nums">{recommendation.demand_index == null ? '—' : `${recommendation.demand_index}/100`}</td>
-                          <td className="px-3 py-3 text-right tabular-nums">{recommendation.occupancy_pct == null ? '—' : `${formatRevenueValue(recommendation.occupancy_pct, 1)}%`}</td>
-                          <td className="px-3 py-3 text-right tabular-nums">{formatRevenueValue(recommendation.pickup_24h)} / {formatRevenueValue(recommendation.pickup_3d)} / {formatRevenueValue(recommendation.pickup_7d)}</td>
-                          <td className="px-3 py-3 text-right tabular-nums">{recommendation.lighthouse_median == null ? '—' : `${formatRevenueValue(recommendation.lighthouse_median)} ${recommendation.currency}`}</td>
-                          <td className="px-3 py-3 text-right tabular-nums">{recommendation.flowtym_compset_median == null ? '—' : `${formatRevenueValue(recommendation.flowtym_compset_median)} ${recommendation.currency}`}</td>
-                          <td className="px-3 py-3 text-right tabular-nums">{formatRevenueValue(recommendation.confidence_score)}%</td>
-                          <td className="px-3 py-3">
-                            <div className="font-semibold">{valid ? 'Valide' : recommendation.data_quality_status === 'conflicted' ? 'Conflit de données' : recommendation.data_quality_status === 'degraded' ? 'Données partielles' : recommendation.data_quality_status === 'stale' ? 'Sources périmées' : 'Données insuffisantes'}</div>
-                            <div className="text-[10px] text-slate-500">{recommendation.recommendation_status} · {recommendation.strategy_code}</div>
-                            <p className="mt-1 max-w-xs whitespace-normal text-[10px] text-slate-500">{recommendation.explanation}</p>
-                            <details className="mt-2 text-left">
-                              <summary className="cursor-pointer text-[10px] font-semibold text-violet-700">Voir les preuves et les facteurs</summary>
-                              <div className="mt-2 space-y-1 rounded-lg bg-slate-50 p-2 text-[10px] text-slate-600 dark:bg-slate-950 dark:text-slate-300">
-                                {recommendation.evidence?.marketDemand && <><p>Demande marché : {recommendation.evidence.marketDemand.index ?? '—'}/100 · {recommendation.evidence.marketDemand.sourceChannel} · LOS {recommendation.evidence.marketDemand.los ?? '—'} · {recommendation.evidence.marketDemand.guests ?? '—'} personne(s)</p><p>Évolution de la demande Lighthouse (valeurs source) : J-1 {recommendation.evidence.marketDemand.evolution1d ?? '—'} · J-3 {recommendation.evidence.marketDemand.evolution3d ?? '—'} · J-7 {recommendation.evidence.marketDemand.evolution7d ?? '—'}</p><p>Prix le plus bas de l'hôtel relevé sur ce canal : {recommendation.evidence.marketDemand.hotelLowestRate ?? '—'} · Statut : {recommendation.evidence.marketDemand.hotelAvailabilityStatus ?? '—'}</p><p>Rang marché : {recommendation.evidence.marketDemand.hotelMarketRank ?? '—'}/{recommendation.evidence.marketDemand.hotelMarketRankTotal ?? '—'} · Disponibles : {recommendation.evidence.marketDemand.totalAvailableHotels ?? '—'} · Épuisés : {recommendation.evidence.marketDemand.totalSoldOutHotels ?? '—'}</p><p>Plage de prix du panel Lighthouse : {recommendation.evidence.marketDemand.lighthouseCompsetMin ?? '—'} – {recommendation.evidence.marketDemand.lighthouseCompsetMax ?? '—'} · Moyenne : {recommendation.evidence.marketDemand.lighthouseCompsetAverage ?? '—'}</p></>}
-                                <p>Chambres OTB : {recommendation.evidence?.roomsOtb ?? '—'} · Stock PMS : {recommendation.evidence?.roomsAvailablePms ?? '—'} · Capacité typologie : {recommendation.evidence?.roomType?.roomsCount ?? '—'}</p><p>Capacité totale hôtel : {recommendation.evidence?.hotelRoomCount ?? '—'} · Somme des typologies : {recommendation.evidence?.totalRoomTypeCapacity ?? '—'} · Toutes renseignées : {recommendation.evidence?.allRoomTypeCountsConfigured ? 'oui' : 'non'}</p>
-                                <p>Lead time : {recommendation.evidence?.leadTimeDays ?? '—'} jours · ADR réservé : {recommendation.evidence?.bookedAdr ?? '—'} · CA réservé : {recommendation.evidence?.bookedRevenue ?? '—'}</p>
-                                <p>Nouvelles réservations : {recommendation.evidence?.newRoomsBooked ?? '—'} · Annulations : {recommendation.evidence?.cancelledRooms ?? '—'} · Annulations cumulées : {recommendation.evidence?.cancellationCount ?? '—'}</p>
-                                <p>CompSet : {recommendation.evidence?.compsetCompetitorCount ?? 0} concurrents · médiane {recommendation.evidence?.compsetMedian ?? '—'} · Événement : {recommendation.evidence?.eventScore ?? '—'}</p>
-                                <p>Snapshot tarif : {recommendation.evidence?.currentRateObservationAt ?? '—'} · Snapshot inventaire : {recommendation.evidence?.inventorySnapshotAt ?? '—'}</p>
-                                {recommendation.evidence?.inventoryReservationConflict && <p className="font-semibold text-rose-700">Conflit entre inventaire PMS et chambres OTB : recommandation bloquée.</p>}
-                              </div>
-                            </details>
-                          </td>
-                          <td className="px-3 py-3 text-right">
-                            {pending ? (
-                              <div className="flex justify-end gap-1.5">
-                                <button
-                                  type="button"
-                                  disabled={!valid || savingDecisionId === recommendation.id}
-                                  onClick={() => void handlePersistedRecommendationDecision(recommendation, 'accept')}
-                                  className="rounded-lg bg-emerald-600 px-2 py-1.5 text-[10px] font-bold text-white disabled:opacity-30"
-                                >Accepter</button>
-                                <button
-                                  type="button"
-                                  disabled={savingDecisionId === recommendation.id}
-                                  onClick={() => void handlePersistedRecommendationDecision(recommendation, 'reject')}
-                                  className="rounded-lg border border-rose-200 bg-rose-50 px-2 py-1.5 text-[10px] font-bold text-rose-700 disabled:opacity-30"
-                                >Refuser</button>
-                              </div>
-                            ) : <span className="text-[10px] text-slate-500">Décision enregistrée</span>}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            ) : (() => {
+              // Résumé seulement : la liste et les décisions vivent dans Décisions RM (un seul écran pour décider, un seul journal).
+              const pendingRows = apiRecommendations.filter((r) => r.recommendation_status === 'pending');
+              const validRows = pendingRows.filter((r) => r.data_quality_status === 'valid');
+              const ups = validRows.filter((r) => Number(r.delta_amount) > 0).length;
+              const downs = validRows.filter((r) => Number(r.delta_amount) < 0).length;
+              return (
+                <div className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:justify-between">
+                  <dl className="grid grid-cols-2 gap-x-8 gap-y-2 text-xs sm:grid-cols-4">
+                    <div><dt className="text-slate-500">À décider</dt><dd className="text-lg font-semibold tabular-nums text-slate-900">{validRows.length}</dd></div>
+                    <div><dt className="text-slate-500">Hausses proposées</dt><dd className="text-lg font-semibold tabular-nums text-emerald-700">{ups}</dd></div>
+                    <div><dt className="text-slate-500">Baisses proposées</dt><dd className="text-lg font-semibold tabular-nums text-rose-700">{downs}</dd></div>
+                    <div><dt className="text-slate-500">Bloquées par les données</dt><dd className="text-lg font-semibold tabular-nums text-amber-700">{pendingRows.length - validRows.length}</dd></div>
+                  </dl>
+                  {onGoToDecisions && (
+                    <button type="button" onClick={onGoToDecisions} className="inline-flex items-center justify-center gap-2 rounded-xl border border-violet-200 bg-violet-50 px-4 py-2 text-xs font-bold text-violet-800 hover:bg-violet-100">
+                      Examiner et décider dans Décisions RM →
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
           </section>
           {synchronizedRecords.length === 0 && (
             <div role="status" className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-sm text-amber-950">
               <strong>La grille 21 colonnes historique n'est plus alimentée par les anciennes données locales.</strong>
               <p className="mt-1 text-xs text-amber-900">
-                Les recommandations persistées par le backend sont affichées dans le tableau API ci-dessus. Cette grille détaillée restera vide jusqu'à sa migration complète vers le contrat de données Revenue.
+                Les recommandations du moteur sont résumées ci-dessus et se décident dans Décisions RM. Ses indicateurs, sa courbe et son tableau sont masqués tant qu'ils n'ont aucune donnée à montrer, au lieu d'afficher des 0 €. Ils réapparaîtront une fois la grille migrée vers le contrat de données Revenue.
               </p>
             </div>
           )}
+          {/* Grille historique : masquée tant qu'elle n'a aucune ligne, pour ne pas afficher des 0 € pris pour des valeurs réelles. */}
+          {synchronizedRecords.length > 0 && (<>
           {/* 2. Cartes Synthétiques de Performance RM & Positionnement */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
             {/* KPI 1 : Position Compset & Rang */}
@@ -2549,6 +2469,7 @@ export const RateIntelligenceView: React.FC<RateIntelligenceViewProps> = ({
               </div>
             </div>
           )}
+          </>)}
         </>
       ) : (
         /* VUE 2 : APPRENTISSAGE CONTRÔLÉ & TRAÇABILITÉ DES DÉCISIONS RM (Section 9) */

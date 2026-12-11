@@ -75,7 +75,7 @@ export const CalendarSubNavbar: React.FC<CalendarSubNavbarProps> = ({
         <span>Explorer Events</span>
       </button>
 
-      {/* 3. Heatmap */}
+      {/* 3. Tension du marché : ouvre l'écran « Analyse du marché » (même vue, un seul écran). */}
       <button
         onClick={() => onChangeTab('heatmap')}
         className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold transition-all relative border-b-2 cursor-pointer whitespace-nowrap ${
@@ -85,7 +85,7 @@ export const CalendarSubNavbar: React.FC<CalendarSubNavbarProps> = ({
         }`}
       >
         <Flame className={`w-4 h-4 ${activeTab === 'heatmap' ? 'text-violet-600' : 'text-slate-400'}`} />
-        <span>Heatmap</span>
+        <span>Tension du marché ↗</span>
       </button>
 
       {/* 4. Vacances scolaires - EXACT MATCH WITH USER SCREENSHOT */}

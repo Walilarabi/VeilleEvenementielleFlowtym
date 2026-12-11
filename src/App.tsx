@@ -79,7 +79,7 @@ export default function App() {
   };
 
   // Global Navigation State
-  const [activeTab, setActiveTab] = useState<NavTab>('calendar');
+  const [activeTab, setActiveTab] = useState<NavTab>('flowboard');
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>(getInitialSidebarMode);
 
   const handleSidebarModeChange = (newMode: SidebarMode) => {
@@ -784,6 +784,8 @@ export default function App() {
               <CalendarSubNavbar
                 activeTab={calendarSubTab}
                 onChangeTab={(tab) => {
+                  // La tension du marché a son écran dédié (« Analyse du marché ») : pas de seconde copie ici.
+                  if (tab === 'heatmap') { setActiveTab('market'); return; }
                   setCalendarSubTab(tab);
                   if (tab === 'table') setViewMode('table');
                   if (tab === 'calendar') setViewMode('calendar');
@@ -809,18 +811,6 @@ export default function App() {
                   hotels={hotels}
                   selectedHotelId={filterState.selectedHotelId}
                   onSelectEvent={setSelectedEvent}
-                />
-              )}
-
-              {/* View 2: Heatmap (Market Tension) */}
-              {calendarSubTab === 'heatmap' && (
-                <MarketCalendarView
-                  events={events}
-                  hotels={hotels}
-                  selectedHotelId={filterState.selectedHotelId}
-                  onSelectHotel={(id) => setFilterState((prev) => ({ ...prev, selectedHotelId: id }))}
-                  onSelectEvent={setSelectedEvent}
-                  onShowToast={showToast}
                 />
               )}
 
@@ -922,6 +912,9 @@ export default function App() {
                 setCalendarSubTab('school_holidays');
               }}
               onGoToOpportunities={() => setActiveTab('opportunities')}
+              onGoToForecast={() => setActiveTab('forecast')}
+              onGoToImport={() => setActiveTab('sources')}
+              onGoToSettings={() => setActiveTab('settings')}
             />
           )}
 
@@ -943,6 +936,7 @@ export default function App() {
               onSelectEvent={setSelectedEvent}
               onGoToExcelUpload={() => setActiveTab('sources')}
               onShowToast={showToast}
+              onGoToDecisions={() => setActiveTab('opportunities')}
             />
           )}
 

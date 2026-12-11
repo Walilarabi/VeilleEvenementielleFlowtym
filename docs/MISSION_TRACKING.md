@@ -15,14 +15,16 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 |---|---|---|
 | 1. Récupération Google AI Studio et consolidation | **Socle établi, récupération partielle** | `docs/GOOGLE_AI_STUDIO_RECOVERY.md` |
 | 2. Audit produit exhaustif | **Fait (11/12), 12 écrans, données synthétiques locales ; 9 écrans corrigés, priorités design listées** | `docs/PRODUCT_AUDIT.md` |
-| 3. Design premium | Non commencé | |
+| 3. Design premium | **Priorités 1 à 3 de l'audit faites, 4 en partie (11/12), synthétique uniquement** | `docs/REVENUE_COCKPIT.md` |
 | 4. Moteur de recommandation | **Refondu (pricing_v3_room_type, 11/12), validé sur synthétique uniquement** | `docs/RECOMMENDATION_ENGINE.md` |
 | 5–7. Recherche connectivité Lighthouse, D-EDGE, PMS | **Fait (documentaire, 11/12)** | `docs/LIGHTHOUSE_INTEGRATION.md`, `docs/DEDGE_INTEGRATION.md`, `docs/PMS_INTEGRATION_MATRIX.md` |
 | 8–9. Connectivity Hub, UI connectivité | Non commencé ; ordre d'intégration recommandé dans la matrice PMS §4 | |
 | 10. Import de fichiers et saisie manuelle | **Fait (11/12), testé sur synthétique ; formats réels Topsys réservations et D-EDGE à valider** | `docs/MANUAL_DATA_INGESTION.md` |
 | 11–12. n8n, réconciliation | Non commencé (l'ingestion fichier prépare le transport `n8n_import`) | |
 | 13. Référentiel KPI | **Référentiel unique établi (11/12)** ; branché sur les réservations importées et le budget (`performance-summary`) ; second moteur et KPI fabriqués sans appelant supprimés | `docs/KPI_DICTIONARY.md`, `docs/IMPORTED_DATA_IN_ENGINE.md` |
-| 14–19 | Non commencé | |
+| 14 | Non commencé | |
+| 15. Revenue Cockpit | **Flowboard transformé en cockpit (11/12)** | `docs/REVENUE_COCKPIT.md` |
+| 16–19 | Non commencé | |
 
 ## Journal
 
@@ -75,6 +77,11 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 - Trouvé côté API et corrigé par le fil moteur : routes GET en 404 (aucune recommandation affichable), génération en échec (jointure ambiguë), compteur « générées » faux, doublons de version, réalisé importé ignoré.
 - Corrigé côté écrans : débordement horizontal sur toutes les pages, Décisions RM ajouté au menu, en-tête Pricing (faux badge « connectés », 45 ch. et Folkestone codés en dur, date figée), fiche hôtel vide qui effaçait catégorie et capacité, Prévisions reconstruite sur l'API, Rapports et Vacances scolaires reconstruits sur le réalisé réel (chiffres inventés retirés), onglet « Recommandations IA » mort retiré, libellés TO heuristique.
 - Reste : Flowboard sans indicateurs RMS, configuration moteur en JSON brut, doublons d'écrans ; voir `docs/PRODUCT_AUDIT.md` §5.
+
+### 11/12/2026 — Phases 3 et 15 (cockpit et écrans de décision)
+- Flowboard devenu cockpit RMS et page d'accueil ; Décisions RM en langage hôtelier groupé par nuit avec panneau « Pourquoi » et validation par lot ; configuration du moteur en formulaire guidé validé par le moteur ; doublons Pricing et Heatmap regroupés.
+- Aucune route, migration ou règle du moteur modifiée. Captures avant/après sur données synthétiques hors dépôt.
+- Reste : regrouper les trois veilles, tension de marché avec carnet, compteurs Veille événementielle, vue mobile carte de Décisions RM.
 
 ## Prochains chantiers recommandés (par priorité)
 

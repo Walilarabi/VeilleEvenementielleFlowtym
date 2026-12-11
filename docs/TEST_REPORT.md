@@ -171,3 +171,14 @@ Exécuté localement sur données **synthétiques** (hôtel « Hôtel Synthétiq
 | API revérifiée après correctifs du fil moteur (`a93ed1a`, `900f1c9`, `9938fa4`) | GET recommandations : 200 ; GET événements : 3 ; génération : 90 enregistrées = 90 cellules ; doublons de version : 90 expirées ; `performance-summary` : réalisé lu |
 
 Non vérifié : Supabase réel, données réelles, tablette écran par écran, lecteur d'écran. Aucun test n'a été supprimé ni désactivé.
+
+## 8. Cockpit RMS et écrans de décision (11/12/2026)
+
+Données synthétiques locales uniquement (harnais décrit au §7). Aucune donnée réelle, aucune migration appliquée.
+
+- `npx tsc --noEmit` : aucune erreur.
+- `npm test` : 118 tests, 118 réussis, 0 échec (dont 7 nouveaux dans `src/domain/cockpit.test.ts` : synthèse des décisions, écart concurrent, pickup hôtel, dates à surveiller, pression concurrentielle, fraîcheur, libellés inconnus).
+- `npx vite build` : réussi.
+- Parcours Playwright (rôle revenue manager et rôle lecteur) : Flowboard, Décisions RM (avec panneau « Pourquoi » déplié), Paramètres onglet moteur, Pricing Intelligent ; aucune erreur console, aucune réponse HTTP ≥ 400, aucun débordement horizontal à 1440 px et 390 px (un débordement à 390 px dû à un libellé `sr-only` hors du conteneur défilant a été trouvé et corrigé).
+- Rôle lecteur : aucun bouton de décision, badge « À examiner » à la place.
+- Non testé : tablette 768 px, thème sombre écran par écran, validation par lot contre une vraie base Supabase, lecteur d'écran.

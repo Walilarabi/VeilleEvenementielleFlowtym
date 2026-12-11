@@ -57,10 +57,12 @@ Les points 1 à 3 relevaient de la couche API : signalés au fil moteur/données
 
 ## 5. Ce qui reste à faire côté design et ergonomie (priorisé)
 
-1. **Flowboard = cockpit RMS** : carnet et TO des 7/30 prochains jours, pickup J-1/J-7, recommandations en attente (lien Décisions RM), écart au budget, alertes de données périmées ; les événements deviennent un bloc parmi d'autres. Aujourd'hui l'accueil d'un RMS ne parle que d'événements.
-2. **Configuration du moteur sans JSON** : formulaire guidé (poids, seuils, bornes, courbe de montée en charge) avec valeurs par défaut justifiées et aperçu de l'effet.
-3. **Décisions RM** : libellés métier à la place des codes, regroupement par date (une ligne par nuit, typologies dépliables), actions collantes, filtres par écart et par confiance, décision par lot (« valider toutes les SUP du week-end »).
-4. **Supprimer les doublons** : liste de recommandations en double dans Pricing ; grille « 21 colonnes » vide à fusionner dans le planning tarifaire ; trois entrées « veille » (marché, événementielle, géographique) à regrouper en une « Demande & marché ».
+> Mise à jour 11/12 : priorités 1, 2 et 3 faites, 4 en partie, 10 en partie (composants communs `src/components/ui/primitives.tsx`). Détail dans `docs/REVENUE_COCKPIT.md`.
+
+1. **[Fait]** **Flowboard = cockpit RMS** : carnet et TO des 7/30 prochains jours, pickup J-1/J-7, recommandations en attente (lien Décisions RM), écart au budget, alertes de données périmées ; les événements deviennent un bloc parmi d'autres. Aujourd'hui l'accueil d'un RMS ne parle que d'événements.
+2. **[Fait, sans valeurs par défaut inventées]** **Configuration du moteur sans JSON** : formulaire guidé (poids, seuils, bornes, courbe de montée en charge) avec valeurs par défaut justifiées et aperçu de l'effet.
+3. **[Fait]** **Décisions RM** : libellés métier à la place des codes, regroupement par date (une ligne par nuit, typologies dépliables), actions collantes, filtres par écart et par confiance, décision par lot (« valider toutes les SUP du week-end »).
+4. **[En partie : liste Pricing et Heatmap faits ; grille 21 colonnes masquée quand vide ; regroupement des veilles non fait]** **Supprimer les doublons** : liste de recommandations en double dans Pricing ; grille « 21 colonnes » vide à fusionner dans le planning tarifaire ; trois entrées « veille » (marché, événementielle, géographique) à regrouper en une « Demande & marché ».
 5. **Tension de marché branchée sur l'hôtel** : intégrer carnet et prévision ; aujourd'hui un hôtel plein à 85 % voit « faible demande, opportunité » sur 90 jours.
 6. **Compteurs cohérents** dans Veille événementielle et file « impacts à valider » visible.
 7. **Densité et hiérarchie** : titres sur 3 lignes (Pricing), badges « NOUVEAU / 5 ONGLETS » sans valeur, pages de 17 000 px ; pagination ou virtualisation des tableaux, états de chargement squelettes au lieu de textes.

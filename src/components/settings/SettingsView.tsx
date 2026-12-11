@@ -4,6 +4,7 @@ import { Hotel } from '../../types';
 import { useAuth } from '../../auth/AuthProvider';
 import { useTheme, ThemeMode } from '../../contexts/ThemeContext';
 import { saveHotelRevenueParameters, updateHotelCoordinates } from '../../services/revenueApiClient';
+import { PricingConfigForm } from './PricingConfigForm';
 
 type DbHotel = {
   id: string; organization_id: string; name: string; city: string; country: string; address: string | null; lat: number | null; lng: number | null; stars: number | null;
@@ -553,56 +554,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ selectedHotelId, onS
         <div className="mt-3 flex justify-end"><button type="button" disabled={savingGeo} onClick={() => void saveCoordinates()} className="rounded-xl border border-violet-200 px-4 py-2 text-xs font-semibold text-violet-700 hover:bg-violet-50 disabled:opacity-50 dark:border-violet-900 dark:text-violet-300 dark:hover:bg-violet-950/40">{savingGeo ? 'Enregistrement…' : 'Enregistrer les coordonnées'}</button></div>
       </div>
       <div className="mt-5 border-t border-slate-200 pt-5 dark:border-slate-700">
-         <h3 className="text-sm font-bold text-slate-900 dark:text-white">Plan de référence pour le moteur</h3>
-         <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Sélection explicite du plan public servant de tarif courant. Aucun plan n'est choisi automatiquement.</p>
-         <select className={inputClass + ' mt-3'} value={(()=>{try{return JSON.parse(pricingConfigJson || '{}').base_rate_plan_code ?? '';}catch{return '';}})()} onChange={e=>{let current:any={};try{current=JSON.parse(pricingConfigJson || '{}');}catch{}setPricingConfigJson(JSON.stringify({...current,base_rate_plan_code:e.target.value},null,2));}}>
-           <option value="">Non configuré</option>{ratePlans.filter(plan=>plan.is_active && plan.is_public).map(plan=><option key={plan.id} value={plan.code}>{plan.code} · {plan.name}</option>)}
-         </select>
-         {ratePlans.filter(plan=>plan.is_active && plan.is_public).length===0 && <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">Activez et déclarez public un plan dans l'onglet Hôtel avant de le sélectionner ici.</p>}
-       </div>
-       <div className="mt-5 border-t border-slate-200 pt-5 dark:border-slate-700">
-         <h3 className="text-sm font-bold text-slate-900 dark:text-white">Contexte de la demande marché</h3>
-         <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Les choix ci-dessous proviennent uniquement des extractions Lighthouse réellement importées. Le moteur ne mélange pas des contextes LOS ou nombre de personnes différents.</p>
-         <select className={inputClass + ' mt-3'} value={(()=>{try{const c=JSON.parse(pricingConfigJson || '{}');if(!c.market_demand_source_channel||!c.market_demand_los||!c.market_demand_guests)return '';return JSON.stringify({sourceChannel:c.market_demand_source_channel,los:c.market_demand_los,guests:c.market_demand_guests});}catch{return '';}})()} onChange={e=>{let current:any={};try{current=JSON.parse(pricingConfigJson || '{}');}catch{}let context:any=null;try{context=JSON.parse(e.target.value);}catch{}setPricingConfigJson(JSON.stringify({...current,market_demand_source_channel:context?.sourceChannel??null,market_demand_los:context?.los??null,market_demand_guests:context?.guests??null},null,2));}}>
-           <option value="">Non configuré</option>{marketContexts.map(context=><option key={JSON.stringify(context)} value={JSON.stringify(context)}>{context.sourceChannel} · LOS {context.los} · {context.guests} personne(s)</option>)}
-         </select>
-         {marketContexts.length===0 && <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">Aucun contexte marché importé. Importez d'abord un export Lighthouse compatible.</p>}
-       </div>
-       <div className="mt-5 border-t border-slate-200 pt-5 dark:border-slate-700">
-        <h3 className="text-sm font-bold text-slate-900 dark:text-white">Configuration du moteur pricing_v1</h3>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Aucune pondération, aucun seuil ni ajustement n'est prérempli. Saisissez uniquement une configuration validée par votre Revenue Manager. Les valeurs sont enregistrées dans demand_thresholds.pricing_v1 et le moteur refusera toute configuration incomplète.</p>
-        <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">Important : l'export Lighthouse Booking.com « tarif le plus bas, LOS 1, 2 personnes » fournit un signal de marché, mais ne renseigne pas une typologie ni un plan tarifaire concurrents comparables. Laissez le poids CompSet à 0 tant que ces dimensions n'ont pas été validées. Le signal « demande marché » est distinct.</div>
-        <textarea
-          className={inputClass + ' mt-3 min-h-64 font-mono text-xs'}
+        <PricingConfigForm
           value={pricingConfigJson}
-          onChange={e => setPricingConfigJson(e.target.value)}
-          spellCheck={false}
-          placeholder={`{
-  "weights": { "occupancy": null, "pickup": null, "event": null, "compset": null, "market_demand": null },
-  "thresholds": { "normal": null, "high": null, "exceptional": null },
-  "rate_adjustments_pct": { "low": null, "normal": null, "high": null, "exceptional": null },
-  "max_observation_age_hours": null,
-  "max_inventory_age_hours": null,
-  "max_pickup_snapshot_age_hours": null,
-  "minimum_sources": null,
-  "minimum_weight_coverage_pct": null,
-  "pickup_window_weights": { "24h": null, "3d": null, "7d": null },
-  "pickup_scale_rooms": { "24h": null, "3d": null, "7d": null },
-  "compset_los": null,
-  "compset_pos": null,
-  "minimum_compset_hotels": null,
-  "compset_gap_scale_pct": null,
-  "compset_room_type": null,
-  "compset_rate_plan": null,
-  "compset_channel": null,
-  "base_rate_plan_code": null,
-  "market_demand_source_channel": null,
-  "market_demand_los": null,
-  "market_demand_guests": null,
-  "inventory_reservation_tolerance_rooms": 1
-}`}
+          onChange={setPricingConfigJson}
+          ratePlans={ratePlans}
+          roomTypes={roomTypes}
+          marketContexts={marketContexts}
+          bounds={{
+            floor: form.floorRate === '' ? null : Number(form.floorRate),
+            ceiling: form.ceilingRate === '' ? null : Number(form.ceilingRate),
+            maxChangePct: form.maxDailyRateChangePct === '' ? null : Number(form.maxDailyRateChangePct),
+          }}
         />
-        <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">Laissez ce champ vide tant que les règles ne sont pas approuvées : les recommandations tarifaires resteront bloquées, sans valeur par défaut inventée.</p>
       </div>
       <div className="mt-5 flex justify-end"><button disabled={saving} onClick={() => void saveParameters()} className="inline-flex items-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-violet-700 disabled:opacity-50"><Save size={16} />{saving ? 'Enregistrement…' : 'Enregistrer dans Supabase'}</button></div></section>}
       {tab === 'compset' && <section className={cardClass}><div className="mb-4 flex items-center justify-between"><div><h2 className="font-bold text-slate-900 dark:text-white">CompSet concurrentiel</h2><p className="text-sm text-slate-500 dark:text-slate-400">{competitors.filter(c => c.is_active).length} / 10 concurrents actifs · enregistrement réel dans competitor_hotels</p></div><span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200">{competitors.length} enregistré(s)</span></div>
