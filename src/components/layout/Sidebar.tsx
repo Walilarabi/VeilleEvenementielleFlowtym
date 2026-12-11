@@ -14,6 +14,7 @@ import {
   Sparkles,
   CalendarRange,
   ClipboardCheck,
+  BookOpen,
 } from 'lucide-react';
 
 export type NavTab =
@@ -30,7 +31,8 @@ export type NavTab =
   | 'settings'
   | 'intelligence'
   | 'opportunities'
-  | 'geo';
+  | 'geo'
+  | 'guide';
 
 export type SidebarMode = 'compact' | 'full' | 'hidden';
 
@@ -79,6 +81,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'connectivity', label: 'Connectivité', icon: Zap },
     { id: 'reports', label: 'Rapports', icon: FileText },
     { id: 'settings', label: 'Paramètres & Profil', icon: Users },
+    { id: 'guide', label: "Guide d'utilisation", icon: BookOpen },
   ];
 
   return (

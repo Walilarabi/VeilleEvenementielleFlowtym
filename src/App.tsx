@@ -48,6 +48,7 @@ const DateDetailModal = React.lazy(() => import('./components/events/DateDetailM
 const HotelConnectivityHub = React.lazy(() => import('./components/connectivity/HotelConnectivityHub').then((module) => ({ default: module.HotelConnectivityHub })));
 const RatePlanningView = React.lazy(() => import('./components/planning/RatePlanningView').then((module) => ({ default: module.RatePlanningView })));
 const RateIntelligenceView = React.lazy(() => import('./components/pricing/RateIntelligenceView').then((module) => ({ default: module.RateIntelligenceView })));
+const UserGuideView = React.lazy(() => import('./components/help/UserGuideView').then((module) => ({ default: module.UserGuideView })));
 const ReportsAndAutomationsHub = React.lazy(() => import('./components/reports/ReportsAndAutomationsHub').then((module) => ({ default: module.ReportsAndAutomationsHub })));
 import { useGlobalShortcuts } from './hooks/useGlobalShortcuts';
 const CommandPaletteModal = React.lazy(() => import('./components/modals/CommandPaletteModal').then((module) => ({ default: module.CommandPaletteModal })));
@@ -1008,6 +1009,8 @@ export default function App() {
               onNavigateToDecisionCenter={() => setActiveTab('opportunities')}
             />
           )}
+
+          {activeTab === 'guide' && <UserGuideView />}
 
           {/* TAB 7: PARAMÈTRES (Hotel portfolio, Veille Géo & Supabase) */}
           {activeTab === 'settings' && (
