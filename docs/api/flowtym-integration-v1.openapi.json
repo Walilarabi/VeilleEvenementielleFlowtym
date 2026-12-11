@@ -193,6 +193,9 @@
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
           },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
           "500": {
             "$ref": "#/components/responses/Error"
           },
@@ -320,6 +323,9 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
           },
           "500": {
             "$ref": "#/components/responses/Error"
@@ -456,6 +462,9 @@
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
           },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
           "500": {
             "$ref": "#/components/responses/Error"
           },
@@ -579,6 +588,9 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
           },
           "500": {
             "$ref": "#/components/responses/Error"
@@ -706,6 +718,9 @@
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
           },
           "500": {
             "$ref": "#/components/responses/Error"
@@ -904,6 +919,9 @@
           "400": {
             "$ref": "#/components/responses/Error"
           },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
           "404": {
             "$ref": "#/components/responses/Error"
           }
@@ -917,7 +935,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "Jeton d'accès Supabase d'un compte d'intégration dédié (rôle revenue manager ou administrateur de l'hôtel). Obtenu par POST /auth/v1/token?grant_type=password."
+        "description": "Jeton d'accès Supabase d'un compte d'intégration dédié (rôle « integration », rattaché aux seuls hôtels qu'il alimente ; à défaut revenue manager ou administrateur). Obtenu par POST /auth/v1/token?grant_type=password."
       },
       "supabaseApiKey": {
         "type": "apiKey",
