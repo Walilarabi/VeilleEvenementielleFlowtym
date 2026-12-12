@@ -405,3 +405,21 @@ Environnement : identique au §14. Fichier réel lu en local uniquement ; rien n
 - Rendu du panneau (React, rendu serveur local sur l'export réel) : s'affiche sans erreur ; aucun test navigateur.
 - Passage sur l'export réel : chiffres agrégés dans `docs/EXPECTED_ON_THE_BOOKS.md` §3. Aucune validation : pas de nuit passée, donc pas de backtest. La prévision des nuits du 15 au 24/12 y est consignée pour un contrôle hors échantillon.
 - Rapport Topsys PDF (11/12) : lecture locale ponctuelle par coordonnées, chambres typées occupées = 45 − « Libres » sur 28 nuits sur 28. Aucun code produit, aucun test : ce n'est pas un import.
+
+## 16. Durcissement du moteur `pricing_v3_5_room_type` (12/12/2026)
+
+Données : uniquement synthétiques (générateur à graine fixe). Détail des constats : `RECOMMENDATION_ENGINE.md` §0.
+
+| Fichier | Tests | Ce qui est vérifié |
+|---|---:|---|
+| `src/domain/pricingEngineProperties.test.ts` | 18 | monotonie (occupation, tarifs concurrents, demande marché), plancher/plafond/variation, variation journalière entre deux calculs, source absente = neutre, source périmée = absente, indépendance à l'ordre des lignes, hiérarchie des typologies (250 cas), absence d'inversion de sens sur 20 jours, avertissements de paramétrage, garde-fou carnet attendu jamais plus agressif (500 cas), source différente non appliquée, pas de baisse sous le marché sans marché faible, familles de sources, délai en jour local, déclaration `knowledge` |
+| `src/domain/restrictionAdvisor.test.ts` | 7 | intervalle de Wilson, profil 7 nuits et plus détecté et chiffré, population jugée, aucune proposition sans différence significative, petit échantillon, canal jamais proposé à la fermeture |
+| `src/domain/calibration.test.ts` | 4 | carnet reconstitué à un instant passé, courbe de montée en charge (médiane, monotonie, échelle, avertissements), pas de nuit future, fichiers de backtest |
+| `src/domain/tariffRules.test.ts` | +2 | NRF strictement sous le flexible ou refusé (2 000 cas), tarif dérivé croissant avec la référence |
+| `src/domain/pricingEngine.test.ts`, `mandatoryScenarios.test.ts` | modifiés | contributions = score brut ; score effectif réduit par la couverture ; S09 : carnet seul = une famille, maintien expliqué, `minimum_sources: 1` pour piloter sur le carnet |
+
+Exécution locale (12/12/2026, `npx tsx --test src/domain/*.test.ts`) : 256 tests, 238 réussis, 18 en échec. Les 18 échecs sont **tous** les tests qui chargent la bibliothèque Excel `xlsx` (importVolume, lighthouseImport, manualIngestion, pmsPlanningImport, realExportFormats, flowtymImportModel) : le paquet est servi par `cdn.sheetjs.com`, inaccessible depuis l'environnement de développement de ce lot ; aucun de ces fichiers n'est touché par le lot. La CI GitHub (qui installe `xlsx`) fait foi pour eux. Tous les tests du moteur, des KPI, du backtest, des scénarios obligatoires, du planning et du cockpit passent.
+
+Backtest synthétique (`npx tsx scripts/backtest.ts --synthetic`), avant → après : hausses 73 → 62 (réussite 21,9 % → 24,2 %), baisses 45 → 36 (88,9 % → 97,2 %), nuits ≥ 85 % sans hausse 2 → 3, variation absolue moyenne 2,87 % → 2,26 %, inversions 0 → 0, maintiens pour données insuffisantes 0 → 2. Jeu en partie circulaire : aucune conclusion sur un marché réel.
+
+Non testé : la route Edge Function avec le carnet attendu (pas de Deno ni de base locale dans ce lot ; `deno check` en CI), l'affichage des propositions de restriction et de `knowledge` dans le navigateur.

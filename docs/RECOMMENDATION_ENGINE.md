@@ -1,8 +1,36 @@
 # FLOWTYM RMS — Moteur de recommandation tarifaire
 
-Version : `pricing_v3_4_room_type` (11/12/2026) : un carnet supérieur à la capacité de la typologie ou de l'hôtel est un conflit d'inventaire (maintien, motif `otb_exceeds_capacity`), constaté sur l'export D-EDGE réel (`REAL_EXPORTS_VALIDATION.md`). Précédente : `pricing_v3_3_room_type` (11/12/2026) : garde de hiérarchie entre typologies (§5, point 7). Précédente : `pricing_v3_2_room_type` (11/12/2026) : signal événement revu, voir `EVENT_INTELLIGENCE.md` §4 (un événement ne baisse jamais la demande, fenêtre d'impact, exclusions, veille périmée) et contexte calendrier officiel en preuve, de poids 0. Précédente : `pricing_v3_1_room_type`, qui remplaçait `pricing_v3_room_type` (ajout du repli « hôtel entier » et des données importées, voir `IMPORTED_DATA_IN_ENGINE.md`), lui-même successeur de `pricing_v2_room_type`.
+Version : `pricing_v3_5_room_type` (12/12/2026) : durcissement après revue critique et tests par propriétés (§0 et §11), carnet attendu en garde-fou, propositions de restriction de séjour (§12), protocole de calibration (§13), démarrage sans historique (§14). **Toujours validé sur données synthétiques seulement : plus solide, pas plus juste.**
+Précédente : `pricing_v3_4_room_type` (11/12/2026) : un carnet supérieur à la capacité de la typologie ou de l'hôtel est un conflit d'inventaire (maintien, motif `otb_exceeds_capacity`), constaté sur l'export D-EDGE réel (`REAL_EXPORTS_VALIDATION.md`). Précédente : `pricing_v3_3_room_type` (11/12/2026) : garde de hiérarchie entre typologies (§5, point 7). Précédente : `pricing_v3_2_room_type` (11/12/2026) : signal événement revu, voir `EVENT_INTELLIGENCE.md` §4 (un événement ne baisse jamais la demande, fenêtre d'impact, exclusions, veille périmée) et contexte calendrier officiel en preuve, de poids 0. Précédente : `pricing_v3_1_room_type`, qui remplaçait `pricing_v3_room_type` (ajout du repli « hôtel entier » et des données importées, voir `IMPORTED_DATA_IN_ENGINE.md`), lui-même successeur de `pricing_v2_room_type`.
 Code : `supabase/functions/revenue-api/_shared/pricingEngine.ts` (moteur pur) et `roomTypeRecommendationEngine.ts` (score et garde-fous), appelés par la route `POST /hotels/{id}/recommendations-v2-generate` de l'Edge Function `revenue-api`.
 Indicateurs utilisés : `docs/KPI_DICTIONARY.md`.
+
+## 0. Revue critique du 12/12/2026 : ce qui était faux, ce qui reste hypothèse
+
+Revue menée comme un revenue manager senior et un ingénieur sceptique, sur le code de `pricing_v3_4` et ses tests, puis par 18 tests par propriétés (`src/domain/pricingEngineProperties.test.ts`, générateur à graine fixe, jeux synthétiques). Classement : **faux** = défaut corrigé ; **fragile** = comportement défendable mais non déclaré, désormais déclaré ou borné ; **hypothèse** = non vérifiable sans données réelles.
+
+| # | Constat | Classement | Effet métier | Traitement (v3.5) |
+|---|---|---|---|---|
+| 1 | `minimum_sources = 2` satisfait par occupation + pickup, qui viennent **du même carnet** | faux | un carnet erroné (doublons, fantômes) se « confirme » lui-même et suffit à bouger le prix | `minimum_sources` compte des **familles** indépendantes (carnet, concurrence, marché, événements) ; ancienne règle disponible par `independent_sources_rule: "signals"` |
+| 2 | Une source qui disparaît renormalise les poids : la proposition peut devenir **plus forte** quand on sait moins (occupation 90 + concurrence 20 → normal ; concurrence périmée → exceptionnel) | faux | hausse maximale déclenchée par une panne Lighthouse | score effectif = 50 + (score − 50) × couverture effective (`score_shrinkage: "coverage"`) ; propriété P6 : une source absente pèse exactement comme une source neutre |
+| 3 | La « variation maximale journalière » ne bornait que chaque calcul : deux calculs validés dans la journée = deux variations maximales | faux | dérive non voulue (+30 % en un jour pour un plafond de 15 %) | borne supplémentaire par rapport au tarif observé il y a 24 h, sans jamais forcer un retour (P5) |
+| 4 | Occupation basse ⇒ baisse, même quand l'hôtel est **déjà sous la médiane concurrente** | faux (au regard du constat réel : 47 % d'occupation, déjà ~21 % sous le marché) | baisse sans preuve qu'elle remplira | pas de baisse sous la médiane concurrente sans source externe montrant un marché faible ; maintien `HOLD_CUT_ALREADY_BELOW_MARKET` expliqué (P15) ; levable par `allow_cut_below_compset_median: true` |
+| 5 | Carnet brut gonflé de réservations qui ne viendront pas (vague « visas ») sous la capacité : lu comme une demande forte | faux | hausse et pickup haussier injustifiés, puis pickup très négatif à J-3 quand elles s'annulent | garde-fou carnet attendu (§11.2, P12-P14) |
+| 6 | Garde-fou carnet attendu, première version : ramener le pickup vers 50 pouvait, par agrégation, transformer un maintien en **baisse** | faux (trouvé par P12 avant livraison) | baisse créée par un garde-fou censé rendre prudent | décision gardée = la moins éloignée du tarif actuel entre lecture brute et lecture attendue ; sens opposés ⇒ maintien `HOLD_PHANTOM_BOOKINGS` |
+| 7 | Délai calculé sur la date UTC | faux | entre 0 h et 1 h (2 h l'été) à Paris, J-2 lu J-1 : seuils et courbe décalés | délai en jour local de l'hôtel (`hotels.timezone`) (P17) |
+| 8 | Deux observations au même horodatage : la première lue gagnait | faux | deux ordres de lecture, deux résultats ; rejeu non garanti | départage stable ; photo de carnet à deux totaux divergents ignorée (P8) |
+| 9 | Remise NRF annulée par l'arrondi (BAR 100 €, NRF −2 % aux 5 € = 100 €) | faux | NRF au prix du flexible, sans alerte | refus `rounding_cancels_variation` (`tariffRules.ts`, test par propriété) |
+| 10 | Signal concurrence calculé avec **notre** tarif du jour : il réagit immédiatement à nos propres changements | fragile | convergence vers la médiane plutôt que vers la demande ; oscillation possible si son poids est fort et la zone neutre étroite | avertissement de paramétrage chiffré (`configWarnings`) ; P10 : aucune inversion de sens sur 20 jours quand la configuration n'est pas signalée |
+| 11 | Paliers en escalier (64,9 → 0 % ; 65 → +5 %) | fragile | sensibilité au bruit autour des seuils | assumé (lisible pour l'hôtelier) ; zone neutre obligatoire recommandée, `normal ≠ 0` signalé |
+| 12 | Événements **et** indice de demande Lighthouse pondérés ensemble | hypothèse | l'indice reflète déjà en partie les événements connus : double comptage possible | avertissement ; à mesurer au backtest (§13) |
+| 13 | Absence d'événement « constatée » (veille récente) comptait comme une source | fragile | une non-observation suffisait à atteindre le minimum de sources | compte dans le score, plus dans les sources indépendantes |
+| 14 | Concurrents complets (sans tarif) exclus de la médiane | hypothèse | tension du marché sous-estimée, biais à la baisse | déclaré dans `knowledge.unknowns` ; correction possible quand Lighthouse fournit le statut complet de chaque concurrent |
+| 15 | Poids, seuils, échelles, amplitudes des paliers | hypothèse | non calibrés | inchangés ; protocole de calibration §13 ; `knowledge.maturity = "cold_start"` affiché |
+| 16 | Le moteur ne vérifie pas que le BAR proposé laisse des plans dérivés valides (plancher d'un NRF) | fragile, non traité | une baisse de BAR peut rendre un plan dérivé invalide, signalé seulement au planning | à traiter quand les règles de plans seront chargées par la route |
+
+Ce qui est **vérifié** : les invariants ci-dessus, par tests (déterminisme, monotonie en occupation, en tarifs concurrents et en demande marché, bornes, variation journalière, hiérarchie des typologies sur 250 cas aléatoires, absence d'oscillation, prudence du garde-fou). Ce qui ne l'est **pas** : que les tarifs proposés soient les bons pour un hôtel réel. Aucun gain de chiffre d'affaires n'est estimé ni revendiqué.
+
+Effet sur le backtest synthétique (§7.2, même jeu, même graine) : hausses 73 → 62 (taux de réussite 21,9 % → 24,2 %), baisses 45 → 36 (88,9 % → 97,2 % finies sous 55 %), nuitées finies ≥ 85 % sans hausse 2 → 3, variation absolue moyenne 2,87 % → 2,26 %, 2 maintiens pour données insuffisantes. Le moteur bouge moins et se trompe un peu moins sur ce jeu ; ce jeu étant en partie circulaire, ce n'est pas une preuve.
 
 ## 1. Ce que le moteur fait, et ce qu'il ne fait pas
 
@@ -46,11 +74,12 @@ Un signal absent, périmé ou incohérent vaut **inconnu** (`null`) avec une rai
 
 ## 5. Décision
 
-1. Score de demande = moyenne pondérée des signaux **disponibles** (poids renormalisés).
-2. **Couverture des sources** = poids couverts / poids totaux × 100. Stockée dans la colonne historique `confidence_score` mais affichée « Couverture » : ce n'est **pas** une confiance statistique.
-3. Suffisant si : aucune incohérence d'inventaire, au moins `minimum_sources` signaux et couverture ≥ `minimum_weight_coverage_pct`. Sinon **MAINTENIR** (tarif inchangé) avec la liste des sources manquantes.
+1. Score brut = moyenne pondérée des signaux **disponibles** (poids renormalisés) ; les contributions affichées somment à ce score brut.
+2. **Couverture effective** = Σ poids × fiabilité des signaux disponibles / poids totaux × 100 (fiabilité 1, sauf carnet douteux : §11.2). Stockée dans la colonne historique `confidence_score`, affichée « Couverture » : ce n'est **pas** une confiance statistique.
+2 bis. Score effectif = 50 + (score brut − 50) × couverture effective (v3.5, `score_shrinkage`). C'est lui qui fixe le palier.
+3. Suffisant si : aucune incohérence d'inventaire, au moins `minimum_sources` **familles indépendantes** (v3.5) et couverture ≥ `minimum_weight_coverage_pct`. Sinon **MAINTENIR** (tarif inchangé) avec la liste des sources manquantes et le décompte des familles.
 4. Palier : faible / normal / élevé / exceptionnel selon `thresholds` ; variation demandée = `rate_adjustments_pct` du palier.
-5. Garde-fous : variation bornée par `max_daily_rate_change_pct`, tarif borné par plancher et plafond ; l'explication signale quand la borne a rogné la variation.
+5. Garde-fous : variation bornée par `max_daily_rate_change_pct` par rapport au tarif actuel **et** au tarif observé il y a 24 h (v3.5), tarif borné par plancher et plafond ; l'explication signale quand la borne a rogné la variation. Puis : pas de baisse sous la médiane concurrente sans marché faible (§11.3), garde-fou carnet attendu (§11.2).
 7. **Hiérarchie des typologies** (depuis `pricing_v3_3_room_type`) : pour une même nuitée, si une typologie moins chère aujourd'hui recevait une proposition supérieure ou égale à celle d'une typologie plus chère (ex. Standard 100 → 130 EUR quand la Supérieure 120 → 120 EUR), les deux propositions en conflit qui changent le tarif sont ramenées au tarif actuel (`strategyCode: HOLD_ROOM_TYPE_ORDER`), avec l'explication « MAINTENIR : … inverserait la hiérarchie … arbitrage du revenue manager requis » et la preuve `evidence.roomTypeOrder` (proposition avant garde, typologie en conflit). Le moteur ne recalcule pas un tarif « compatible » : il n'a pas d'élasticité pour choisir lequel bouger. Test : scénario 23 de `src/domain/mandatoryScenarios.test.ts`.
 6. Blocages : somme des capacités des typologies ≠ capacité de l'hôtel, ou écart entre inventaire PMS et carnet supérieur à `inventory_reservation_tolerance_rooms` (1 par défaut) ⇒ statut `conflicted`, aucune variation.
 
@@ -89,7 +118,7 @@ Lecture honnête : ce résultat prouve que la mécanique est cohérente, **pas q
 - Les **échelles et seuils** (poids, `compset_gap_scale_pct`, échelles de pickup, courbe de montée en charge) sont des hypothèses de paramétrage. Ils devront être calibrés sur l'historique de l'hôtel (la courbe de montée en charge se déduit directement des photos du carnet de l'année précédente).
 - Le pickup sans courbe de montée en charge reste centré sur zéro et donc biaisé à la hausse : configurer une courbe est fortement recommandé (le moteur le signale dans la preuve, champ `signals.pickup.detail.neutral`).
 - Événements simultanés : on retient le maximum, choix prudent qui évite le double comptage mais peut sous-estimer deux événements moyens concomitants.
-- Délai calculé sur la date UTC de l'instant de calcul ; un calcul entre 0 h et 1 h (heure de Paris) peut décaler le délai d'un jour.
+- ~~Délai calculé sur la date UTC~~ : corrigé en v3.5 (jour local de l'hôtel).
 - Comportement sur le projet Supabase réel : non vérifié (le connecteur n'a pas accès au projet `aliploqizujgovnlgjvg`).
 
 ## 8. Paramétrage `pricing_v1`
@@ -144,3 +173,114 @@ L'Edge Function fonctionne avec ou sans cette migration (avant : cellules signal
 | Lectures limitées à 10 000 lignes sans contrôle | données anciennes perdues en silence | refus explicite (413) |
 | Horloge lue à chaque cellule | lot incohérent, moteur impossible à tester ou rejouer | instant `asOf` unique injecté |
 | Champs d'évolution de la demande lus mais jamais sélectionnés | preuve incomplète | colonnes sélectionnées |
+
+## 11. Durcissement `pricing_v3_5_room_type` (12/12/2026)
+
+### 11.1 Nouvelles clés `pricing_v1` (toutes facultatives, défauts prudents)
+
+| Clé | Rôle | Défaut |
+|---|---|---|
+| `independent_sources_rule` | `families` : `minimum_sources` compte des familles (carnet = occupation + pickup) ; `signals` : ancienne règle | `families` |
+| `score_shrinkage` | `coverage` : écart du score à 50 réduit au prorata de la couverture ; `none` : ancien calcul | `coverage` |
+| `expected_otb_guard` | utiliser le carnet attendu comme garde-fou quand il est disponible | `true` |
+| `allow_cut_below_compset_median` | autoriser une baisse quand le tarif est déjà sous la médiane concurrente sans marché faible | `false` |
+| `calibration` | `{ calibrated_at, protocol_version, dataset_label }` : déclaration de calibration (§13) ; absente = `cold_start` | absente |
+| `occupancy_pace_curve_source` | `hotel_assumption` ou `calibrated_on_history` | non déclarée (= hypothèse) |
+
+Conséquence assumée : avec `minimum_sources = 2` et ni concurrence, ni demande marché, ni événement validé, le moteur **maintient** et dit pourquoi (scénario S09 modifié). Un hôtel qui veut piloter sur son seul carnet le déclare (`minimum_sources: 1`).
+
+Nouveaux motifs de maintien : `HOLD_CUT_ALREADY_BELOW_MARKET`, `HOLD_PHANTOM_BOOKINGS`. Nouveaux champs de preuve : `rawScore`, `effectiveScore`, `independentFamilies`, `guardrails.dailyReferenceBar` / `dailyCapApplied`, `phantomGuard`, `phantomHeld`, `cutHeldBelowMarket`, `compsetGapPct`, `knowledge` (§14), `configWarnings`, `hardening`, `timeZone`.
+
+### 11.2 Carnet attendu en garde-fou (réservations fantômes)
+
+Source : `expectedOnTheBooks.ts` (`docs/EXPECTED_ON_THE_BOOKS.md`), lu par la route de génération sur 12 mois d'historique. Il n'est appliqué que s'il porte sur **la même source** que le carnet lu par le moteur (sinon `phantomGuard.applied = false`, motif `expected_otb_other_source`, et c'est dit dans `knowledge`). Pour chaque nuit, fiabilité r = attendu / brut (niveau hôtel, appliquée à chaque typologie : hypothèse d'une même part de fantômes par typologie).
+
+1. Occupation : on calcule le signal sur le carnet brut et sur le carnet attendu (occupation × r) ; on retient la valeur de cet intervalle **la plus proche de 50**. Des réservations qui ne viendront pas ne justifient pas une hausse ; un modèle d'annulation encore biaisé (il l'est : `EXPECTED_ON_THE_BOOKS.md` §4) ne justifie pas une baisse.
+2. Pickup : ramené vers 50 au prorata de r (il compte les arrivées puis les annulations des fantômes).
+3. Couverture : poids de l'occupation et du pickup multipliés par r. Un écart brut/attendu important fait donc **baisser la couverture affichée** et peut conduire au maintien.
+4. Décision : entre la décision brute et la décision gardée, on retient la moins éloignée du tarif actuel ; sens opposés ⇒ maintien `HOLD_PHANTOM_BOOKINGS`.
+
+Propriété vérifiée (P12, 500 cas) : avec le garde-fou, la proposition est de même sens ou maintenue, d'amplitude inférieure ou égale, de couverture inférieure ou égale. Pourquoi c'est branché sans backtest : par construction le garde-fou ne peut que modérer ; il ne fabrique jamais de mouvement. Le carnet attendu n'est **pas** utilisé pour pousser une hausse ni pour surréserver.
+
+Inchangé : un carnet brut **au-dessus de la capacité** reste un conflit de données (maintien `otb_exceeds_capacity`) ; avec Topsys comme source de référence (les réservations écartées par l'hôtel n'y figurent pas), ce cas ne devrait plus se produire.
+
+### 11.3 Pas de baisse « par réflexe »
+
+Quand la proposition est une baisse, que la médiane concurrente est **au-dessus** du tarif de la typologie de référence, et que la demande marché n'est pas mesurée sous le seuil « normal » (inconnue ou plus haute) : maintien, avec l'explication « Rien ne prouve qu'une baisse remplirait l'hôtel : vérifier visibilité, distribution, conditions et restrictions avant de toucher au prix ». Une baisse reste possible au-dessus du marché, ou quand une source externe montre un marché faible (P15). Ce n'est pas une règle de « suivi » des concurrents : le moteur ne s'aligne jamais sur eux, il refuse seulement de baisser sans preuve.
+
+### 11.4 Ce qui reste fragile après v3.5
+
+- La fiabilité r est une moyenne par nuit, appliquée uniformément aux typologies.
+- Le seuil « marché faible » réutilise le seuil `normal` du score : non calibré.
+- Le signal concurrence reste auto-référent (#10) : la seule protection est l'avertissement de paramétrage et la zone neutre.
+
+## 12. Propositions de restriction de séjour (brief §7.2)
+
+Code : `supabase/functions/revenue-api/_shared/restrictionAdvisor.ts`, tests `src/domain/restrictionAdvisor.test.ts`. Exposé dans `GET /hotels/{id}/performance-summary` (bloc `expectedOnTheBooks.restrictionAdvice`), affiché dans le panneau « Carnet brut et carnet attendu » de la page Rapports.
+
+- Population jugée : arrivées **passées**, réservations faites avant J-4 et encore actives à J-4. Issue : annulée dans les 4 derniers jours ou non (`lateWindowDays`, 4 par défaut, choisi d'après le constat réel J-3 ; paramètre déclaré).
+- Profils : durée de séjour (1, 2-3, 4-6, 7, 8+ nuits) et règles « N nuits et plus » (N = 4 à 8). Le canal est calculé pour information, **jamais proposé à la fermeture** (déplacement constaté entre canaux).
+- Critère : au moins 20 chambres jugées dans le profil et dans le reste, et borne basse de Wilson à 95 % du profil > borne haute du reste. Pour « N nuits et plus », chaque tranche à partir de N doit aussi dépasser les séjours de moins de N nuits. Sans différence significative : **aucune** proposition.
+- Chaque proposition chiffre la part des annulations tardives visées, la part des séjours honorés qui auraient été touchés (coût en vrais clients, non convertible en euros sans élasticité), et les réservations actives à venir concernées ; options (conditions renforcées sur ce profil, durée maximale sur tarifs flexibles, essai limité dans le temps) et risques (fuite vers 6 nuits, capacités du channel manager non vérifiées).
+- Statut `proposal`, `requiresHumanValidation: true`, `sentExternally: false` : rien n'est appliqué ni transmis.
+
+Non fait : protection des dernières chambres par restriction (MinLOS, fermeture des plans remisés) et détection d'anomalie concurrentielle. Le premier demande une prévision de demande non contrainte que FLOWTYM n'a pas ; le second, des snapshots Lighthouse quotidiens. Sur les données réelles du 11/12, l'analyse manuelle (`EXPECTED_ON_THE_BOOKS.md` §5 bis) désignait les séjours de 7 nuits ; ce module rend ce calcul reproductible mais n'a pas été exécuté sur le fichier réel dans ce lot (fichier non conservé, dépôt public).
+
+## 13. Protocole de calibration (à dérouler dès réception des données)
+
+But : que l'arrivée des données prenne des heures, pas des jours, et qu'aucun paramètre ne soit adopté sans critère de rejet écrit **avant** de voir le résultat.
+
+### 13.1 Données nécessaires (anonymisées, jamais commitées)
+
+| # | Donnée | Pourquoi | Indispensable |
+|---|---|---|---|
+| D1 | Liste de réservations **Topsys** (PMS, source de référence) sur 12 à 24 mois **y compris séjours passés** : référence, statut, date de création, date d'annulation, arrivée, départ, chambres, typologie, canal, montant | carnet reconstitué à toute date passée, courbe de montée en charge, réalisé, annulations | oui |
+| D2 | Même extraction **D-EDGE sans filtre sur l'arrivée** | rapprochement D-EDGE / PMS (réservations écartées par l'hôtel), annulations par canal | oui |
+| D3 | Historique des **tarifs BAR** publiés par typologie et date (export planning ou channel manager, horodaté) | rejouer le moteur avec le tarif réellement en vente | oui pour le backtest de décision |
+| D4 | Snapshots Lighthouse **quotidiens** (tarifs concurrents, indice de demande) sur la même période | poids concurrence/marché, double comptage événements | souhaitable |
+| D5 | Capacité réelle par nuit (hors service, chambres fictives Topsys) | dénominateur exact | oui |
+| D6 | Budget mensuel | lecture des écarts, pas de calibration | non |
+
+### 13.2 Exécution (environ une demi-journée)
+
+1. Anonymiser D1 au format de `scripts/calibration/prepare.ts` (le script refuse toute colonne nominative), le déposer sous `backtest-data/<hotel>/` (ignoré par git).
+2. `npx tsx scripts/calibration/prepare.ts --reservations … --capacity … --room-types … --as-of … --from … --to … --out backtest-data/<hotel>` : produit `pace_curve.json` (courbe observée, toutes nuits, vendredi-samedi, dimanche-jeudi), `cancellation_curves.json`, `restriction_advice.json`, `otb.csv`, `actuals.csv`, `room_types.csv`.
+3. Ajouter `rates.csv` (D3) et, si disponible, `competitors.csv` (D4) ; écrire `config.json` avec la courbe proposée.
+4. Découpage temporel **figé avant calcul** : les 9 premiers mois pour estimer (courbe, échelles), les 3 derniers pour juger. Aucun réglage n'est retouché après lecture des résultats de la période de test ; un réglage retouché impose une nouvelle période de test.
+5. `npx tsx scripts/backtest.ts --dir backtest-data/<hotel> --config …` sur la période de test, avec l'ancienne configuration (référence), la nouvelle, et deux stratégies naïves : « ne jamais bouger » et « suivre la médiane concurrente ».
+6. Contrôle hors échantillon du carnet attendu : prévision consignée le 11/12 22:45 (15 → 24/12) contre arrivées réelles.
+
+### 13.3 Mesures
+
+- Courbe : erreur absolue médiane entre occupation au carnet à J-d et occupation attendue, par délai, sur la période de test ; dispersion (p25-p75).
+- Direction : part des hausses sur des nuits finies ≥ 85 %, des baisses sur des nuits finies < 55 %, nuits pleines sans hausse, hausses sur nuits finies < 55 %.
+- Stabilité : inversions de sens d'un calcul à l'autre, variation absolue moyenne.
+- Carnet attendu : biais (attendu − réalisé) et erreur absolue par délai et par canal ; couverture des intervalles ± 2 écarts types.
+- Restrictions : sur la période de test, les profils proposés sur la période d'estimation restent-ils significatifs ?
+
+### 13.4 Critères de rejet (une seule condition suffit à ne pas adopter)
+
+- La nouvelle configuration fait moins bien que « ne jamais bouger » sur la part de mouvements dans le bon sens.
+- Hausses sur des nuits finies < 55 % : plus de 5 % des hausses.
+- Inversions de sens d'un jour à l'autre : plus de 2 % des cellules.
+- Courbe : erreur absolue médiane à J-7 supérieure à 10 points d'occupation, ou courbe estimée sur moins de 180 nuits.
+- Carnet attendu : biais à J-7 au-delà de ± 15 % du réalisé, ou moins de 80 % des nuits dans ± 2 écarts types.
+- Un profil de restriction n'est conservé que s'il reste significatif sur la période de test.
+
+Adoption : écrire `calibration` (`calibrated_at`, `protocol_version: "calibration_v1"`, `dataset_label`) et `occupancy_pace_curve_source: "calibrated_on_history"` dans `pricing_v1` ; consigner les mesures dans `TEST_REPORT.md`. Même après adoption, le backtest reste en boucle ouverte : **aucun gain de chiffre d'affaires** ne peut être affirmé sans test contrôlé (périodes ou typologies tirées au sort).
+
+## 14. Démarrage sans historique et déclaration de ce que le moteur ne sait pas
+
+Chaque recommandation porte `evidence.knowledge` :
+
+- `maturity` : `cold_start` (aucune calibration déclarée, cas actuel), `partially_calibrated` (courbe mesurée seulement), `calibrated`.
+- `unknowns` : phrases affichables, par exemple « Poids, seuils et amplitudes non calibrés », « Élasticité prix inconnue : l'amplitude de la variation est bornée, pas optimisée ; aucun gain de chiffre d'affaires n'est estimé », « Pas de courbe de montée en charge : l'occupation n'est interprétée qu'à J-7 ou moins », « Annulations futures non estimées », « Carnet attendu calculé sur une source partielle », « Concurrents complets non comptés ».
+
+Stratégie de démarrage (ce qui est implémenté, pas une promesse) :
+
+1. Sans courbe de montée en charge, l'occupation n'est lue qu'à J-7 ou moins ; au-delà, seuls les signaux externes (concurrence, marché, événements validés) et le pickup comparé à zéro parlent, et deux familles indépendantes sont exigées.
+2. Une source manquante pèse comme neutre et fait baisser la couverture ; sous le minimum, maintien expliqué.
+3. Pas de baisse sous le marché sans marché faible ; variation journalière bornée ; hiérarchie des typologies préservée.
+4. Dès qu'une liste de réservations avec séjours passés existe, la courbe se mesure (§13) : c'est le premier pas pour sortir de `cold_start`.
+
+Ce que l'interface doit encore faire : afficher `knowledge.unknowns` dans le lecteur de recommandation du Decision Center (non fait dans ce lot).

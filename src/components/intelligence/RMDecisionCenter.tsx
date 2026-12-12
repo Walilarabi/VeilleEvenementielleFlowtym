@@ -469,12 +469,22 @@ const WhyPanel: React.FC<{ row: RecommendationRow }> = ({ row }) => {
   const { used, missing } = describeSignals(row.evidence);
   const reasons: string[] = Array.isArray(row.evidence?.reasons) ? row.evidence!.reasons : [];
   const guard = row.evidence?.guardrails as { floor?: number; ceiling?: number; maxChangePct?: number } | undefined;
+  // v3.5 : ce que le moteur ne sait pas (maturité, inconnues), affiché tel que le moteur le déclare.
+  const knowledge = row.evidence?.knowledge as { maturity?: string; unknowns?: string[] } | undefined;
+  const maturityLabel = knowledge?.maturity === 'cold_start' ? 'Moteur non calibré (démarrage sans historique)'
+    : knowledge?.maturity === 'partially_calibrated' ? 'Moteur partiellement calibré' : knowledge?.maturity === 'calibrated' ? 'Moteur calibré' : null;
   return (
     <div className="grid gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-xs text-slate-700 md:grid-cols-3 dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-200">
       <div>
         <p className="font-semibold text-slate-900 dark:text-white">{strategyLabel(row.strategy_code)}</p>
         <p className="mt-1 leading-relaxed text-slate-600 dark:text-slate-300">{humanizeEngineText(row.explanation)}</p>
         {guard && <p className="mt-2 text-[11px] text-slate-500">Garde-fous : plancher {money(guard.floor ?? null, row.currency)}, plafond {money(guard.ceiling ?? null, row.currency)}, variation maximale {guard.maxChangePct ?? '—'} %.</p>}
+        {maturityLabel && (
+          <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50/70 p-2 text-[11px] text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+            <p className="font-semibold">{maturityLabel} : ce que le moteur ne sait pas</p>
+            {knowledge?.unknowns?.length ? <ul className="mt-1 list-disc space-y-0.5 pl-4">{knowledge.unknowns.map((u) => <li key={u}>{u}</li>)}</ul> : null}
+          </div>
+        )}
       </div>
       <div>
         <p className="font-semibold text-slate-900 dark:text-white">Ce que le moteur a observé</p>

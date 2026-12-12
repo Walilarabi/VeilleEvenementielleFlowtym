@@ -133,6 +133,12 @@ Fichier de reprise : toute session qui reprend la mission lit ce fichier en prem
 ### 11/12/2026 (nuit) — Rapport Topsys « NUMEROS » (PDF)
 - Planning chambres Topsys 11/12-07/01, lu hors produit (coordonnées des caractères), contrôlé 28/28 nuits contre la ligne « Libres ». 21/12 : 21 chambres réelles occupées au PMS, 24 lignes fictives, 207 actives D-EDGE, 33,8 attendues. Occupation réelle 15-31/12 : 46,8 %. PDF non importable de façon fiable (noms, aucun identifiant) : demander l'export Excel/CSV. `docs/REAL_EXPORTS_VALIDATION.md` §6.
 
+### 12/12/2026 (nuit) — Moteur `pricing_v3_5` : revue critique, tests par propriétés, carnet attendu, restrictions, calibration
+
+- Revue critique (`RECOMMENDATION_ENGINE.md` §0) : 9 défauts corrigés (sources redondantes comptées deux fois, renormalisation qui durcit la proposition quand une source manque, variation « journalière » non journalière, baisse sous le marché par réflexe, carnet gonflé de fantômes, délai UTC, ordre de lecture, NRF égal au flexible après arrondi, garde-fou qui pouvait créer une baisse), 7 fragilités déclarées ou bornées.
+- Carnet attendu branché en garde-fou prudent (ne peut que modérer), restrictions de séjour proposées sur profils significatifs (Wilson), déclaration `knowledge` (maturité `cold_start`), protocole de calibration avec critères de rejet écrits d'avance et script `scripts/calibration/prepare.ts`.
+- 31 tests nouveaux, synthétiques ; aucun gain de chiffre d'affaires revendiqué. Rien appliqué au Supabase réel, aucune migration.
+
 ## Prochains chantiers recommandés (par priorité)
 
 1. ~~Planning tarifaire et configuration tarifaire~~ : **fait le 11/12 (reconstruit, pas porté ; les 7 tests en échec de la recette de `main` portaient sur du code non repris)**. Restent : application de la migration sur un environnement isolé, domaines de configuration de `main` non repris (saisons, segments, canaux), envoi PMS volontairement absent.
