@@ -153,8 +153,16 @@ test("S09 données de marché indisponibles : le moteur continue sur l'hôtel, s
   assert.equal(std.signals.compset.value, null);
   assert.equal(std.signals.compset.missingReason, "no_fresh_competitor_rates");
   assert.equal(std.signals.market_demand.value, null);
-  assert.equal(std.decision.sufficient, true);
-  assert.match(std.explanation, /manquent : .*concurren/i);
+  // v3.5 : occupation et pickup viennent du même carnet = une seule famille de sources. Avec
+  // minimum_sources = 2, le moteur continue (aucune erreur, signaux calculés) mais MAINTIENT et dit pourquoi.
+  assert.equal(std.decision.sufficient, false);
+  assert.deepEqual(std.decision.independentFamilies, ["carnet"]);
+  assert.match(std.explanation, /1 famille\(s\) indépendante\(s\) \(carnet\) pour 2 requise/);
+  assert.match(std.explanation, /Concurrence \(no_fresh_competitor_rates\)/);
+  // L'hôtel qui accepte de piloter sur son seul carnet le déclare : minimum_sources = 1.
+  const alone = cell(run({ reservationSnapshots: book(STD, [20, 23, 26, 28]), competitorRates: [] }, { minimum_sources: 1 }));
+  assert.equal(alone.decision.sufficient, true);
+  assert.match(alone.explanation, /manquent : .*concurren/i);
 });
 
 test("S10 PMS déconnecté : tarif et carnet périmés ne produisent aucune proposition, le flux est déclaré en retard", () => {

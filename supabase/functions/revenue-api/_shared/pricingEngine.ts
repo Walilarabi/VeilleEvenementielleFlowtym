@@ -1,5 +1,5 @@
 /**
- * FLOWTYM RMS — moteur de recommandation tarifaire (pricing_v3_4_room_type).
+ * FLOWTYM RMS — moteur de recommandation tarifaire (pricing_v3_5_room_type).
  *
  * Fonction pure : elle ne lit ni la base ni l'horloge. L'Edge Function charge
  * les données, appelle `generateRoomTypeRecommendations` avec un instant
@@ -28,7 +28,7 @@ import { buildEventSignals, parseEventSignalConfig, type EventImpactInput, type 
 import { calendarContextFor, type SchoolZone } from "./frenchCalendar.ts";
 
 /** v3.2 : signal événementiel recalé (jamais baissier), fenêtre d'impact, exclusions datées, contexte calendaire. */
-export const ENGINE_VERSION = "pricing_v3_4_room_type";
+export const ENGINE_VERSION = "pricing_v3_5_room_type";
 export const SIGNAL_KEYS: RoomTypeSignalKey[] = ["occupancy", "pickup", "event", "compset", "market_demand"];
 export type PickupWindowKey = "24h" | "3d" | "7d";
 const PICKUP_WINDOWS: PickupWindowKey[] = ["24h", "3d", "7d"];
@@ -86,6 +86,26 @@ export interface PricingConfig {
   marketDemand: { sourceChannel: string; los: number; guests: number } | null;
   /** `pricing_v1.event_signal` (facultatif) : fenêtre d'impact, confiance minimale, absence neutre. */
   eventSignal: EventSignalConfig;
+  /**
+   * v3.5 — durcissement (docs/RECOMMENDATION_ENGINE.md §11). Tous ces réglages rendent le moteur
+   * plus prudent par défaut ; chacun peut être désactivé explicitement.
+   */
+  hardening: {
+    /** "families" (défaut) : `minimum_sources` compte des familles indépendantes (carnet, concurrence, marché, événements). */
+    independentSources: "families" | "signals";
+    /** "coverage" (défaut) : l'écart du score à 50 est réduit au prorata de la couverture effective. */
+    scoreShrinkage: "coverage" | "none";
+    /** true (défaut) : le carnet attendu, s'il est fourni, sert de garde-fou contre les réservations fantômes. */
+    expectedOtbGuard: boolean;
+    /** false (défaut) : pas de baisse quand le tarif est déjà sous la médiane concurrente et que le marché n'est pas faible. */
+    allowCutBelowCompsetMedian: boolean;
+  };
+  /** Déclaration de calibration (`pricing_v1.calibration`) ; null = moteur non calibré (cas actuel). */
+  calibration: { calibratedAt: string; protocolVersion: string; datasetLabel: string } | null;
+  /** Origine déclarée de la courbe de montée en charge. */
+  paceCurveSource: "hotel_assumption" | "calibrated_on_history" | "undeclared";
+  /** Avertissements de paramétrage (non bloquants), recopiés dans chaque preuve. */
+  configWarnings: string[];
 }
 
 export type ConfigParseResult = { ok: true; config: PricingConfig } | { ok: false; error: string };
@@ -200,6 +220,31 @@ export function parsePricingConfig(
   const eventSignalParse = parseEventSignalConfig(cfg.event_signal);
   if (!eventSignalParse.ok) return { ok: false, error: `Configuration pricing_v1 invalide : ${eventSignalParse.error}` };
   const tolerance = cfg.inventory_reservation_tolerance_rooms == null ? 1 : num(cfg.inventory_reservation_tolerance_rooms);
+  const boolKey = (key: string, fallback: boolean): boolean | null =>
+    cfg[key] == null ? fallback : typeof cfg[key] === "boolean" ? cfg[key] as boolean : null;
+  const expectedOtbGuard = boolKey("expected_otb_guard", true);
+  const allowCutBelowCompsetMedian = boolKey("allow_cut_below_compset_median", false);
+  if (expectedOtbGuard === null || allowCutBelowCompsetMedian === null) {
+    return { ok: false, error: "expected_otb_guard et allow_cut_below_compset_median doivent valoir true ou false" };
+  }
+  const independentSources = cfg.independent_sources_rule == null ? "families" : str(cfg.independent_sources_rule);
+  const scoreShrinkage = cfg.score_shrinkage == null ? "coverage" : str(cfg.score_shrinkage);
+  if ((independentSources !== "families" && independentSources !== "signals") || (scoreShrinkage !== "coverage" && scoreShrinkage !== "none")) {
+    return { ok: false, error: "independent_sources_rule (families|signals) ou score_shrinkage (coverage|none) invalide" };
+  }
+  let calibration: PricingConfig["calibration"] = null;
+  if (cfg.calibration != null) {
+    const c = cfg.calibration as Json;
+    const calibratedAt = str(c?.calibrated_at), protocolVersion = str(c?.protocol_version), datasetLabel = str(c?.dataset_label);
+    if (!calibratedAt || !Number.isFinite(Date.parse(calibratedAt)) || !protocolVersion || !datasetLabel) {
+      return { ok: false, error: "calibration : calibrated_at (date), protocol_version et dataset_label requis" };
+    }
+    calibration = { calibratedAt, protocolVersion, datasetLabel };
+  }
+  const paceSourceRaw = cfg.occupancy_pace_curve_source == null ? "undeclared" : str(cfg.occupancy_pace_curve_source);
+  if (!["hotel_assumption", "calibrated_on_history", "undeclared"].includes(paceSourceRaw)) {
+    return { ok: false, error: "occupancy_pace_curve_source : hotel_assumption ou calibrated_on_history" };
+  }
   const maxInventoryAgeHours = num(cfg.max_inventory_age_hours);
   const maxRateAgeHours = cfg.max_rate_age_hours == null ? maxInventoryAgeHours : num(cfg.max_rate_age_hours);
 
@@ -225,6 +270,15 @@ export function parsePricingConfig(
     compset,
     marketDemand,
     eventSignal: eventSignalParse.config,
+    hardening: {
+      independentSources: independentSources as "families" | "signals",
+      scoreShrinkage: scoreShrinkage as "coverage" | "none",
+      expectedOtbGuard,
+      allowCutBelowCompsetMedian,
+    },
+    calibration,
+    paceCurveSource: paceSourceRaw as PricingConfig["paceCurveSource"],
+    configWarnings: [],
   };
 
   const totalWeight = SIGNAL_KEYS.reduce((s, k) => s + weights[k], 0);
@@ -241,7 +295,44 @@ export function parsePricingConfig(
   if (!valid) {
     return { ok: false, error: "Configuration pricing_v1 invalide : plan BAR public, weights, seuils, fraîcheur et dimensions des sources requis" };
   }
+  config.configWarnings = configWarnings(config);
   return { ok: true, config };
+}
+
+/**
+ * Avertissements de paramétrage non bloquants : incohérences qui ne rendent pas le calcul
+ * impossible mais le rendent fragile (oscillation, paliers non monotones, signaux redondants).
+ */
+export function configWarnings(config: PricingConfig): string[] {
+  const w: string[] = [];
+  const a = config.rateAdjustmentsPct;
+  if (!(a.low <= a.normal && a.normal <= a.high && a.high <= a.exceptional)) {
+    w.push("rate_adjustments_pct non croissant (faible ≤ normal ≤ élevé ≤ exceptionnel) : une demande plus forte peut produire un tarif plus bas.");
+  }
+  if (a.normal !== 0) {
+    w.push("rate_adjustments_pct.normal ≠ 0 : pas de zone neutre, le tarif bouge à chaque calcul même quand rien ne change (dérive cumulative).");
+  }
+  if (a.low > 0 || a.exceptional < 0 || a.high < 0) {
+    w.push("rate_adjustments_pct : sens incohérent (hausse en demande faible ou baisse en demande forte).");
+  }
+  if (config.compset && config.weights.compset > 0) {
+    // Écart de score produit par une variation maximale du tarif, via le seul signal concurrence
+    // (le tarif du jour entre dans le calcul de l'écart) : s'il dépasse la zone neutre, le moteur
+    // peut sauter d'un palier de baisse à un palier de hausse d'un calcul à l'autre.
+    const total = SIGNAL_KEYS.reduce((s, k) => s + config.weights[k], 0);
+    const swing = 50 * config.maxChangePct / config.compset.gapScalePct * config.weights.compset / total;
+    const neutralBand = config.thresholds.high - config.thresholds.normal;
+    if (swing >= neutralBand) {
+      w.push(`Risque d'oscillation : une variation de ${config.maxChangePct} % déplace le score de jusqu'à ${round(swing, 1)} points par le seul signal concurrence, plus que la zone neutre (${round(neutralBand, 1)} points).`);
+    }
+  }
+  if (config.weights.event > 0 && config.weights.market_demand > 0) {
+    w.push("Événements et demande marché sont tous deux pondérés : l'indice de demande Lighthouse reflète déjà en partie les événements connus du marché (double comptage possible, non mesuré).");
+  }
+  if (config.paceCurveSource !== "calibrated_on_history" && config.occupancy.paceCurve) {
+    w.push("Courbe de montée en charge non calibrée sur l'historique de l'hôtel : c'est une hypothèse.");
+  }
+  return w;
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +394,25 @@ export interface EngineInput {
   allowedSourceStatuses: string[];
   /** Origine des données chargées (sources de réservations, exclusions…), recopiée dans chaque preuve. */
   provenance?: Record<string, unknown>;
+  /** Fuseau de l'hôtel (ex. Europe/Paris) : le délai se compte en jours locaux. Absent = UTC (ancien comportement). */
+  timeZone?: string | null;
+  /**
+   * Carnet attendu par nuit (expectedOnTheBooks.ts), niveau hôtel, sur une source donnée. Sert de
+   * garde-fou : un carnet brut gonflé de réservations qui ne viendront pas ne doit ni pousser le
+   * tarif à la hausse ni être lu comme une demande sûre (docs/RECOMMENDATION_ENGINE.md §11.2).
+   */
+  expectedOtb?: ExpectedOtbInput | null;
+}
+
+export interface ExpectedOtbInput {
+  sourceSystem: string | null;
+  perimeter: "reference" | "partial_source" | null;
+  method: string;
+  nights: Array<{
+    stayDate: string; rawRoomsOtb: number; expectedRoomsOtb: number;
+    standardDeviationRooms: number; roomsWithUnestimatedSlices: number;
+  }>;
+  warnings?: string[];
 }
 
 export type SkipReason =
@@ -383,9 +493,15 @@ function latestKnown<T>(rows: T[], timeOf: (row: T) => string, asOfMs: number): 
   for (const row of rows) {
     const t = ms(timeOf(row));
     if (t === null || t > asOfMs) continue;
-    if (t > bestMs) { best = row; bestMs = t; }
+    // Égalité d'horodatage : départage stable, indépendant de l'ordre des lignes (avant v3.5,
+    // la première ligne lue gagnait, et deux ordres de lecture donnaient deux résultats).
+    if (t > bestMs || (t === bestMs && stableKey(row) > stableKey(best))) { best = row; bestMs = t; }
   }
   return best;
+}
+
+function stableKey(row: unknown): string {
+  return row === null || row === undefined ? "" : JSON.stringify(row, Object.keys(row as object).sort());
 }
 
 function groupBy<T>(rows: T[], keyOf: (row: T) => string | null): Map<string, T[]> {
@@ -423,7 +539,11 @@ export function reservationTotalsBySnapshot(rows: ReservationSnapshotRow[]): {
   const snapshots: TotalSnapshot[] = [];
   let ambiguousSnapshots = 0;
   for (const [snapshotAt, list] of bySnapshot) {
-    const total = list.find((r) => !r.segment && !r.channel);
+    const totals = list.filter((r) => !r.segment && !r.channel);
+    // Deux lignes totales divergentes dans la même photo : donnée contradictoire, photo ignorée
+    // (avant v3.5, la première lue faisait foi, selon l'ordre de lecture).
+    if (totals.length > 1 && new Set(totals.map((r) => String(toNumber(r.rooms_otb)))).size > 1) { ambiguousSnapshots++; continue; }
+    const total = totals[0];
     let rooms: number | null = null;
     let revenue: number | null = null;
     let leadTimeDays: number | null = null;
@@ -490,6 +610,61 @@ export function expectedOccupancy(curve: PacePoint[], leadDays: number): number 
   return null;
 }
 
+/** Date locale (AAAA-MM-JJ) d'un instant dans un fuseau ; null si le fuseau est inconnu. */
+function localDateIn(instantMs: number, timeZone: string): string | null {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(instantMs));
+    const get = (t: string) => parts.find((p) => p.type === t)?.value;
+    return `${get("year")}-${get("month")}-${get("day")}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Délai en jours entre la date locale de l'hôtel à `asOf` et la nuitée. Avant v3.5, la date UTC
+ * était utilisée : entre minuit et 1 h (2 h l'été) à Paris, le délai était faux d'un jour.
+ */
+export function leadDaysIn(asOf: string, stayDate: string, timeZone: string | null): number | null {
+  if (!timeZone) return calculateLeadDays(asOf, stayDate);
+  const asOfMs = ms(asOf);
+  const local = asOfMs === null ? null : localDateIn(asOfMs, timeZone);
+  if (local === null) return calculateLeadDays(asOf, stayDate);
+  return Math.round((Date.parse(`${stayDate}T00:00:00Z`) - Date.parse(`${local}T00:00:00Z`)) / 86_400_000);
+}
+
+/**
+ * Ce que le moteur sait et ne sait pas pour une cellule (v3.5) : déclaré dans la preuve et
+ * affichable tel quel. `maturity` : "cold_start" tant qu'aucune calibration n'est déclarée.
+ */
+export function knowledgeStatement(config: PricingConfig, ctx: {
+  leadDays: number | null;
+  expNight: ExpectedOtbInput["nights"][number] | null;
+  expectedOtb: ExpectedOtbInput | null;
+  phantomGuard: Record<string, unknown> | null;
+}): { maturity: "cold_start" | "partially_calibrated" | "calibrated"; unknowns: string[] } {
+  const unknowns: string[] = [];
+  if (!config.calibration) unknowns.push("Poids, seuils et amplitudes non calibrés sur l'historique de l'hôtel : paramétrage de départ.");
+  unknowns.push("Élasticité prix inconnue : l'amplitude de la variation est bornée, pas optimisée ; aucun gain de chiffre d'affaires n'est estimé.");
+  if (!config.occupancy.paceCurve) {
+    unknowns.push(`Pas de courbe de montée en charge : l'occupation n'est interprétée qu'à J-${config.occupancy.rawMaxLeadDays} ou moins.`);
+  } else if (config.paceCurveSource !== "calibrated_on_history") {
+    unknowns.push("Courbe de montée en charge déclarée par l'hôtel, non mesurée sur son historique.");
+  }
+  if (!ctx.expectedOtb) {
+    unknowns.push("Annulations futures non estimées : le carnet brut est lu tel quel.");
+  } else if (!ctx.expNight) {
+    unknowns.push("Carnet attendu indisponible pour cette nuit.");
+  } else {
+    if (ctx.expNight.roomsWithUnestimatedSlices > 0) unknowns.push(`${ctx.expNight.roomsWithUnestimatedSlices} chambre(s) traversent une tranche de délai sans taux d'annulation mesuré : carnet attendu en plafond.`);
+    if (ctx.expectedOtb.perimeter === "partial_source") unknowns.push(`Carnet attendu calculé sur une source partielle (${ctx.expectedOtb.sourceSystem ?? "inconnue"}), pas sur tout l'hôtel.`);
+    if (ctx.phantomGuard && ctx.phantomGuard.applied === false) unknowns.push("Carnet attendu calculé sur une autre source que le carnet lu : non appliqué.");
+  }
+  if (config.compset) unknowns.push("Concurrents complets (sans tarif) non comptés dans la médiane : la tension du marché peut être sous-estimée.");
+  const maturity = config.calibration ? "calibrated" : config.paceCurveSource === "calibrated_on_history" ? "partially_calibrated" : "cold_start";
+  return { maturity, unknowns };
+}
+
 const SIGNAL_LABELS: Record<RoomTypeSignalKey, string> = {
   occupancy: "Occupation", pickup: "Pickup", event: "Événements", compset: "Concurrence", market_demand: "Demande marché",
 };
@@ -548,6 +723,8 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
     if (latest && age !== null && age <= config.maxObservationAgeHours) marketByDate.set(date, latest);
   }
 
+  const expectedByDate = new Map((input.expectedOtb?.nights ?? []).map((n) => [n.stayDate, n]));
+
   const eventSignals = buildEventSignals(input.eventImpacts, input.dates, input.asOf, config.eventSignal, input.eventWatchReviewedAt ?? null);
   const isFrance = (input.calendar?.country ?? "").toUpperCase() === "FR";
 
@@ -588,7 +765,7 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         continue;
       }
 
-      const leadDays = calculateLeadDays(input.asOf, stayDate);
+      const leadDays = leadDaysIn(input.asOf, stayDate, input.timeZone ?? null);
       const roomCount = toNumber(roomType.rooms_count);
 
       // Inventaire PMS
@@ -635,6 +812,17 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
       const signals = {} as Record<RoomTypeSignalKey, SignalDetail>;
       for (const k of SIGNAL_KEYS) signals[k] = { value: null, weight: config.weights[k], contributionPoints: null, missingReason: null, detail: {} };
       const reasons: string[] = [];
+
+      // Lecture d'une occupation (%) en signal, selon le délai : courbe de montée en charge, ou
+      // occupation brute à court délai ; null si le moteur refuse de l'interpréter.
+      const occupancyToSignal = (occ: number): number | null => {
+        if (leadDays === null || leadDays < 0) return null;
+        if (config.occupancy.paceCurve) {
+          const e = expectedOccupancy(config.occupancy.paceCurve, leadDays);
+          return e === null ? null : clamp(50 + 50 * (occ - e) / config.occupancy.paceScalePoints, 0, 100);
+        }
+        return leadDays <= config.occupancy.rawMaxLeadDays ? clamp(occ, 0, 100) : null;
+      };
 
       // Signal occupation, rapporté au délai.
       if (occupancy === null) {
@@ -737,6 +925,55 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         ambiguousSnapshots: ambiguousSnapshots + (pickupLevel === "hotel" ? hotelLevel?.ambiguousSnapshots ?? 0 : 0),
       };
 
+      // Garde-fou « réservations fantômes » (v3.5) : le carnet attendu (probabilité que chaque
+      // réservation aille jusqu'à l'arrivée) borne la lecture du carnet brut. Règle :
+      // - le signal d'occupation retenu est la valeur, entre la lecture du carnet brut et celle du
+      //   carnet attendu, la plus proche de la neutralité (50) : des réservations qui ne viendront
+      //   pas ne peuvent pas justifier une hausse, et un modèle d'annulation encore biaisé ne peut
+      //   pas justifier une baisse ;
+      // - le pickup brut (qui compte les arrivées et annulations de ces réservations) est ramené
+      //   vers 50 au prorata de la fiabilité ;
+      // - leur poids dans la couverture est multiplié par la fiabilité = attendu / brut.
+      // Ne s'applique que si le carnet attendu porte sur la même source que le carnet lu.
+      const expNight = expectedByDate.get(stayDate) ?? null;
+      const unguardedSignalValues = Object.fromEntries(SIGNAL_KEYS.map((k) => [k, signals[k].value])) as Record<RoomTypeSignalKey, number | null>;
+      const carnetSource = occupancySnapshot?.sourceSystem ?? latestOtb?.sourceSystem ?? hotelLevel?.latest?.sourceSystem ?? null;
+      const signalReliability: Partial<Record<RoomTypeSignalKey, number>> = {};
+      let phantomGuard: Record<string, unknown> | null = null;
+      if (config.hardening.expectedOtbGuard && expNight && input.expectedOtb) {
+        const sameSource = !!input.expectedOtb.sourceSystem && !!carnetSource &&
+          input.expectedOtb.sourceSystem.toLowerCase() === carnetSource.toLowerCase();
+        if (!sameSource) {
+          phantomGuard = { applied: false, reason: "expected_otb_other_source", expectedSource: input.expectedOtb.sourceSystem, carnetSource };
+        } else if (expNight.rawRoomsOtb > 0) {
+          const reliability = clamp(expNight.expectedRoomsOtb / expNight.rawRoomsOtb, 0, 1);
+          const before = { occupancy: signals.occupancy.value, pickup: signals.pickup.value };
+          if (signals.occupancy.value !== null && occupancy !== null) {
+            const sigRaw = signals.occupancy.value;
+            const sigExpected = occupancyToSignal(occupancy * reliability);
+            if (sigExpected !== null) {
+              const lo = Math.min(sigRaw, sigExpected), hi = Math.max(sigRaw, sigExpected);
+              signals.occupancy.value = lo <= 50 && hi >= 50 ? 50 : hi < 50 ? hi : lo;
+            }
+            signalReliability.occupancy = reliability;
+          }
+          if (signals.pickup.value !== null) {
+            signals.pickup.value = 50 + (signals.pickup.value - 50) * reliability;
+            signalReliability.pickup = reliability;
+          }
+          phantomGuard = {
+            applied: true, reliability: round(reliability, 3), rawRoomsOtb: expNight.rawRoomsOtb,
+            expectedRoomsOtb: expNight.expectedRoomsOtb, standardDeviationRooms: expNight.standardDeviationRooms,
+            roomsWithUnestimatedSlices: expNight.roomsWithUnestimatedSlices, perimeter: input.expectedOtb.perimeter,
+            method: input.expectedOtb.method, signalsBefore: before,
+            signalsAfter: { occupancy: signals.occupancy.value, pickup: signals.pickup.value },
+          };
+          if (reliability < 0.95) {
+            reasons.push(`Carnet attendu ${round(expNight.expectedRoomsOtb, 1)} chambre(s) pour ${expNight.rawRoomsOtb} réservée(s) (fiabilité ${round(reliability * 100, 0)} %) : occupation et pickup lus avec prudence`);
+          }
+        }
+      }
+
       // Événements : événement validé le plus fort couvrant la nuitée (voir eventSignal.ts).
       const eventNight = eventSignals.byDate.get(stayDate);
       if (eventNight && eventNight.value !== null) {
@@ -750,6 +987,7 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
 
       // Concurrence : comparée au tarif de la typologie de référence, appliquée à toutes les typologies.
       let compsetMedian: number | null = null;
+      let compsetGapPct: number | null = null;
       if (config.compset) {
         const compEntries = compByDate.get(stayDate) ?? [];
         const rates = compEntries.map((e) => e.rate);
@@ -771,6 +1009,7 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
           signals.compset.missingReason = "no_reference_room_type_rate";
         } else {
           const gapPct = (compsetMedian - referenceRate) / referenceRate * 100;
+          compsetGapPct = gapPct;
           signals.compset.value = clamp(50 + 50 * gapPct / config.compset.gapScalePct, 0, 100);
           reasons.push(`Médiane concurrente ${round(compsetMedian)} ${input.currency} vs ${round(referenceRate)} ${input.currency} (${referenceRoomType?.code}), écart ${gapPct >= 0 ? "+" : ""}${round(gapPct, 1)} %`);
         }
@@ -794,11 +1033,11 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         signals.market_demand.detail = market ? { observedAt: market.observed_at, index: marketIndex, sourceSystem: (market.source_system as string | undefined) ?? "lighthouse" } : {};
       }
 
-      const decision = buildRoomTypeRecommendation({
-        currentBar: current,
-        signals: Object.fromEntries(SIGNAL_KEYS.map((k) => [k, signals[k].value])) as Record<RoomTypeSignalKey, number | null>,
-        inventoryReservationConflict: conflict,
-      }, {
+      // Tarif observé il y a 24 h : la variation maximale est journalière, pas par calcul.
+      const dayAgo = latestKnown(rateByCell.get(key) ?? [], (r) => r.snapshot_at, asOfMs - 24 * HOUR_MS);
+      const dailyReferenceBar = dayAgo ? toNumber(dayAgo.rate_amount) : null;
+      const eventIsAbsenceOnly = (signals.event.detail as { method?: string })?.method === "absence_reviewed_watch";
+      const decisionConfig = {
         weights: config.weights,
         thresholds: config.thresholds,
         rateAdjustmentsPct: config.rateAdjustmentsPct,
@@ -807,14 +1046,63 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         maxChangePct: config.maxChangePct,
         minimumSources: config.minimumSources,
         minimumWeightCoveragePct: config.minimumWeightCoveragePct,
-      });
+        countIndependentFamilies: config.hardening.independentSources === "families",
+        scoreShrinkage: config.hardening.scoreShrinkage,
+      };
+      const decisionInput = {
+        currentBar: current,
+        inventoryReservationConflict: conflict,
+        nonInformativeSignals: (eventIsAbsenceOnly ? ["event"] : []) as RoomTypeSignalKey[],
+        dailyReferenceBar,
+      };
+      let decision = buildRoomTypeRecommendation({
+        ...decisionInput,
+        signals: Object.fromEntries(SIGNAL_KEYS.map((k) => [k, signals[k].value])) as Record<RoomTypeSignalKey, number | null>,
+        signalReliability,
+      }, decisionConfig);
+      // Le garde-fou ne doit jamais rendre la proposition plus agressive que la lecture brute :
+      // ramener le pickup vers 50 peut, par agrégation, faire basculer un maintien en baisse
+      // (cas trouvé par le test P12). On retient donc, entre les deux décisions, la moins
+      // éloignée du tarif actuel ; des sens opposés donnent un maintien.
+      let phantomHeld = false;
+      if (phantomGuard?.applied) {
+        const unguarded = buildRoomTypeRecommendation({ ...decisionInput, signals: unguardedSignalValues }, decisionConfig);
+        const g = decision.deltaAmount, u = unguarded.deltaAmount;
+        if (g !== 0 && (u === 0 || Math.sign(g) !== Math.sign(u))) {
+          phantomHeld = true;
+          decision = { ...decision, sufficient: false, requestedPct: 0, suggestedBar: current, deltaAmount: 0, deltaPct: 0, strategyCode: "HOLD_PHANTOM_BOOKINGS" };
+        } else if (Math.abs(u) < Math.abs(g)) {
+          decision = { ...decision, requestedPct: unguarded.requestedPct, suggestedBar: unguarded.suggestedBar, deltaAmount: u, deltaPct: unguarded.deltaPct };
+        }
+        phantomGuard = { ...phantomGuard, unguardedSuggestedBar: unguarded.suggestedBar, heldOppositeDirection: phantomHeld };
+      }
+
+      // Pas de baisse « par réflexe » (v3.5) : occupation faible ne veut pas dire prix trop élevé.
+      // Si le tarif de référence est déjà sous la médiane concurrente et qu'aucune source externe
+      // ne montre un marché faible, une baisse n'est pas étayée : le problème est ailleurs
+      // (visibilité, distribution, conditions, contenu). Maintien, arbitrage humain.
+      let cutHeldBelowMarket = false;
+      if (!config.hardening.allowCutBelowCompsetMedian && decision.deltaAmount < 0 && compsetGapPct !== null && compsetGapPct > 0) {
+        const marketWeak = signals.market_demand.value !== null && signals.market_demand.value < config.thresholds.normal;
+        if (!marketWeak) {
+          cutHeldBelowMarket = true;
+          decision = { ...decision, sufficient: false, requestedPct: 0, suggestedBar: current, deltaAmount: 0, deltaPct: 0, strategyCode: "HOLD_CUT_ALREADY_BELOW_MARKET" };
+        }
+      }
       for (const k of decision.availableSignals) {
         signals[k].contributionPoints = round(config.weights[k] * (signals[k].value as number) / decision.coveredWeight);
       }
       const missing = SIGNAL_KEYS.filter((k) => config.weights[k] > 0 && signals[k].value === null);
 
       let explanation: string;
-      if (decision.sufficient) {
+      if (phantomHeld) {
+        explanation = "MAINTENIR : lu avec le carnet attendu (réservations susceptibles d'être annulées retirées), le signal change de sens par rapport au carnet brut ;" +
+          " la donnée ne permet pas de trancher. Arbitrage du revenue manager requis.";
+      } else if (cutHeldBelowMarket) {
+        explanation = `MAINTENIR : les signaux internes demanderaient une baisse, mais le tarif de référence est déjà ${round(compsetGapPct as number, 1)} % sous la médiane concurrente` +
+          ` et aucune source externe ne montre un marché faible${signals.market_demand.value === null ? " (demande marché inconnue)" : ""}.` +
+          " Rien ne prouve qu'une baisse remplirait l'hôtel : vérifier visibilité, distribution, conditions et restrictions avant de toucher au prix.";
+      } else if (decision.sufficient) {
         const direction = decision.deltaAmount > 0 ? "hausse" : decision.deltaAmount < 0 ? "baisse" : "maintien";
         const capped = decision.requestedPct !== 0 && Math.abs(decision.deltaPct - decision.requestedPct) > 0.01;
         explanation = `${roomType.name} · ${input.ratePlan.code} : ${direction} proposée de ${round(current)} à ${decision.suggestedBar} ${input.currency}` +
@@ -830,7 +1118,10 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
       } else if (conflict) {
         explanation = "MAINTENIR : divergence entre l'inventaire PMS et les chambres OTB du PMS réservation ; aucune variation tarifaire autorisée.";
       } else {
-        explanation = `MAINTENIR : couverture des sources ${decision.confidenceScore} % (${decision.availableSignals.length} source(s) exploitable(s)),` +
+        const familyNote = config.hardening.independentSources === "families"
+          ? `, ${decision.independentFamilies.length} famille(s) indépendante(s) (${decision.independentFamilies.join(", ") || "aucune"}) pour ${config.minimumSources} requise(s) ; occupation et pickup viennent du même carnet et comptent pour une`
+          : "";
+        explanation = `MAINTENIR : couverture des sources ${decision.confidenceScore} % (${decision.availableSignals.length} source(s) exploitable(s)${familyNote}),` +
           ` insuffisante pour justifier une variation.${missing.length ? ` Manquent : ${missing.map((k) => `${SIGNAL_LABELS[k]} (${signals[k].missingReason})`).join(", ")}.` : ""}`;
       }
 
@@ -870,7 +1161,19 @@ export function generateRoomTypeRecommendations(input: EngineInput, config: Pric
         totalWeight: decision.totalWeight,
         confidenceIsSourceCoverage: true,
         requestedPct: decision.requestedPct,
-        guardrails: { floor: config.floor, ceiling: config.ceiling, maxChangePct: config.maxChangePct },
+        guardrails: { floor: config.floor, ceiling: config.ceiling, maxChangePct: config.maxChangePct, dailyReferenceBar, dailyCapApplied: decision.dailyCapApplied },
+        rawScore: decision.rawScore,
+        effectiveScore: decision.score,
+        contributionsSumTo: "rawScore",
+        independentFamilies: decision.independentFamilies,
+        hardening: config.hardening,
+        phantomGuard,
+        phantomHeld,
+        cutHeldBelowMarket,
+        compsetGapPct: compsetGapPct === null ? null : round(compsetGapPct, 2),
+        knowledge: knowledgeStatement(config, { leadDays, expNight, expectedOtb: input.expectedOtb ?? null, phantomGuard }),
+        configWarnings: config.configWarnings,
+        timeZone: input.timeZone ?? "UTC",
         reasons,
         market: market ?? null,
         eventSignalConfig: config.eventSignal,

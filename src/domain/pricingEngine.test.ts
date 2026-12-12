@@ -191,7 +191,9 @@ test("a strong, covered signal raises the price within guardrails and the explan
   assert.equal(std.decision.sufficient, true);
   assert.ok(std.decision.suggestedBar > 100 && std.decision.suggestedBar <= 115);
   const contributions = Object.values(std.signals).reduce((s, sig) => s + (sig.contributionPoints ?? 0), 0);
-  assert.ok(Math.abs(contributions - std.decision.score!) < 0.05, "contributions add up to the score");
+  assert.ok(Math.abs(contributions - std.decision.rawScore!) < 0.05, "contributions add up to the raw score");
+  // v3.5 : le score effectif est ramené vers 50 au prorata de la couverture (90 % ici).
+  assert.ok(Math.abs(std.decision.score! - (50 + (std.decision.rawScore! - 50) * 0.9)) < 0.02);
   assert.equal(std.signals.event.detail.concurrentEvents, 2);
   assert.match(std.explanation, /hausse proposée/);
   assert.match(std.explanation, /Validation humaine obligatoire/);
