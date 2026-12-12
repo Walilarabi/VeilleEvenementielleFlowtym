@@ -109,7 +109,10 @@ export type PerformanceSummaryResponse = {
   realised: import("../../supabase/functions/revenue-api/_shared/importedData").RealisedPerformance;
   budget: import("../../supabase/functions/revenue-api/_shared/importedData").BudgetComparison[];
   /** Carnet brut et carnet attendu (docs/EXPECTED_ON_THE_BOOKS.md). Absent des réponses d'une Edge Function plus ancienne. */
-  expectedOnTheBooks?: import("../../supabase/functions/revenue-api/_shared/expectedOnTheBooks").ExpectedOnTheBooksSummary
+  expectedOnTheBooks?: (import("../../supabase/functions/revenue-api/_shared/expectedOnTheBooks").ExpectedOnTheBooksSummary & {
+      /** Propositions de restriction de séjour (docs/RECOMMENDATION_ENGINE.md §12) : à valider, jamais envoyées. */
+      restrictionAdvice?: import("../../supabase/functions/revenue-api/_shared/restrictionAdvisor").RestrictionAdvice;
+    })
     | { status: "unavailable"; reason: string; sourceSystem: null; perimeter: null; result: null };
 };
 

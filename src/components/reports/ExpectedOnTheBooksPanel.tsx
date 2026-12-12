@@ -97,6 +97,27 @@ export const ExpectedOnTheBooksPanel: React.FC<{ block: Block; roomCount: number
         </div>
       )}
 
+      {'restrictionAdvice' in block && block.restrictionAdvice && (
+        <div className="space-y-2">
+          <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">Annulations tardives par durée de séjour : propositions à valider</h3>
+          {block.restrictionAdvice.proposals.length === 0 ? (
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              Aucun profil de durée ne s’annule significativement plus que les autres dans les {block.restrictionAdvice.lateWindowDays} derniers jours ({block.restrictionAdvice.judgedBookings} réservations jugées) : aucune restriction proposée.
+            </p>
+          ) : block.restrictionAdvice.proposals.map(p => (
+            <div key={p.id} className="rounded-xl border border-amber-200 bg-amber-50/60 p-3 text-xs text-slate-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-slate-100">
+              <p className="font-semibold">Proposition — {p.profile} · non appliquée, non envoyée</p>
+              <p className="mt-1">{p.explanation}</p>
+              <ul className="mt-2 list-disc space-y-0.5 pl-5">{p.options.map(o => <li key={o}>{o}</li>)}</ul>
+              <p className="mt-2 font-semibold">Risques</p>
+              <ul className="list-disc space-y-0.5 pl-5">{p.risks.map(o => <li key={o}>{o}</li>)}</ul>
+              <p className="mt-2 text-slate-500">Réservations actives à venir concernées : {p.evidence.activeFutureBookingsInProfile} sur {p.evidence.activeFutureBookings}.</p>
+            </div>
+          ))}
+          {block.restrictionAdvice.warnings.map(w => <p key={w} role="note" className="text-[11px] text-slate-500">{w}</p>)}
+        </div>
+      )}
+
       <details className="text-xs text-slate-600 dark:text-slate-300">
         <summary className="cursor-pointer font-semibold">Méthode et limites</summary>
         <ul className="mt-2 list-disc space-y-1 pl-5">
