@@ -19,6 +19,8 @@ const STRATEGY_LABELS: Record<string, string> = {
   HOLD_INSUFFICIENT_DATA: "Maintien : données insuffisantes",
   HOLD_DATA_CONFLICT: "Maintien : données contradictoires",
   HOLD_ROOM_TYPE_ORDER: "Maintien : hiérarchie entre typologies à arbitrer",
+  HOLD_CUT_ALREADY_BELOW_MARKET: "Maintien : déjà sous le marché, baisse non étayée",
+  HOLD_PHANTOM_BOOKINGS: "Maintien : carnet douteux (réservations susceptibles d'être annulées)",
 };
 
 export const DEMAND_LEVEL_LABELS: Record<DemandLevel, string> = {

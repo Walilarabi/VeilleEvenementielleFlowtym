@@ -1266,6 +1266,17 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
         })
       : null;
     const reservationSelection = selectReservationSnapshotOrigin((reservationResult.data ?? []) as any[], (derived?.rows ?? []) as any[]);
+    // Carnet attendu (v3.5) : garde-fou contre les réservations qui ne viendront pas. Lecture
+    // indépendante : en échec, le moteur tourne sans garde-fou et le dit dans la preuve.
+    const expectedSummary = config.hardening.expectedOtbGuard
+      ? await expectedOnTheBooksFor(supabase, hotelId, asOf, { from: start, to: end }, reservationReport.referenceSource)
+      : null;
+    const expectedOtb = expectedSummary && expectedSummary.status === "available" && expectedSummary.result
+      ? {
+          sourceSystem: expectedSummary.sourceSystem, perimeter: expectedSummary.perimeter,
+          method: expectedSummary.result.method, nights: expectedSummary.result.nights, warnings: expectedSummary.result.warnings,
+        }
+      : null;
     const manualComp = config.compset
       ? selectComparableCompetitorRates((manualCompResult.data ?? []) as any[], config.compset, hotel.currency)
       : null;
@@ -1290,6 +1301,10 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
         ? { used: manualComp.rows.length, unspecifiedDimensions: manualComp.unspecifiedDimensions, excluded: manualComp.excluded }
         : null,
       importedMarketDemand: config.marketDemand ? { used: manualMarket.rows.length, withoutIndexIgnored: manualMarket.withoutIndex } : null,
+      expectedOnTheBooks: expectedSummary
+        ? { status: expectedSummary.status, sourceSystem: expectedSummary.sourceSystem, perimeter: expectedSummary.perimeter,
+            reason: (expectedSummary as { reason?: string }).reason ?? null, warnings: expectedSummary.result?.warnings ?? [] }
+        : { status: "disabled_by_config" },
     };
 
     const cells = generateRoomTypeRecommendations({
@@ -1310,6 +1325,8 @@ async function handle(req: Request, supabase: any, userId: string): Promise<Resp
       decisions: (decisionResult.data ?? []) as any,
       allowedSourceStatuses: ["live","imported"],
       provenance,
+      timeZone: hotel.timezone ?? null,
+      expectedOtb,
     }, config);
 
     const output:any[] = [];
