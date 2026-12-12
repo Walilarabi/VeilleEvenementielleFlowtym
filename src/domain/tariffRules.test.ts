@@ -131,3 +131,46 @@ test("date expansion respects bounds and weekdays", () => {
   assert.deepEqual(expandDates("2027-03-07", "2027-03-01"), []);
   assert.equal(expandDates("2027-01-01", "2027-12-31").length, 365);
 });
+
+// ------------------------------------------------------------------ propriétés Flex / NRF (v3.5)
+
+test("propriété : un plan dérivé en remise reste strictement moins cher que son plan de référence, ou est refusé", () => {
+  let seed = 7;
+  const next = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const roundings = ["none", "nearest_euro", "nearest_5", "end_99"] as const;
+  let refused = 0;
+  for (let i = 0; i < 2000; i++) {
+    const reference = Math.round((60 + next() * 340) * 100) / 100;
+    const discount = Math.round(next() * 300) / 10; // 0 à 30 %
+    const rule = {
+      ratePlanId: "nrf", code: "NRF", name: "Non remboursable", isActive: true, planNature: "derived" as const,
+      referenceRatePlanId: "bar", calculationMode: "percent_minus" as const, variationValue: discount,
+      roundingRule: roundings[i % roundings.length], floorAmount: null, ceilingAmount: null, relationActive: true,
+    };
+    const result = computeDerivedRate(reference, rule);
+    if (discount === 0) continue;
+    if (result.ok) assert.ok(result.rate < reference, `${reference} -${discount} % (${rule.roundingRule}) → ${result.rate}`);
+    else { assert.equal(result.reason, "rounding_cancels_variation"); refused++; }
+  }
+  assert.ok(refused > 0, "le cas BAR 100 / NRF -2 % aux 5 € doit être rencontré");
+  const r = computeDerivedRate(100, {
+    ratePlanId: "nrf", code: "NRF", name: "NRF", isActive: true, planNature: "derived", referenceRatePlanId: "bar",
+    calculationMode: "percent_minus", variationValue: 2, roundingRule: "nearest_5", floorAmount: null, ceilingAmount: null, relationActive: true,
+  });
+  assert.equal(r.ok === false && r.reason, "rounding_cancels_variation");
+});
+
+test("propriété : le tarif dérivé est croissant avec le tarif de référence (même règle)", () => {
+  for (const roundingRule of ["none", "nearest_euro", "nearest_5", "end_99"] as const) {
+    let previous = -Infinity;
+    for (let reference = 80; reference <= 300; reference += 0.5) {
+      const result = computeDerivedRate(reference, {
+        ratePlanId: "nrf", code: "NRF", name: "NRF", isActive: true, planNature: "derived", referenceRatePlanId: "bar",
+        calculationMode: "percent_minus", variationValue: 12, roundingRule, floorAmount: null, ceilingAmount: null, relationActive: true,
+      });
+      if (!result.ok) continue;
+      assert.ok(result.rate >= previous, `${roundingRule} : ${reference} → ${result.rate} < ${previous}`);
+      previous = result.rate;
+    }
+  }
+});

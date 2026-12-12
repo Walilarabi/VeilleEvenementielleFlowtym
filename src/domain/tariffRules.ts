@@ -93,7 +93,7 @@ export function formulaLabel(rule: RatePlanRule, plansById: Map<string, RatePlan
 
 export type DerivationResult =
   | { ok: true; rate: number; raw: number }
-  | { ok: false; reason: "not_derived" | "invalid_reference_rate" | "non_positive" | "below_floor" | "above_ceiling"; raw: number | null; rate: number | null };
+  | { ok: false; reason: "not_derived" | "invalid_reference_rate" | "non_positive" | "below_floor" | "above_ceiling" | "rounding_cancels_variation"; raw: number | null; rate: number | null };
 
 /**
  * Calcule le tarif d'un plan dérivé à partir du tarif de son plan de référence.
@@ -116,6 +116,11 @@ export function computeDerivedRate(referenceRate: number, rule: RatePlanRule): D
   }
   const rate = applyRounding(raw, rule.roundingRule);
   if (!(rate > 0)) return { ok: false, reason: "non_positive", raw, rate };
+  // Une remise (ou un supplément) que l'arrondi annule ou inverse détruit l'écart entre plans :
+  // ex. NRF -2 % arrondi aux 5 € sur un BAR à 100 € = 100 €, le NRF n'est plus moins cher que le flexible.
+  if ((raw < referenceRate && rate >= referenceRate) || (raw > referenceRate && rate <= referenceRate)) {
+    return { ok: false, reason: "rounding_cancels_variation", raw, rate };
+  }
   if (rule.floorAmount !== null && rate < rule.floorAmount) return { ok: false, reason: "below_floor", raw, rate };
   if (rule.ceilingAmount !== null && rate > rule.ceilingAmount) return { ok: false, reason: "above_ceiling", raw, rate };
   return { ok: true, rate, raw };

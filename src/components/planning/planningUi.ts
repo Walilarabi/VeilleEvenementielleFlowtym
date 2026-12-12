@@ -96,6 +96,7 @@ export const DERIVATION_FAILURE_LABEL: Record<string, string> = {
   invalid_reference_rate: 'tarif de référence invalide',
   non_positive: 'résultat nul ou négatif',
   below_floor: 'sous le plancher du plan',
+  rounding_cancels_variation: "l'arrondi annule l'écart avec le plan de référence",
   above_ceiling: 'au-dessus du plafond du plan',
 };
 
